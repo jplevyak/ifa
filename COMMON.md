@@ -495,8 +495,13 @@ The compilation explorer behind `pyc --html` / `--dump-json` / `-B`
   is held separately so the final pass can always be written whole.
   `--html-max-size` is a budget spent while recording; past it a pass
   keeps only its summary (counts, stage events, splits). The format is
-  documented at the phase-3 writer in `dump_html`, and
+  documented at the phase-3 writer in `build_explorer_json`, and
   `explorer.js:materializePass` is its reader.
+- **Liveness.** The explorer lists live functions, AVars and contours
+  (`is_live`). A run that failed before `mark_live_code` (a type
+  error) has every live flag 0; `ifa_live_marked` says whether liveness
+  was computed, and when it was not everything recorded counts as live,
+  so a failed run still shows what FA did.
 
 `dump_html(fa, source_fn, cg_base)` runs after codegen so it can embed
 `<cg_base>.c` or `.ll`, and writes `<source_fn>.html` / `.json` beside
@@ -504,6 +509,20 @@ the program; under `pyc -x` codegen's base is a cache entry. The page itself is 
 plain files the Makefile wraps as raw string literals (`*.inc`) for
 `html.cc` to include. The call-graph view loads cytoscape and elkjs from
 a CDN; offline it shows a fallback and the other views still work.
+
+**Embedders that run IFA many times** (langwb records every run of an
+evaluation) take each run's data as a value instead:
+`ifa_explorer_enable(true)` turns recording on (with the FA and inlining
+event sidecars), and before `ifa_reset`, `ifa_explorer_data(fa, sources,
+cg_lang, cg_lines)` returns the document without its passes plus the
+passes in order, each with its summary and delta (rebuild pass N by
+applying 1..N). It reads no files: the caller passes the source files
+(`phase1_source.files`; `lines` stays the entry's) and the generated
+code. `ifa_reset` clears whatever was recorded (`ifa_explorer_reset`),
+so a run nobody captured cannot leak passes into the next.
+`dump_html` and `ifa_explorer_data` share `build_explorer_json`, and
+`dump_html`'s output is unchanged. The `explorer` phase of `ifa-test`
+checks the value for a converging and a failing run.
 
 ---
 
