@@ -70,6 +70,9 @@ struct IfaExplorerData {
 };
 IfaExplorerData ifa_explorer_data(FA *fa, const std::vector<IfaExplorerSource> &sources,
                                   cchar *cg_lang, const std::vector<std::string> &cg_lines);
+// The standalone explorer page for `json` (an explorer document, with its
+// passes), exactly as dump_html writes it.
+std::string ifa_explorer_html(cchar *title, const std::string &json);
 // Turns per-run recording for ifa_explorer_data on or off (it also enables
 // the FA and inlining event sidecars the explorer reads).
 void ifa_explorer_enable(bool on);

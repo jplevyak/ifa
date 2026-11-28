@@ -330,15 +330,41 @@ if (srcCodegenMeta) {
     : `Python Source: ${(DATA.phase1_source.lines || []).length} lines`;
 }
 
-// Build line -> {fun, pnode} lookup for Python source lines
+// Several source files (phase1_source.files, from embedders that pass every
+// file of the program): the source pane shows one at a time, and a
+// function's "filename" says which is its own. Without them, the one file
+// in phase1_source.lines.
+const srcFiles = (DATA.phase1_source.files && DATA.phase1_source.files.length) ? DATA.phase1_source.files : null;
+let currentSrcFile = 0;
+function srcFileIndexOf(filename) {
+  if (!srcFiles || !filename) return -1;
+  const base = filename.split('/').pop();
+  let found = srcFiles.findIndex(sf => sf.path === filename);
+  if (found < 0) found = srcFiles.findIndex(sf => sf.path.endsWith('/' + filename));
+  if (found < 0) found = srcFiles.findIndex(sf => sf.path.split('/').pop() === base);
+  return found;
+}
+function funInCurrentSrcFile(f) {
+  return !srcFiles || srcFileIndexOf(f.filename) === currentSrcFile;
+}
+function currentSrcLines() {
+  return srcFiles ? (srcFiles[currentSrcFile].lines || []) : (DATA.phase1_source.lines || []);
+}
+
+// Build line -> {fun, pnode} lookup for the shown source file's lines
 const pyLineToFunPNode = new Map();
-(DATA.phase2_cfg.functions || []).forEach(f => {
-  (f.pnodes || []).forEach(pn => {
-    if (pn.line > 0 && !pyLineToFunPNode.has(pn.line)) {
-      pyLineToFunPNode.set(pn.line, { fun: f, pn: pn });
-    }
+function buildPyLineMap() {
+  pyLineToFunPNode.clear();
+  (DATA.phase2_cfg.functions || []).forEach(f => {
+    if (!funInCurrentSrcFile(f)) return;
+    (f.pnodes || []).forEach(pn => {
+      if (pn.line > 0 && !pyLineToFunPNode.has(pn.line)) {
+        pyLineToFunPNode.set(pn.line, { fun: f, pn: pn });
+      }
+    });
   });
-});
+}
+buildPyLineMap();
 
 function getFunctionPythonSpan(f) {
   if (!f) return { start: 0, end: 0 };
@@ -354,7 +380,9 @@ function getFunctionPythonSpan(f) {
 }
 
 const srcViewer = document.getElementById('source-code-viewer');
-(DATA.phase1_source.lines || []).forEach((line, idx) => {
+function renderSourceViewer() {
+srcViewer.innerHTML = '';
+currentSrcLines().forEach((line, idx) => {
   const lineNum = idx + 1;
   const d = document.createElement('div');
   const hit = pyLineToFunPNode.get(lineNum);
@@ -372,6 +400,34 @@ const srcViewer = document.getElementById('source-code-viewer');
   d.innerHTML = `<span class="line-num">${lineNum}</span><span class="line-text">${escapeHtml(line)}</span>`;
   srcViewer.appendChild(d);
 });
+}
+renderSourceViewer();
+
+// Shows source file `idx` (with several files).
+function showSrcFile(idx) {
+  if (!srcFiles || idx < 0 || idx === currentSrcFile) return;
+  currentSrcFile = idx;
+  buildPyLineMap();
+  renderSourceViewer();
+  if (srcFileSelect) srcFileSelect.value = String(idx);
+  if (srcPyHeaderTitle) srcPyHeaderTitle.textContent = `📜 Source (${srcFiles[idx].path})`;
+}
+const srcFileSelect = srcFiles ? document.createElement('select') : null;
+if (srcFileSelect) {
+  srcFileSelect.className = 'dropdown-control';
+  srcFileSelect.id = 'src-file-select';
+  srcFiles.forEach((sf, i) => {
+    const opt = document.createElement('option');
+    opt.value = String(i);
+    opt.textContent = sf.path.split('/').pop();
+    opt.title = sf.path;
+    srcFileSelect.appendChild(opt);
+  });
+  srcFileSelect.addEventListener('change', () => showSrcFile(parseInt(srcFileSelect.value, 10)));
+  const jump = document.getElementById('src-fun-jump-select');
+  if (jump && jump.parentNode) jump.parentNode.insertBefore(srcFileSelect, jump.previousElementSibling || jump);
+  if (srcPyHeaderTitle) srcPyHeaderTitle.textContent = `📜 Source (${srcFiles[0].path})`;
+}
 
 const cgViewer = document.getElementById('codegen-code-viewer');
 if (cgViewer) {
@@ -424,6 +480,7 @@ setSourceTabMode(currentSourceTabMode);
 
 function highlightSourceAndCodegenForFunction(f, focusPyLine) {
   if (!f) return;
+  if (srcFiles) showSrcFile(srcFileIndexOf(f.filename));
   document.querySelectorAll('#source-code-viewer .code-line.highlight-line, #source-code-viewer .code-line.fun-span-line, #source-code-viewer .code-line.pnode-match-line').forEach(el => {
     el.classList.remove('highlight-line', 'fun-span-line', 'pnode-match-line');
   });
@@ -466,6 +523,7 @@ function jumpToSource(lineNum, funId) {
   if (currentSourceTabMode === 'cg') setSourceTabMode((cgData.lines && cgData.lines.length > 0) ? 'both' : 'py');
 
   let f = funId !== undefined ? (DATA.phase2_cfg.functions || []).find(fn => fn.id === funId) : null;
+  if (f && srcFiles) showSrcFile(srcFileIndexOf(f.filename));
   if (!f) {
     const hit = pyLineToFunPNode.get(lineNum);
     if (hit) f = hit.fun;

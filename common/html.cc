@@ -2516,6 +2516,29 @@ static std::string build_explorer_json(FA *fa, cchar *fn, const std::vector<std:
   return root.str();
 }
 
+std::string ifa_explorer_html(cchar *title, const std::string &json) {
+  std::string page;
+  page += "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n";
+  page += "<meta charset=\"UTF-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">\n";
+  page += "<meta name=\"color-scheme\" content=\"dark\">\n";
+  page += "<title>pyc Compiler Explorer - " + html_escape_str(title ? title : "") + "</title>\n";
+  // Modern Embedded CSS
+  page += "<style>\n";
+  page += kExplorerCss;
+  page += "</style>\n</head>\n<body>\n";
+  // Application Layout HTML
+  page += kExplorerHtml;
+  // Embed Compilation JSON Dataset
+  page += "<script id=\"pyc-compiler-data\" type=\"application/json\">\n";
+  page += json;
+  page += "\n</script>\n";
+  // Embedded Client-side Explorer UI Logic (Vanilla ES6)
+  page += "<script>\n";
+  page += kExplorerJs;
+  page += "</script>\n</body>\n</html>\n";
+  return page;
+}
+
 void dump_html(FA *fa, cchar *fn, cchar *cg_base) {
   // `fn` is the program as named on the command line, and the explorer's
   // output goes beside it; `cg_base` is where codegen wrote <cg_base>.c /
@@ -2602,29 +2625,8 @@ void dump_html(FA *fa, cchar *fn, cchar *cg_base) {
       return;
     }
 
-  fprintf(fp, "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n");
-  fprintf(fp, "<meta charset=\"UTF-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">\n");
-  fprintf(fp, "<meta name=\"color-scheme\" content=\"dark\">\n");
-  fprintf(fp, "<title>pyc Compiler Explorer - %s</title>\n", html_escape_str(fn).c_str());
-
-  // Modern Embedded CSS
-  fprintf(fp, "<style>\n");
-  fputs(kExplorerCss, fp);
-  fprintf(fp, "</style>\n</head>\n<body>\n");
-
-  // Application Layout HTML
-  fputs(kExplorerHtml, fp);
-
-  // Embed Compilation JSON Dataset
-  fprintf(fp, "<script id=\"pyc-compiler-data\" type=\"application/json\">\n");
-  fprintf(fp, "%s\n", full_program_json.c_str());
-  fprintf(fp, "</script>\n");
-
-  // Embedded Client-side Explorer UI Logic (Vanilla ES6)
-  fprintf(fp, "<script>\n");
-  fputs(kExplorerJs, fp);
-  fprintf(fp, "</script>\n</body>\n</html>\n");
-
+  std::string page = ifa_explorer_html(fn, full_program_json);
+  fwrite(page.data(), 1, page.size(), fp);
   fclose(fp);
     fprintf(stderr, "wrote %s\n", html_fn.c_str());
     if (ifa_open_html) {
