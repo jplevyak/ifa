@@ -1,0 +1,8 @@
+;; phase: explorer
+
+(run rc=-1 liveness-computed=0)
+(document files=2 functions=3 avars=yes passes-in-document=none)
+(passes 2
+  pass 1 summary_only=0 keyframe=0 summary=yes data=yes
+  pass 2 summary_only=0 keyframe=0 summary=yes data=yes
+)

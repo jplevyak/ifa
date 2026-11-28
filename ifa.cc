@@ -28,7 +28,13 @@ void ifa_init(IFACallbacks *callbacks) {
   init_ast(callbacks);
 }
 
+int ifa_live_marked = 0;
+
 void ifa_reset() {
+  // What the explorer recorded belongs to this run: a run nobody captured
+  // must not leak passes into the next.
+  ifa_explorer_reset();
+  ifa_live_marked = 0;
   // Per-subsystem state. Order matters where one resetter touches
   // pointers held by another (e.g., fa_reset clears AType globals which
   // reference Sym globals that ast_reset nulls).
@@ -59,6 +65,7 @@ void ifa_phase(cchar *tag) {
 }
 
 int ifa_analyze(cchar *fn) {
+  ifa_live_marked = 0;
   ifa_phase("frontend");
   if1_finalize(if1);
   if1_write_log();
@@ -91,6 +98,7 @@ int ifa_analyze(cchar *fn) {
   for (Fun *f : fa->funs) build_cfg_dominators(f);
   ifa_phase("dominators");
   if (mark_live_code(fa) < 0) return -1;
+  ifa_live_marked = 1;
   ifa_phase("mark-live-code");
   if (get_int_config("alog.test.fa") > 0) log_test_fa(fa);
   frequency_estimation(fa);

@@ -436,6 +436,16 @@ static std::map<int, RecordedCS> g_cs_cur;
 static std::unordered_map<int, std::string> g_es_fp, g_cs_fp;  // fingerprints of g_*_cur
 static size_t g_recorded_bytes = 0;                        // estimate, for the budget
 
+int ifa_explorer_recording = 0;
+
+// False while the current run failed before mark_live_code: every live flag is
+// still 0, and the explorer then shows everything recorded rather than nothing.
+static bool g_assume_live = false;
+template <class T>
+static bool is_live(const T *x) {
+  return x->live || g_assume_live;
+}
+
 static size_t html_budget_bytes() { return (size_t)std::max(1, ifa_html_max_size_mb) * 1024ULL * 1024ULL; }
 
 static void reset_recording() {
@@ -555,10 +565,10 @@ static bool is_creation_set_live(CreationSet *cs, const std::unordered_set<int> 
   if (!cs) return false;
   if (cs->type && cs->type->type_live) return true;
   for (AVar *d : cs->defs) {
-    if (d && d->var && d->var->live) return true;
+    if (d && d->var && is_live(d->var)) return true;
   }
   for (AVar *iv : cs->vars) {
-    if (iv && iv->var && iv->var->live) return true;
+    if (iv && iv->var && is_live(iv->var)) return true;
   }
   if (live_ref_cs_ids.count(cs->id)) {
     if (!cs->sym || !cs->sym->is_fun) return true;
@@ -567,7 +577,7 @@ static bool is_creation_set_live(CreationSet *cs, const std::unordered_set<int> 
 }
 
 void html_record_fa_pass(FA *fa, int pass) {
-  if (!ifa_dump_html && !ifa_dump_json && !ifa_open_html) return;
+  if (!html_telemetry_on()) return;
   if (!fa) return;
   check_env_config();
 
@@ -767,7 +777,7 @@ void html_record_fa_pass(FA *fa, int pass) {
 
 void html_finalize_fa_pass(FA *fa, int pass) {
   (void)pass;
-  if (!ifa_dump_html && !ifa_dump_json && !ifa_open_html) return;
+  if (!html_telemetry_on()) return;
   if (!fa || g_recorded_passes.empty()) return;
   RecordedPass &rp = g_recorded_passes.back();
   rp.dup_splits = fa->dup_split_attempts;
@@ -947,7 +957,7 @@ void html_record_es_split(FA *fa, int stage, cchar *sub_kind, EntrySet *es, AVar
                           cchar *extra_note) {
   (void)fsetters;
   (void)fmark;
-  if (!ifa_dump_html && !ifa_dump_json && !ifa_open_html) return;
+  if (!html_telemetry_on()) return;
   if (!fa || !es || g_recorded_passes.empty()) return;
 
   RecordedPass &rp = g_recorded_passes.back();
@@ -1123,7 +1133,7 @@ void html_record_es_split(FA *fa, int stage, cchar *sub_kind, EntrySet *es, AVar
 void html_record_cs_split(FA *fa, int stage, cchar *sub_kind, CreationSet *cs, CreationSet *new_cs, bool is_new_cs,
                           const Vec<AVar *> &moved_defs, cchar *sig_or_reason,
                           CreationSet *demand_cs, AVar *trigger_av) {
-  if (!ifa_dump_html && !ifa_dump_json && !ifa_open_html) return;
+  if (!html_telemetry_on()) return;
   if (!fa || !cs || !new_cs || g_recorded_passes.empty()) return;
 
   RecordedPass &rp = g_recorded_passes.back();
@@ -1268,7 +1278,7 @@ void html_record_cs_split(FA *fa, int stage, cchar *sub_kind, CreationSet *cs, C
 
 void html_record_const_demand(FA *fa, int stage, EntrySet *es, MPosition *pos, const Vec<CreationSet *> &const_keys,
                               bool has_nonconst, ATypeViolation *why) {
-  if (!ifa_dump_html && !ifa_dump_json && !ifa_open_html) return;
+  if (!html_telemetry_on()) return;
   if (!fa || !es || g_recorded_passes.empty()) return;
 
   RecordedPass &rp = g_recorded_passes.back();
@@ -1349,7 +1359,7 @@ void html_record_const_demand(FA *fa, int stage, EntrySet *es, MPosition *pos, c
 }
 
 void html_record_arity_demote(FA *fa, const Vec<CreationSet *> &group, Sym *common_basic) {
-  if (!ifa_dump_html && !ifa_dump_json && !ifa_open_html) return;
+  if (!html_telemetry_on()) return;
   if (!fa || !group.n || g_recorded_passes.empty()) return;
 
   RecordedPass &rp = g_recorded_passes.back();
@@ -1396,17 +1406,17 @@ void html_record_arity_demote(FA *fa, const Vec<CreationSet *> &group, Sym *comm
 }
 
 static bool is_recorded_es_live(const RecordedES &res) {
-  if (res.es && res.es->fun && res.es->fun->live) return true;
-  if (res.fun && res.fun->live) return true;
+  if (res.es && res.es->fun && is_live(res.es->fun)) return true;
+  if (res.fun && is_live(res.fun)) return true;
   return false;
 }
 
 static bool is_avar_info_live(const AVarInfo &ai) {
   Fun *cur_fun = (ai.es && ai.es->fun) ? ai.es->fun : ai.fun;
-  bool fun_live = (cur_fun && cur_fun->live) || (ai.fun && ai.fun->live);
+  bool fun_live = (cur_fun && is_live(cur_fun)) || (ai.fun && is_live(ai.fun));
   if (!fun_live) return false;
   Var *cur_var = (ai.av && ai.av->var) ? ai.av->var : ai.var;
-  return (cur_var && cur_var->live) || (ai.var && ai.var->live);
+  return (cur_var && is_live(cur_var)) || (ai.var && is_live(ai.var));
 }
 
 // Liveness is a property of the program after optimization, so it is
@@ -1456,8 +1466,8 @@ static void format_recorded_pass(const RecordedPass &rp, const PassOutCtx &ctx, 
   for (size_t si = 0; si < rp.splits.size(); si++) {
     if (si > 0) splits_os << ",";
     const RecordedSplit &rs = rp.splits[si];
-    int eff_target_fun_id = (rs.target_fun && rs.target_fun->live) ? rs.target_fun->id : rs.target_fun_id;
-    int eff_trig_fun_id = (rs.trigger_fun && rs.trigger_fun->live) ? rs.trigger_fun->id : rs.trigger_fun_id;
+    int eff_target_fun_id = (rs.target_fun && is_live(rs.target_fun)) ? rs.target_fun->id : rs.target_fun_id;
+    int eff_trig_fun_id = (rs.trigger_fun && is_live(rs.trigger_fun)) ? rs.trigger_fun->id : rs.trigger_fun_id;
     splits_os << "{\"id\":" << rs.id
               << ",\"pass\":" << rs.pass_num
               << ",\"stage\":\"" << json_escape(rs.stage) << "\""
@@ -1486,7 +1496,7 @@ static void format_recorded_pass(const RecordedPass &rp, const PassOutCtx &ctx, 
     for (size_t pi = 0; pi < rs.products.size(); pi++) {
       if (pi > 0) splits_os << ",";
       const RecordedSplitProduct &p = rs.products[pi];
-      int p_fun_id = (p.es_ptr && p.es_ptr->fun && p.es_ptr->fun->live) ? p.es_ptr->fun->id : eff_target_fun_id;
+      int p_fun_id = (p.es_ptr && p.es_ptr->fun && is_live(p.es_ptr->fun)) ? p.es_ptr->fun->id : eff_target_fun_id;
       splits_os << "{\"id\":" << p.id
                 << ",\"is_new\":" << (p.is_new ? "true" : "false")
                 << ",\"moved_count\":" << p.moved_count
@@ -1500,7 +1510,7 @@ static void format_recorded_pass(const RecordedPass &rp, const PassOutCtx &ctx, 
     for (size_t ei = 0; ei < rs.affected_edges.size(); ei++) {
       if (ei > 0) splits_os << ",";
       const RecordedSplitEdge &e = rs.affected_edges[ei];
-      int eff_from_fun_id = (e.from_fun && e.from_fun->live) ? e.from_fun->id : e.from_fun_id;
+      int eff_from_fun_id = (e.from_fun && is_live(e.from_fun)) ? e.from_fun->id : e.from_fun_id;
       splits_os << "{\"edge_id\":" << e.edge_id
                 << ",\"from_es\":" << e.from_es
                 << ",\"from_fun_id\":" << eff_from_fun_id
@@ -1518,7 +1528,7 @@ static void format_recorded_pass(const RecordedPass &rp, const PassOutCtx &ctx, 
     for (size_t di = 0; di < rs.affected_defs.size(); di++) {
       if (di > 0) splits_os << ",";
       const RecordedSplitDef &d = rs.affected_defs[di];
-      int eff_def_fun_id = (d.fun && d.fun->live) ? d.fun->id : d.fun_id;
+      int eff_def_fun_id = (d.fun && is_live(d.fun)) ? d.fun->id : d.fun_id;
       splits_os << "{\"av_id\":" << d.av_id
                 << ",\"var_id\":" << d.var_id
                 << ",\"var_name\":\"" << json_escape(d.var_name) << "\""
@@ -1572,7 +1582,7 @@ static void format_recorded_pass(const RecordedPass &rp, const PassOutCtx &ctx, 
   for (size_t li = 0; li < es_list.size(); li++) {
     if (li > 0) full_os << ",";
     const RecordedES &res = *es_list[li];
-    Fun *cur_fun = (res.es && res.es->fun && res.es->fun->live) ? res.es->fun : res.fun;
+    Fun *cur_fun = (res.es && res.es->fun && is_live(res.es->fun)) ? res.es->fun : res.fun;
     int eff_fun_id = cur_fun ? cur_fun->id : res.fun_id;
     full_os << "{\"id\":" << res.id
             << ",\"fun_id\":" << eff_fun_id
@@ -1608,12 +1618,12 @@ static void format_recorded_pass(const RecordedPass &rp, const PassOutCtx &ctx, 
     for (size_t oi = 0; oi < res.out_edges.size(); oi++) {
       const RecordedEdge &edge = res.out_edges[oi];
       Fun *callee_f = (edge.to_es_ptr && edge.to_es_ptr->fun) ? edge.to_es_ptr->fun : edge.callee;
-      if (callee_f && !callee_f->live && (!edge.callee || !edge.callee->live)) continue;
+      if (callee_f && !is_live(callee_f) && (!edge.callee || !is_live(edge.callee))) continue;
       PNode *call_pn = edge.pnode;
       if (cur_fun && cur_fun->nmap && call_pn) {
         if (PNode *mapped = cur_fun->nmap->get(call_pn)) call_pn = mapped;
       }
-      if (call_pn && !call_pn->live && (!edge.pnode || !edge.pnode->live)) continue;
+      if (call_pn && !is_live(call_pn) && (!edge.pnode || !is_live(edge.pnode))) continue;
       if (!first_oe) full_os << ",";
       first_oe = false;
       full_os << "{\"id\":" << edge.id
@@ -1659,7 +1669,7 @@ static void format_recorded_pass(const RecordedPass &rp, const PassOutCtx &ctx, 
   for (size_t li = 0; li < rp.violations.size(); li++) {
     if (li > 0) full_os << ",";
     const RecordedViol &rviol = rp.violations[li];
-    Fun *vfun = (rviol.es && rviol.es->fun && rviol.es->fun->live) ? rviol.es->fun : rviol.fun;
+    Fun *vfun = (rviol.es && rviol.es->fun && is_live(rviol.es->fun)) ? rviol.es->fun : rviol.fun;
     int eff_fun_id = vfun ? vfun->id : rviol.fun_id;
     full_os << "{\"kind\":\"" << rviol.kind << "\""
             << ",\"av_id\":" << rviol.av_id
@@ -1729,74 +1739,21 @@ void dump_fun_list(FILE *fp, Vec<Fun *> &funs) {
   }
 }
 
-void dump_html(FA *fa, cchar *fn, cchar *cg_base) {
-  // `fn` is the program as named on the command line, and the explorer's
-  // output goes beside it; `cg_base` is where codegen wrote <cg_base>.c /
-  // .ll, which under pyc -x is a cache entry the user never sees (and which
-  // is renamed into place after this runs).
-  check_env_config();
-
-  // If no passes were recorded, record one now
-  if (g_recorded_passes.empty() && fa) {
-    html_record_fa_pass(fa, 0);
-  }
-
-  std::string base_fn(cg_base ? cg_base : fn);
-  std::string html_fn = std::string(fn) + ".html";
-  std::string json_fn = std::string(fn) + ".json";
-
-  // Phase 1: Source Files Lines
-  std::vector<std::string> source_lines;
-  std::ifstream src_file(fn);
-  if (src_file.is_open()) {
-    std::string line;
-    while (std::getline(src_file, line)) {
-      source_lines.push_back(line);
-    }
-  }
-
-  // Detect active backend at runtime and load generated C or LLVM IR lines if available
-  bool is_llvm_backend = false;
+// The explorer's JSON document. `source_lines` are the entry file's (the
+// document's phase1_source.lines); `files`, when given, every source file.
+// With `passes_out`, the passes go there and phase3_ifa.passes is empty.
+static std::string build_explorer_json(FA *fa, cchar *fn, const std::vector<std::string> &source_lines,
+                                       const std::vector<IfaExplorerSource> *files, bool is_llvm_backend,
+                                       const std::string &cg_lang, const std::string &cg_fn,
+                                       const std::vector<std::string> &cg_lines,
+                                       std::vector<IfaExplorerPass> *passes_out) {
   Vec<Fun *> *compiled_funs = (fa && fa->funs.n > 0) ? &fa->funs : (pdb ? &pdb->funs : nullptr);
-  if (compiled_funs) {
-    for (int fi = 0; fi < compiled_funs->n; fi++) {
-      Fun *f = (*compiled_funs)[fi];
-      if (f && f->llvm) {
-        is_llvm_backend = true;
-        break;
-      }
-    }
-  }
-  if (!is_llvm_backend && getenv("IFA_LLVM")) is_llvm_backend = true;
-
-  std::string cg_fn;
-  std::string cg_lang = is_llvm_backend ? "LLVM" : "C";
-  if (is_llvm_backend) {
-    std::string stem = base_fn;
-    size_t dot = stem.find_last_of('.');
-    if (dot != std::string::npos) stem = stem.substr(0, dot);
-    cg_fn = stem + ".ll";
-  } else {
-    cg_fn = base_fn + ".c";
-  }
-
-  std::vector<std::string> cg_lines;
-  {
-    std::ifstream cg_file(cg_fn);
-    if (cg_file.is_open()) {
-      std::string line;
-      while (std::getline(cg_file, line)) {
-        cg_lines.push_back(line);
-      }
-    }
-  }
-
   // Map each live Fun::id -> (start_line, end_line) (1-based) in cg_lines
   std::unordered_map<int, std::pair<int, int>> fun_cg_spans;
   if (compiled_funs && !cg_lines.empty()) {
     for (int fi = 0; fi < compiled_funs->n; fi++) {
       Fun *f = (*compiled_funs)[fi];
-      if (!f || !f->live || !f->cg_string || !*f->cg_string) continue;
+      if (!f || !is_live(f) || !f->cg_string || !*f->cg_string) continue;
       std::string needle = std::string(f->cg_string) + "(";
       int start_ln = 0, end_ln = 0;
       for (size_t li = 0; li < cg_lines.size(); li++) {
@@ -1856,7 +1813,22 @@ void dump_html(FA *fa, cchar *fn, cchar *cg_base) {
     if (i > 0) root << ",\n";
     root << "      \"" << json_escape(source_lines[i]) << "\"";
   }
-  root << "\n    ]\n  },\n";
+  root << "\n    ]";
+  if (files) {
+    // Every source file of the program, for functions in other files than
+    // the entry ("filename" on each function says which).
+    root << ",\n    \"files\": [";
+    for (size_t fi = 0; fi < files->size(); fi++) {
+      const IfaExplorerSource &src = (*files)[fi];
+      root << (fi ? ",\n" : "\n") << "      {\"path\": \"" << json_escape(src.path) << "\", \"lines\": [";
+      for (size_t li = 0; li < src.lines.size(); li++) {
+        root << (li ? "," : "") << "\"" << json_escape(src.lines[li]) << "\"";
+      }
+      root << "]}";
+    }
+    root << "\n    ]";
+  }
+  root << "\n  },\n";
 
   // Phase 2: CFG & SSU (Functions, Blocks, PNodes)
   struct RecordedContourCall {
@@ -1872,9 +1844,9 @@ void dump_html(FA *fa, cchar *fn, cchar *cg_base) {
       AEdge *ae = fa->all_aedges[ei];
       if (!ae || !ae->pnode) continue;
       Fun *callee_f = (ae->to && ae->to->fun) ? ae->to->fun : ae->fun;
-      if (!callee_f || !callee_f->live) continue;
+      if (!callee_f || !is_live(callee_f)) continue;
       Fun *caller_f = (ae->from && ae->from->fun) ? ae->from->fun : nullptr;
-      if (caller_f && !caller_f->live) continue;
+      if (caller_f && !is_live(caller_f)) continue;
       PNode *call_pn = ae->pnode;
       if (caller_f && caller_f->nmap) {
         if (PNode *mapped = caller_f->nmap->get(call_pn)) call_pn = mapped;
@@ -1901,11 +1873,11 @@ void dump_html(FA *fa, cchar *fn, cchar *cg_base) {
     for (const auto &kv : g_es_cur) {
       const RecordedES &res = kv.second;
       Fun *caller_f = (res.es && res.es->fun) ? res.es->fun : res.fun;
-      if (caller_f && !caller_f->live) continue;
+      if (caller_f && !is_live(caller_f)) continue;
       for (const RecordedEdge &re : res.out_edges) {
         if (re.pnode_id >= 0 && re.to_es >= 0) {
           Fun *callee_f = (re.to_es_ptr && re.to_es_ptr->fun) ? re.to_es_ptr->fun : re.callee;
-          if (callee_f && !callee_f->live) continue;
+          if (callee_f && !is_live(callee_f)) continue;
           PNode *call_pn = re.pnode;
           if (caller_f && caller_f->nmap && call_pn) {
             if (PNode *mapped = caller_f->nmap->get(call_pn)) call_pn = mapped;
@@ -1936,7 +1908,7 @@ void dump_html(FA *fa, cchar *fn, cchar *cg_base) {
     bool first_fn = true;
     for (int fi = 0; fi < compiled_funs->n; fi++) {
       Fun *f = (*compiled_funs)[fi];
-      if (!f || !f->live) continue;
+      if (!f || !is_live(f)) continue;
       if (!first_fn) root << ",\n";
       first_fn = false;
       bool is_clone = (f->sym && f->sym->fun && f->sym->fun != f);
@@ -1972,9 +1944,9 @@ void dump_html(FA *fa, cchar *fn, cchar *cg_base) {
       for (int ci = 0; ci < f->calls.n; ci++) {
         if (f->calls[ci].key && f->calls[ci].value) {
           PNode *caller_pn = f->calls[ci].key;
-          if (!caller_pn || !caller_pn->live) continue;
+          if (!caller_pn || !is_live(caller_pn)) continue;
           for (Fun *callee : *f->calls[ci].value) {
-            if (!callee || !callee->live) continue;
+            if (!callee || !is_live(callee)) continue;
             if (!first_call) root << ",";
             first_call = false;
             root << "{\"pnode_id\":" << caller_pn->id
@@ -1989,7 +1961,7 @@ void dump_html(FA *fa, cchar *fn, cchar *cg_base) {
       root << "        \"called_by\": [";
       bool first_cb = true;
       for (CallPoint *cp : f->called) {
-        if (!cp || !cp->fun || !cp->fun->live) continue;
+        if (!cp || !cp->fun || !is_live(cp->fun)) continue;
         if (!first_cb) root << ",";
         first_cb = false;
         root << "{\"caller_id\":" << cp->fun->id
@@ -2066,7 +2038,7 @@ void dump_html(FA *fa, cchar *fn, cchar *cg_base) {
              << ",\"type_str\":\"" << json_escape(v_type) << "\""
              << ",\"is_formal\":" << (is_formal_v ? "true" : "false")
              << ",\"is_internal\":" << (v->is_internal ? "true" : "false")
-             << ",\"is_live\":" << (v->live ? "true" : "false")
+             << ",\"is_live\":" << (is_live(v) ? "true" : "false")
              << ",\"avars\":[";
         bool first_va = true;
         for (int avi = 0; avi < v->avars.n; avi++) {
@@ -2074,7 +2046,7 @@ void dump_html(FA *fa, cchar *fn, cchar *cg_base) {
           AVar *av = v->avars[avi].value;
           if (!av) continue;
           EntrySet *es_contour = av->contour_is_entry_set ? (EntrySet *)av->contour : nullptr;
-          if (es_contour && es_contour->fun && !es_contour->fun->live) continue;
+          if (es_contour && es_contour->fun && !is_live(es_contour->fun)) continue;
           int cid = es_contour ? es_contour->id : -1;
           if (!first_va) root << ",";
           first_va = false;
@@ -2105,7 +2077,7 @@ void dump_html(FA *fa, cchar *fn, cchar *cg_base) {
         root << "            \"kind\": \"" << (pn->code ? code_string[pn->code->kind] : "UNKNOWN") << "\",\n";
         root << "            \"prim\": \"" << json_escape(pn->prim && pn->prim->name ? pn->prim->name : (pn->code && pn->code->prim && pn->code->prim->name ? pn->code->prim->name : "")) << "\",\n";
         root << "            \"line\": " << (pn->code ? pn->code->line() : 0) << ",\n";
-        root << "            \"live\": " << (pn->live ? "true" : "false") << ",\n";
+        root << "            \"live\": " << (is_live(pn) ? "true" : "false") << ",\n";
         root << "            \"fa_live\": " << (pn->fa_live ? "true" : "false") << ",\n";
         root << "            \"fa_noreturn\": " << (pn->fa_noreturn ? "true" : "false") << ",\n";
         root << "            \"fa_noreturn_raises\": " << (pn->fa_noreturn_raises ? "true" : "false") << ",\n";
@@ -2127,7 +2099,7 @@ void dump_html(FA *fa, cchar *fn, cchar *cg_base) {
           root << "{\"id\":" << v->id
                << ",\"name\":\"" << json_escape(v->sym && v->sym->name ? v->sym->name : "") << "\""
                << ",\"type\":\"" << json_escape(vtype) << "\""
-               << ",\"live\":" << (v->live ? "true" : "false") << "}";
+               << ",\"live\":" << (is_live(v) ? "true" : "false") << "}";
         }
         root << "],\n";
 
@@ -2142,7 +2114,7 @@ void dump_html(FA *fa, cchar *fn, cchar *cg_base) {
           root << "{\"id\":" << v->id
                << ",\"name\":\"" << json_escape(v->sym && v->sym->name ? v->sym->name : "") << "\""
                << ",\"type\":\"" << json_escape(vtype) << "\""
-               << ",\"live\":" << (v->live ? "true" : "false") << "}";
+               << ",\"live\":" << (is_live(v) ? "true" : "false") << "}";
         }
         root << "],\n";
 
@@ -2251,8 +2223,8 @@ void dump_html(FA *fa, cchar *fn, cchar *cg_base) {
     root << "    \"avar_info\": [";
     for (size_t k = 0; k < ids.size(); k++) {
       const AVarInfo &ai = g_av_info[ids[k]];
-      Fun *cur_fun = (ai.es && ai.es->fun && ai.es->fun->live) ? ai.es->fun : ai.fun;
-      Var *cur_var = (ai.av && ai.av->var && ai.av->var->live) ? ai.av->var : ai.var;
+      Fun *cur_fun = (ai.es && ai.es->fun && is_live(ai.es->fun)) ? ai.es->fun : ai.fun;
+      Var *cur_var = (ai.av && ai.av->var && is_live(ai.av->var)) ? ai.av->var : ai.var;
       if (k) root << ",";
       root << "[" << ids[k] << "," << (cur_var ? cur_var->id : ai.var_id) << "," << ai.var_id << "," << ai.contour_id
            << "," << (cur_fun ? cur_fun->id : ai.fun_id) << "," << ai.fun_id << ",\""
@@ -2268,6 +2240,16 @@ void dump_html(FA *fa, cchar *fn, cchar *cg_base) {
     bool keyframe = last && rp.summary_only;
     std::string summary_json, full_json;
     format_recorded_pass(rp, ctx, keyframe, rp.ess_count, rp.css_count, summary_json, full_json);
+    if (passes_out) {
+      IfaExplorerPass out;
+      out.pass = rp.pass_num;
+      out.summary_only = rp.summary_only && !keyframe;
+      out.keyframe = keyframe;
+      out.summary_json = std::move(summary_json);
+      if (!out.summary_only) out.data_json = std::move(full_json);
+      passes_out->push_back(std::move(out));
+      continue;
+    }
     if (pi > 0) root << ",\n";
     if (rp.summary_only && !keyframe) {
       root << "      {\"pass\": " << rp.pass_num << ", \"summary_only\": true, \"summary\": " << summary_json << "}";
@@ -2284,7 +2266,7 @@ void dump_html(FA *fa, cchar *fn, cchar *cg_base) {
     bool first_fc = true;
     for (int fi = 0; fi < compiled_funs->n; fi++) {
       Fun *f = (*compiled_funs)[fi];
-      if (!f || !f->live) continue;
+      if (!f || !is_live(f)) continue;
       if (!first_fc) root << ",\n";
       first_fc = false;
       bool is_clone = (f->sym && f->sym->fun && f->sym->fun != f);
@@ -2429,7 +2411,7 @@ void dump_html(FA *fa, cchar *fn, cchar *cg_base) {
         Sym *m = t->has[mi];
         if (!m) continue;
         // Skip elided/dead slots (matching cg_field_live)
-        if (!m->type || (m->var && !m->var->live)) {
+        if (!m->type || (m->var && !is_live(m->var))) {
           elided_count++;
           continue;
         }
@@ -2504,7 +2486,7 @@ void dump_html(FA *fa, cchar *fn, cchar *cg_base) {
   for (int ii = 0; ii < inlines.n; ii++) {
     InlineEvent *ie = inlines[ii];
     if (!ie) continue;
-    if (ie->caller && !ie->caller->live) continue;
+    if (ie->caller && !is_live(ie->caller)) continue;
     if (!first_inl) root << ",\n";
     first_inl = false;
     root << "      {\"kind\":\"" << inline_kind_name(ie->kind) << "\""
@@ -2531,7 +2513,73 @@ void dump_html(FA *fa, cchar *fn, cchar *cg_base) {
   root << "  }\n";
 
   root << "}\n";
-  std::string full_program_json = root.str();
+  return root.str();
+}
+
+void dump_html(FA *fa, cchar *fn, cchar *cg_base) {
+  // `fn` is the program as named on the command line, and the explorer's
+  // output goes beside it; `cg_base` is where codegen wrote <cg_base>.c /
+  // .ll, which under pyc -x is a cache entry the user never sees (and which
+  // is renamed into place after this runs).
+  check_env_config();
+
+  // If no passes were recorded, record one now
+  if (g_recorded_passes.empty() && fa) {
+    html_record_fa_pass(fa, 0);
+  }
+
+  std::string base_fn(cg_base ? cg_base : fn);
+  std::string html_fn = std::string(fn) + ".html";
+  std::string json_fn = std::string(fn) + ".json";
+
+  // Phase 1: Source Files Lines
+  std::vector<std::string> source_lines;
+  std::ifstream src_file(fn);
+  if (src_file.is_open()) {
+    std::string line;
+    while (std::getline(src_file, line)) {
+      source_lines.push_back(line);
+    }
+  }
+
+  // Detect active backend at runtime and load generated C or LLVM IR lines if available
+  bool is_llvm_backend = false;
+  Vec<Fun *> *compiled_funs = (fa && fa->funs.n > 0) ? &fa->funs : (pdb ? &pdb->funs : nullptr);
+  if (compiled_funs) {
+    for (int fi = 0; fi < compiled_funs->n; fi++) {
+      Fun *f = (*compiled_funs)[fi];
+      if (f && f->llvm) {
+        is_llvm_backend = true;
+        break;
+      }
+    }
+  }
+  if (!is_llvm_backend && getenv("IFA_LLVM")) is_llvm_backend = true;
+
+  std::string cg_fn;
+  std::string cg_lang = is_llvm_backend ? "LLVM" : "C";
+  if (is_llvm_backend) {
+    std::string stem = base_fn;
+    size_t dot = stem.find_last_of('.');
+    if (dot != std::string::npos) stem = stem.substr(0, dot);
+    cg_fn = stem + ".ll";
+  } else {
+    cg_fn = base_fn + ".c";
+  }
+
+  std::vector<std::string> cg_lines;
+  {
+    std::ifstream cg_file(cg_fn);
+    if (cg_file.is_open()) {
+      std::string line;
+      while (std::getline(cg_file, line)) {
+        cg_lines.push_back(line);
+      }
+    }
+  }
+
+  std::string full_program_json = build_explorer_json(fa, fn, source_lines, nullptr, is_llvm_backend, cg_lang,
+                                                      cg_fn, cg_lines, nullptr);
 
   // If dump-json is on, write pure JSON file
   if (ifa_dump_json) {
@@ -2585,6 +2633,37 @@ void dump_html(FA *fa, cchar *fn, cchar *cg_base) {
   }
   // Both sidecars are per compilation: `ifa a.v b.v` must not carry a's
   // passes or inline events into b's explorer.
+  reset_recording();
+  inline_events_reset();
+}
+
+IfaExplorerData ifa_explorer_data(FA *fa, const std::vector<IfaExplorerSource> &sources, cchar *cg_lang,
+                                  const std::vector<std::string> &cg_lines) {
+  check_env_config();
+  if (g_recorded_passes.empty() && fa) html_record_fa_pass(fa, 0);
+  IfaExplorerData out;
+  out.liveness_computed = ifa_live_marked;
+  g_assume_live = !ifa_live_marked;
+  static const std::vector<std::string> kNoLines;
+  const std::vector<std::string> &entry = sources.empty() ? kNoLines : sources[0].lines;
+  std::string lang = cg_lang ? cg_lang : "LLVM";
+  out.document_json = build_explorer_json(fa, sources.empty() ? "" : sources[0].path.c_str(), entry, &sources,
+                                          lang == "LLVM", lang, "", cg_lines, &out.passes);
+  g_assume_live = false;
+  reset_recording();
+  inline_events_reset();
+  return out;
+}
+
+void ifa_explorer_enable(bool on) {
+  ifa_explorer_recording = on ? 1 : 0;
+  if (on) {
+    fa_events_enable();
+    inline_events_enable();
+  }
+}
+
+void ifa_explorer_reset() {
   reset_recording();
   inline_events_reset();
 }

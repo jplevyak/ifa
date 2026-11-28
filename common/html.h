@@ -4,6 +4,8 @@
 #include "common.h"
 #include <stdio.h>
 #include "vec.h"
+#include <string>
+#include <vector>
 
 class Sym;
 class Fun;
@@ -22,16 +24,58 @@ extern int ifa_open_html;
 extern int ifa_html_max_size_mb;
 extern int ifa_dump_json;
 
+// Set by ifa_explorer_enable: an embedder captures each run's explorer data
+// with ifa_explorer_data instead of dump_html writing files.
+extern int ifa_explorer_recording;
+
 // True when any explorer output was asked for. Every recording hook in
 // ifa/analysis tests this and nothing else, so with no output requested
 // the hooks cost one branch each.
-inline bool html_telemetry_on() { return ifa_dump_html || ifa_dump_json || ifa_open_html; }
+inline bool html_telemetry_on() {
+  return ifa_dump_html || ifa_dump_json || ifa_open_html || ifa_explorer_recording;
+}
 
 // Write <source_fn>.html and/or <source_fn>.json. `source_fn` is the
 // program as the user named it (read for the source view, and the explorer
 // is written beside it); `cg_base` is where codegen wrote <cg_base>.c /
 // .ll -- they differ under pyc -x, whose codegen output lives in the cache.
 void dump_html(FA *fa, cchar *source_fn, cchar *cg_base);
+
+// The explorer's data for the run just analyzed, as a value, for an embedder
+// that runs IFA many times (langwb records each run). Unlike dump_html it
+// reads no files: the caller passes the program's source files (the first is
+// the entry; a function's "filename" selects among them) and the generated
+// code. The document's phase3_ifa.passes is empty; the passes come
+// separately, in order, so they can be stored and served one at a time.
+// Pass data is delta-v1, as in the document: a reader rebuilds pass N by
+// applying passes 1..N (a keyframe replaces the state). If the run failed
+// before liveness was computed, everything recorded counts as live, so a
+// failed run still has functions and AVars to show. Recording is reset
+// after the call, as after dump_html.
+struct IfaExplorerSource {
+  std::string path;
+  std::vector<std::string> lines;
+};
+struct IfaExplorerPass {
+  int pass = 0;
+  bool summary_only = false;
+  bool keyframe = false;
+  std::string summary_json;
+  std::string data_json;  // empty when summary_only
+};
+struct IfaExplorerData {
+  std::string document_json;
+  std::vector<IfaExplorerPass> passes;
+  bool liveness_computed = true;
+};
+IfaExplorerData ifa_explorer_data(FA *fa, const std::vector<IfaExplorerSource> &sources,
+                                  cchar *cg_lang, const std::vector<std::string> &cg_lines);
+// Turns per-run recording for ifa_explorer_data on or off (it also enables
+// the FA and inlining event sidecars the explorer reads).
+void ifa_explorer_enable(bool on);
+// Drops everything recorded for the current run (called by ifa_reset, so a
+// run that is not captured cannot leak passes into the next).
+void ifa_explorer_reset();
 void html_record_fa_pass(FA *fa, int pass);
 void html_finalize_fa_pass(FA *fa, int pass);
 void html_record_es_split(FA *fa, int stage, cchar *sub_kind, EntrySet *es, AVar *trigger_av, MPosition *avpos,

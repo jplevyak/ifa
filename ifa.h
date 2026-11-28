@@ -203,6 +203,9 @@ void ifa_init(IFACallbacks *callbacks);
 // pattern.cc and ast.cc state, and nulls all sym_* global pointers
 // (`init_ast` will recreate them on the next init).
 void ifa_reset();
+// Set once ifa_analyze has computed liveness (mark_live_code); 0 when it
+// failed before, or before any run.
+extern int ifa_live_marked;
 int ifa_analyze(cchar *fn);
 int ifa_optimize();
 void ifa_phase(cchar *tag);  // PYC_DBG_PHASES=1: wall seconds since the last call, per pipeline stage
