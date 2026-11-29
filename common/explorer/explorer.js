@@ -337,7 +337,10 @@ if (srcCodegenMeta) {
 const srcFiles = (DATA.phase1_source.files && DATA.phase1_source.files.length) ? DATA.phase1_source.files : null;
 let currentSrcFile = 0;
 function srcFileIndexOf(filename) {
-  if (!srcFiles || !filename) return -1;
+  if (!srcFiles) return -1;
+  // No file, or the embedder's name for a program given as text: the entry
+  // file, which is files[0].
+  if (!filename || filename === '<input>') return 0;
   const base = filename.split('/').pop();
   let found = srcFiles.findIndex(sf => sf.path === filename);
   if (found < 0) found = srcFiles.findIndex(sf => sf.path.endsWith('/' + filename));
@@ -346,6 +349,9 @@ function srcFileIndexOf(filename) {
 }
 function funInCurrentSrcFile(f) {
   return !srcFiles || srcFileIndexOf(f.filename) === currentSrcFile;
+}
+function srcFileLabel(sf) {
+  return sf.path ? sf.path : '<input>';
 }
 function currentSrcLines() {
   return srcFiles ? (srcFiles[currentSrcFile].lines || []) : (DATA.phase1_source.lines || []);
@@ -410,7 +416,7 @@ function showSrcFile(idx) {
   buildPyLineMap();
   renderSourceViewer();
   if (srcFileSelect) srcFileSelect.value = String(idx);
-  if (srcPyHeaderTitle) srcPyHeaderTitle.textContent = `📜 Source (${srcFiles[idx].path})`;
+  if (srcPyHeaderTitle) srcPyHeaderTitle.textContent = `📜 Source (${srcFileLabel(srcFiles[idx])})`;
 }
 const srcFileSelect = srcFiles ? document.createElement('select') : null;
 if (srcFileSelect) {
@@ -419,14 +425,14 @@ if (srcFileSelect) {
   srcFiles.forEach((sf, i) => {
     const opt = document.createElement('option');
     opt.value = String(i);
-    opt.textContent = sf.path.split('/').pop();
-    opt.title = sf.path;
+    opt.textContent = srcFileLabel(sf).split('/').pop();
+    opt.title = srcFileLabel(sf);
     srcFileSelect.appendChild(opt);
   });
   srcFileSelect.addEventListener('change', () => showSrcFile(parseInt(srcFileSelect.value, 10)));
   const jump = document.getElementById('src-fun-jump-select');
   if (jump && jump.parentNode) jump.parentNode.insertBefore(srcFileSelect, jump.previousElementSibling || jump);
-  if (srcPyHeaderTitle) srcPyHeaderTitle.textContent = `📜 Source (${srcFiles[0].path})`;
+  if (srcPyHeaderTitle) srcPyHeaderTitle.textContent = `📜 Source (${srcFileLabel(srcFiles[0])})`;
 }
 
 const cgViewer = document.getElementById('codegen-code-viewer');
