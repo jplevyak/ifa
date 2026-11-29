@@ -91,10 +91,14 @@ static AType *element_type(CreationSet *cs) {
   return t;
 }
 
+// Orders by nesting depth, ties by Fun::id: qsort is not stable, and glibc's
+// and BSD libc's sorts leave ties in different orders, which moved clone ids
+// (and emitted code) between Linux and macOS (review 2026-11-28 follow-up #1).
 int compar_fun_nesting(const void *ai, const void *aj) {
-  int i = (*(Fun **)ai)->sym->nesting_depth;
-  int j = (*(Fun **)aj)->sym->nesting_depth;
-  return (i > j) ? 1 : ((i < j) ? -1 : 0);
+  const Fun *a = *(const Fun *const *)ai, *b = *(const Fun *const *)aj;
+  int i = a->sym->nesting_depth, j = b->sym->nesting_depth;
+  if (i != j) return (i > j) ? 1 : -1;
+  return (a->id > b->id) ? 1 : ((a->id < b->id) ? -1 : 0);
 }
 
 // object inlining placeholder
@@ -2121,9 +2125,9 @@ static int clone_functions() {
   Vec<Fun *> fs;
   fs.copy(fa->funs);
   // ifa/issues/112: hash the INPUT order and the post-sort PROCESSING
-  // order. compar_fun_nesting keys on nesting_depth alone -- a coarse
-  // key with many ties -- and qsort is not stable, so if the input
-  // moves, the tie order moves with it. Processing order matters
+  // order. compar_fun_nesting keys on nesting_depth, ties broken by
+  // Fun::id, so the processing order no longer depends on the input
+  // order or on the libc's qsort. Processing order matters
   // because concretize_types() below MINTS type Syms, so it decides
   // which Vars end up sharing a type.
   static int dbg_cf = -1;
