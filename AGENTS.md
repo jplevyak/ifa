@@ -5,6 +5,10 @@ This file provides guidance to AI Agents when working with code in this reposito
 ## Build
 
 Prerequisites: Boehm GC, PCRE, and [dparser](https://github.com/jplevyak/dparser) (built with `D_USE_GC=1`).
+When a dparser checkout sits beside ifa as `../dparser` (pyc and langwb vendor both as
+subtrees that way), the Makefile uses its headers, `libdparse_gc.a` and `make_dparser`
+instead of an installed copy; otherwise it uses the installed dparser. Override with
+`DPARSER_DIR=`.
 
 ```bash
 make              # Build ifa executable, libifa_gc.a, and ifa.cat man page

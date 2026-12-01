@@ -71,7 +71,29 @@ ifdef VALGRIND
 CFLAGS += -DVALGRIND_TEST
 endif
 
-CFLAGS += -I. -Icommon -Iif1 -Ifrontend -Ioptimize -Icodegen -Ianalysis -I/opt/homebrew/include
+# DParser. When a dparser checkout sits beside ifa (../dparser: the layout of
+# every project that vendors both as subtrees, e.g. pyc and langwb), use its
+# headers, archive and make_dparser, never a system install: a header from
+# one dparser and an archive from another disagree on D_Parser's layout.
+# The parent project builds it first; the rule below only covers `make -C ifa`
+# on a fresh tree. Otherwise (a standalone ifa), the installed dparser.
+DPARSER_DIR ?= $(if $(wildcard ../dparser/dparse.h),$(abspath ../dparser))
+ifneq ($(DPARSER_DIR),)
+  DPARSER_LIB  = $(DPARSER_DIR)/libdparse_gc.a
+  MAKE_DPARSER = $(DPARSER_DIR)/make_dparser
+  DPARSER_DEPS = $(DPARSER_LIB) $(MAKE_DPARSER)
+  DPARSER_INC  = -I$(DPARSER_DIR)
+else
+  DPARSER_LIB  = -ldparse_gc
+  MAKE_DPARSER = make_dparser
+  DPARSER_DEPS =
+  DPARSER_INC  =
+endif
+
+# $(DPARSER_INC) after ifa's own directories (dparser's also holds a parse.h
+# and an arg.h, which would shadow frontend/parse.h and common/arg.h) and
+# before every system include directory (an installed dparse.h).
+CFLAGS += -I. -Icommon -Iif1 -Ifrontend -Ioptimize -Icodegen -Ianalysis $(DPARSER_INC) -I/opt/homebrew/include
 LDFLAGS += -L/usr/local/lib -L/opt/homebrew/lib
 
 # GC configuration
@@ -107,7 +129,7 @@ LDFLAGS_EXEC = $(LDFLAGS) # path/rpath flags for executables; LLVM_LDFLAGS added
 CFLAGS += -std=c++23
 CPPFLAGS += $(CFLAGS)
 
-LIBS += -ldparse_gc -lm
+LIBS += $(DPARSER_LIB) -lm
 ifneq ($(OS_TYPE),CYGWIN)
 ifneq ($(OS_TYPE),Darwin)
   LIBS += -lrt
@@ -221,14 +243,24 @@ ifa.cat: ifa.1
 	rm -f ifa.cat
 	nroff -man ifa.1 | sed -e 's/.//g' > ifa.cat
 
-frontend/v.g.d_parser.cc: frontend/v.g frontend/c.g
-	(cd frontend && make_dparser -v -Xcc -I v.g)
+frontend/v.g.d_parser.cc: frontend/v.g frontend/c.g $(DPARSER_DEPS)
+	(cd frontend && $(MAKE_DPARSER) -v -Xcc -I v.g)
 
-frontend/python.g.d_parser.cc: frontend/python.g
-	(cd frontend && make_dparser -v -Xcc -I python.g)
+frontend/python.g.d_parser.cc: frontend/python.g $(DPARSER_DEPS)
+	(cd frontend && $(MAKE_DPARSER) -v -Xcc -I python.g)
 
-%.g.d_parser.cc: %.g
-	make_dparser -v -Xcc -I $<
+%.g.d_parser.cc: %.g $(DPARSER_DEPS)
+	$(MAKE_DPARSER) -v -Xcc -I $<
+
+# Only when missing (no FORCE): a parent project that vendors dparser
+# rebuilds it before recursing here, and two makes in one dparser race.
+ifneq ($(DPARSER_DIR),)
+$(DPARSER_LIB):
+	$(MAKE) -C $(DPARSER_DIR) D_USE_GC=1 libdparse_gc.a make_dparser
+$(MAKE_DPARSER): | $(DPARSER_LIB)
+# Relink the executables when the archive changes.
+$(IFA) ifa-test: $(DPARSER_LIB)
+endif
 
 LICENSE.i: LICENSE
 	rm -f LICENSE.i
