@@ -1660,6 +1660,25 @@ bool emit_send_index_load(EmitCtx &ctx, PNode *pn) {
     return true;
   }
 
+  // Closure (Type_FUN, a struct: its function, then its captures): a
+  // constant index is a struct slot, as a call unpacks it (langwb's
+  // `closure_capture(c, k)` reads slot k + 1). Not a list.
+  if (Sym *ct = closure_fun_type(pn->rvals.v[o])) {
+    llvm::StructType *cs = sym_to_llvm_struct(ct);
+    auto *ci = llvm::dyn_cast<llvm::ConstantInt>(idx);
+    if (!cs || !ci || ci->getSExtValue() < 0 ||
+        ci->getSExtValue() >= (int64_t)cs->getNumElements()) {
+      codegen_fail(pn, "a closure is indexed by a constant in range");
+      return false;
+    }
+    unsigned i = (unsigned)ci->getSExtValue();
+    llvm::Value *gep = Builder->CreateStructGEP(cs, obj, i);
+    llvm::Value *loaded = Builder->CreateLoad(cs->getElementType(i), gep,
+                                              cg_get_string(dst_v) ? cg_get_string(dst_v) : "");
+    put_result(ctx, dst_v, coerce_slot_value(loaded, elem_ty));
+    return true;
+  }
+
   // List (not vector, not RECORD): GEP through _CG_list_ptr(obj)
   if (t && !t->is_vector && t->type_kind != Type_RECORD) {
     llvm::Value *data = load_list_data_ptr(obj);
