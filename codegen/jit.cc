@@ -132,7 +132,11 @@ static int llvm_jit_execute_impl(int argc, char **argv, bool do_fork) {
   int status = 0;
   if (waitpid(pid, &status, 0) < 0)
     fail("JIT: waitpid failed: %s", strerror(errno));
-  return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+  // A signal is 128 + its number, as a shell reports it, so a caller can
+  // say which (a crash is not an exit(1)).
+  if (WIFEXITED(status)) return WEXITSTATUS(status);
+  if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
+  return 1;
 }
 
 int llvm_jit_execute(int argc, char **argv) { return llvm_jit_execute_impl(argc, argv, true); }
