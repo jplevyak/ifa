@@ -2516,18 +2516,30 @@ static std::string build_explorer_json(FA *fa, cchar *fn, const std::vector<std:
   return root.str();
 }
 
-std::string ifa_explorer_html(cchar *title, const std::string &json) {
+std::string ifa_explorer_html(cchar *title, const std::string &json, const IfaExplorerPage &look) {
   std::string page;
   page += "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n";
   page += "<meta charset=\"UTF-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">\n";
-  page += "<meta name=\"color-scheme\" content=\"dark\">\n";
-  page += "<title>pyc Compiler Explorer - " + html_escape_str(title ? title : "") + "</title>\n";
+  if (look.theme_css.empty()) page += "<meta name=\"color-scheme\" content=\"dark\">\n";
+  page += "<title>" + html_escape_str(look.brand.c_str()) + " - " + html_escape_str(title ? title : "") + "</title>\n";
   // Modern Embedded CSS
   page += "<style>\n";
   page += kExplorerCss;
+  if (!look.theme_css.empty()) page += "\n/* embedder theme */\n" + look.theme_css + "\n";
   page += "</style>\n</head>\n<body>\n";
-  // Application Layout HTML
-  page += kExplorerHtml;
+  // Application Layout HTML, with the embedder's name and home link
+  std::string body = kExplorerHtml;
+  std::string home;
+  if (!look.home_href.empty())
+    home = "<a class=\"header-home\" href=\"" + html_escape_str(look.home_href.c_str()) + "\">" +
+           html_escape_str(look.home_label.empty() ? "back" : look.home_label.c_str()) + "</a>";
+  auto subst = [&](const std::string &key, const std::string &val) {
+    size_t at = body.find(key);
+    if (at != std::string::npos) body.replace(at, key.size(), val);
+  };
+  subst("@@BRAND@@", html_escape_str(look.brand.c_str()));
+  subst("@@HOME@@", home);
+  page += body;
   // Embed Compilation JSON Dataset
   page += "<script id=\"pyc-compiler-data\" type=\"application/json\">\n";
   page += json;

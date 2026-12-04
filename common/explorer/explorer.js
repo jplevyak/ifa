@@ -1,6 +1,12 @@
 
 const DATA = JSON.parse(document.getElementById('pyc-compiler-data').textContent);
 
+// Theme colors live in CSS custom properties (explorer.css :root, which an
+// embedder may override); SVG attributes and Cytoscape need them resolved.
+function cv(name) {
+  return getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+}
+
 const totalPasses = (DATA.phase3_ifa && DATA.phase3_ifa.passes) ? DATA.phase3_ifa.passes.length : 0;
 let currentPassIndex = 0;
 
@@ -243,37 +249,37 @@ function renderTrajectoryChart() {
 
     const tip = `Pass ${passNum}: ${s.ess_count || 0} EntrySets, ${s.css_count || 0} CreationSets, ${s.violations_count || 0} Violations`;
     dotsAndLabels += `
-      <circle cx="${x}" cy="${yEss}" r="4.5" fill="#38bdf8" style="cursor:pointer;" onclick="jumpToPassContour(${passNum})"><title>${tip}</title></circle>
-      <circle cx="${x}" cy="${yCss}" r="4.5" fill="#a855f7" style="cursor:pointer;" onclick="jumpToPassContour(${passNum})"><title>${tip}</title></circle>
-      <circle cx="${x}" cy="${yViol}" r="4" fill="#ef4444" style="cursor:pointer;" onclick="jumpToPassContour(${passNum})"><title>${tip}</title></circle>
+      <circle cx="${x}" cy="${yEss}" r="4.5" fill="${cv('--primary')}" style="cursor:pointer;" onclick="jumpToPassContour(${passNum})"><title>${tip}</title></circle>
+      <circle cx="${x}" cy="${yCss}" r="4.5" fill="${cv('--accent-purple')}" style="cursor:pointer;" onclick="jumpToPassContour(${passNum})"><title>${tip}</title></circle>
+      <circle cx="${x}" cy="${yViol}" r="4" fill="${cv('--accent-red')}" style="cursor:pointer;" onclick="jumpToPassContour(${passNum})"><title>${tip}</title></circle>
     `;
     if (idx % labelStride === 0 || idx === passes.length - 1) {
-      dotsAndLabels += `<text x="${x}" y="${h - 10}" fill="#64748b" font-size="11" text-anchor="middle">P${passNum}</text>`;
+      dotsAndLabels += `<text x="${x}" y="${h - 10}" fill="${cv('--text-dim')}" font-size="11" text-anchor="middle">P${passNum}</text>`;
     }
   });
 
   container.innerHTML = `
     <svg width="${w}" height="${h}" style="background:var(--code-bg); border-radius:6px; display:block;">
       <!-- Grid lines & Y-axis labels -->
-      <line x1="${padL}" y1="${getY(0)}" x2="${w-padR}" y2="${getY(0)}" stroke="#334155" stroke-width="1"/>
-      <text x="${padL - 8}" y="${getY(0) + 4}" fill="#64748b" font-size="11" text-anchor="end">0</text>
-      <line x1="${padL}" y1="${getY(Math.round(maxVal/2))}" x2="${w-padR}" y2="${getY(Math.round(maxVal/2))}" stroke="#1e293b" stroke-dasharray="4"/>
-      <text x="${padL - 8}" y="${getY(Math.round(maxVal/2)) + 4}" fill="#64748b" font-size="11" text-anchor="end">${Math.round(maxVal/2)}</text>
-      <line x1="${padL}" y1="${getY(maxVal)}" x2="${w-padR}" y2="${getY(maxVal)}" stroke="#1e293b" stroke-dasharray="4"/>
-      <text x="${padL - 8}" y="${getY(maxVal) + 4}" fill="#64748b" font-size="11" text-anchor="end">${maxVal}</text>
+      <line x1="${padL}" y1="${getY(0)}" x2="${w-padR}" y2="${getY(0)}" stroke="${cv('--bg-tertiary')}" stroke-width="1"/>
+      <text x="${padL - 8}" y="${getY(0) + 4}" fill="${cv('--text-dim')}" font-size="11" text-anchor="end">0</text>
+      <line x1="${padL}" y1="${getY(Math.round(maxVal/2))}" x2="${w-padR}" y2="${getY(Math.round(maxVal/2))}" stroke="${cv('--bg-secondary')}" stroke-dasharray="4"/>
+      <text x="${padL - 8}" y="${getY(Math.round(maxVal/2)) + 4}" fill="${cv('--text-dim')}" font-size="11" text-anchor="end">${Math.round(maxVal/2)}</text>
+      <line x1="${padL}" y1="${getY(maxVal)}" x2="${w-padR}" y2="${getY(maxVal)}" stroke="${cv('--bg-secondary')}" stroke-dasharray="4"/>
+      <text x="${padL - 8}" y="${getY(maxVal) + 4}" fill="${cv('--text-dim')}" font-size="11" text-anchor="end">${maxVal}</text>
 
       <!-- Paths -->
-      <path d="${essPath}" fill="none" stroke="#38bdf8" stroke-width="2"/>
-      <path d="${cssPath}" fill="none" stroke="#a855f7" stroke-width="2"/>
-      <path d="${violPath}" fill="none" stroke="#ef4444" stroke-width="2"/>
+      <path d="${essPath}" fill="none" stroke="${cv('--primary')}" stroke-width="2"/>
+      <path d="${cssPath}" fill="none" stroke="${cv('--accent-purple')}" stroke-width="2"/>
+      <path d="${violPath}" fill="none" stroke="${cv('--accent-red')}" stroke-width="2"/>
 
       <!-- Interactive Data Points & X-axis labels -->
       ${dotsAndLabels}
 
       <!-- Legend -->
-      <circle cx="${padL + 10}" cy="18" r="4" fill="#38bdf8"/><text x="${padL + 20}" y="22" fill="#94a3b8" font-size="12">EntrySets (ESS)</text>
-      <circle cx="${padL + 150}" cy="18" r="4" fill="#a855f7"/><text x="${padL + 160}" y="22" fill="#94a3b8" font-size="12">CreationSets (CSS)</text>
-      <circle cx="${padL + 300}" cy="18" r="4" fill="#ef4444"/><text x="${padL + 310}" y="22" fill="#94a3b8" font-size="12">Violations</text>
+      <circle cx="${padL + 10}" cy="18" r="4" fill="${cv('--primary')}"/><text x="${padL + 20}" y="22" fill="${cv('--text-muted')}" font-size="12">EntrySets (ESS)</text>
+      <circle cx="${padL + 150}" cy="18" r="4" fill="${cv('--accent-purple')}"/><text x="${padL + 160}" y="22" fill="${cv('--text-muted')}" font-size="12">CreationSets (CSS)</text>
+      <circle cx="${padL + 300}" cy="18" r="4" fill="${cv('--accent-red')}"/><text x="${padL + 310}" y="22" fill="${cv('--text-muted')}" font-size="12">Violations</text>
     </svg>
   `;
 }
@@ -651,11 +657,11 @@ function showCgNodeInspector(fId) {
     <div class="prop-row"><span>Direct Callees:</span><span class="prop-val">${outNodes.length} visible ${hiddenCount > 0 ? '(' + hiddenCount + ' hidden)' : ''}</span></div>
     ${desc.size > 0 ? `<div class="prop-row"><span>Subtree Total:</span><span class="prop-val">${visibleDescCount} visible, ${hiddenDescCount} hidden</span></div>` : ''}
     <div style="margin-top:0.75rem; display:flex; flex-direction:column; gap:0.4rem;">
-      ${hiddenDescCount > 0 || isSubtreeCollapsed ? `<button class="btn-sm" style="background:#059669; color:#fff; font-weight:600;" id="btn-uncollapse-subtree">⊞⊞ Uncollapse Subtree (+${hiddenDescCount})</button>` : ''}
-      ${hiddenCount > 0 ? `<button class="btn-sm" style="background:#d97706; color:#fff; font-weight:600;" id="btn-expand-node">⊞ Expand Direct Callees (+${hiddenCount})</button>` : ''}
+      ${hiddenDescCount > 0 || isSubtreeCollapsed ? `<button class="btn-sm" style="background:var(--btn-green); color:var(--on-accent); font-weight:600;" id="btn-uncollapse-subtree">⊞⊞ Uncollapse Subtree (+${hiddenDescCount})</button>` : ''}
+      ${hiddenCount > 0 ? `<button class="btn-sm" style="background:var(--btn-amber); color:var(--on-accent); font-weight:600;" id="btn-expand-node">⊞ Expand Direct Callees (+${hiddenCount})</button>` : ''}
       ${desc.size > 0 && (visibleDescCount > 0 || outNodes.length > 0) ? `<button class="btn-sm" style="background:var(--bg-tertiary); color:var(--text-main); border:1px solid var(--border);" id="btn-collapse-subtree">⊟ Collapse Subtree</button>` : ''}
       <div style="display:flex; gap:0.4rem;">
-        <button class="btn-sm" style="flex:1; background:var(--primary-hover); color:#fff; font-weight:600;" id="btn-jump-cfg">Inspect CFG &rarr;</button>
+        <button class="btn-sm" style="flex:1; background:var(--primary-hover); color:var(--on-accent); font-weight:600;" id="btn-jump-cfg">Inspect CFG &rarr;</button>
         <button class="btn-sm" style="background:var(--bg-tertiary); color:var(--text-main);" id="btn-close-inspector">✕</button>
       </div>
     </div>
@@ -1002,12 +1008,12 @@ function initCallGraph() {
         'label': 'data(displayName)',
         'font-family': 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
         'font-size': '11px',
-        'color': '#f8fafc',
+        'color': cv('--text-main'),
         'text-valign': 'center',
         'text-halign': 'center',
-        'background-color': '#1e293b',
+        'background-color': cv('--bg-secondary'),
         'border-width': 2,
-        'border-color': '#475569',
+        'border-color': cv('--border-strong'),
         'shape': 'round-rectangle',
         'padding': '8px',
         'width': 'label',
@@ -1021,32 +1027,32 @@ function initCallGraph() {
     {
       selector: 'node.user-node',
       style: {
-        'background-color': '#0369a1',
-        'border-color': '#38bdf8',
-        'color': '#ffffff'
+        'background-color': cv('--node-user-bg'),
+        'border-color': cv('--primary'),
+        'color': cv('--node-user-text')
       }
     },
     {
       selector: 'node.entry-node',
       style: {
-        'background-color': '#065f46',
-        'border-color': '#34d399',
+        'background-color': cv('--node-entry-bg'),
+        'border-color': cv('--node-entry-border'),
         'border-width': 3,
-        'color': '#ecfdf5'
+        'color': cv('--node-entry-text')
       }
     },
     {
       selector: 'node.runtime-node',
       style: {
-        'background-color': '#1e293b',
-        'border-color': '#64748b',
-        'color': '#cbd5e1'
+        'background-color': cv('--bg-secondary'),
+        'border-color': cv('--text-dim'),
+        'color': cv('--text-soft')
       }
     },
     {
       selector: 'node.can-raise',
       style: {
-        'border-color': '#f97316'
+        'border-color': cv('--accent-orange')
       }
     },
     {
@@ -1059,14 +1065,14 @@ function initCallGraph() {
     {
       selector: 'node.has-hidden',
       style: {
-        'border-color': '#f59e0b',
+        'border-color': cv('--accent-amber'),
         'border-width': 2.5
       }
     },
     {
       selector: 'node.collapsed-subtree',
       style: {
-        'border-color': '#f59e0b',
+        'border-color': cv('--accent-amber'),
         'border-width': 3,
         'border-style': 'dashed'
       }
@@ -1075,8 +1081,8 @@ function initCallGraph() {
       selector: 'edge',
       style: {
         'width': 1.5,
-        'line-color': '#475569',
-        'target-arrow-color': '#475569',
+        'line-color': cv('--border-strong'),
+        'target-arrow-color': cv('--border-strong'),
         'target-arrow-shape': 'triangle',
         'arrow-scale': 1.0,
         'curve-style': 'bezier',
@@ -1088,10 +1094,10 @@ function initCallGraph() {
     {
       selector: 'node.selected-focus',
       style: {
-        'border-color': '#facc15',
+        'border-color': cv('--yellow-text'),
         'border-width': 4,
-        'background-color': '#ca8a04',
-        'color': '#ffffff',
+        'background-color': cv('--focus-bg'),
+        'color': cv('--focus-text'),
         'opacity': 1.0,
         'z-index': 999
       }
@@ -1099,9 +1105,9 @@ function initCallGraph() {
     {
       selector: 'node.caller-focus',
       style: {
-        'border-color': '#4ade80',
+        'border-color': cv('--green-text'),
         'border-width': 3,
-        'color': '#ffffff',
+        'color': cv('--node-focus-text'),
         'opacity': 1.0,
         'z-index': 990
       }
@@ -1109,9 +1115,9 @@ function initCallGraph() {
     {
       selector: 'node.callee-focus',
       style: {
-        'border-color': '#38bdf8',
+        'border-color': cv('--primary'),
         'border-width': 3,
-        'color': '#ffffff',
+        'color': cv('--node-focus-text'),
         'opacity': 1.0,
         'z-index': 990
       }
@@ -1119,8 +1125,8 @@ function initCallGraph() {
     {
       selector: 'edge.caller-edge',
       style: {
-        'line-color': '#4ade80',
-        'target-arrow-color': '#4ade80',
+        'line-color': cv('--green-text'),
+        'target-arrow-color': cv('--green-text'),
         'width': 3,
         'opacity': 1.0,
         'z-index': 995
@@ -1129,8 +1135,8 @@ function initCallGraph() {
     {
       selector: 'edge.callee-edge',
       style: {
-        'line-color': '#38bdf8',
-        'target-arrow-color': '#38bdf8',
+        'line-color': cv('--primary'),
+        'target-arrow-color': cv('--primary'),
         'width': 3,
         'opacity': 1.0,
         'z-index': 995
@@ -1740,8 +1746,8 @@ function renderCFGForFunction(funId) {
       }).join(' ');
 
       let statusBadge = '';
-      if (!pn.live && !pn.fa_live) statusBadge = ' <span class="badge" style="background:#475569; color:#cbd5e1; font-size:0.65rem;">DEAD</span>';
-      else if (!pn.live && pn.fa_live) statusBadge = ' <span class="badge" style="background:#334155; color:#94a3b8; font-size:0.65rem;">FOLDED</span>';
+      if (!pn.live && !pn.fa_live) statusBadge = ' <span class="badge" style="background:var(--border-strong); color:var(--text-soft); font-size:0.65rem;">DEAD</span>';
+      else if (!pn.live && pn.fa_live) statusBadge = ' <span class="badge" style="background:var(--bg-tertiary); color:var(--text-muted); font-size:0.65rem;">FOLDED</span>';
 
       const lineCell = pn.line > 0 ? `<a href="#" onclick="jumpToSource(${pn.line}); return false;">${pn.line}</a>` : '-';
 
@@ -1881,12 +1887,12 @@ function renderCFGGraph(f) {
             'label': 'data(label)',
             'font-family': 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
             'font-size': '11px',
-            'color': '#f8fafc',
+            'color': cv('--text-main'),
             'text-valign': 'center',
             'text-halign': 'center',
-            'background-color': '#1e293b',
+            'background-color': cv('--bg-secondary'),
             'border-width': 2,
-            'border-color': '#475569',
+            'border-color': cv('--border-strong'),
             'shape': 'round-rectangle',
             'padding': '12px',
             'width': 'label',
@@ -1901,27 +1907,27 @@ function renderCFGGraph(f) {
         },
         {
           selector: 'node.pnode-send',
-          style: { 'background-color': '#2e1065', 'border-color': '#a855f7', 'color': '#f3e8ff' }
+          style: { 'background-color': cv('--cfg-send-bg'), 'border-color': cv('--accent-purple'), 'color': cv('--cfg-send-text') }
         },
         {
           selector: 'node.pnode-if',
-          style: { 'background-color': '#431407', 'border-color': '#f97316', 'color': '#ffedd5' }
+          style: { 'background-color': cv('--cfg-if-bg'), 'border-color': cv('--accent-orange'), 'color': cv('--cfg-if-text') }
         },
         {
           selector: 'node.pnode-goto',
-          style: { 'background-color': '#1e1b4b', 'border-color': '#6366f1', 'color': '#e0e7ff' }
+          style: { 'background-color': cv('--cfg-goto-bg'), 'border-color': cv('--cfg-goto-border'), 'color': cv('--cfg-goto-text') }
         },
         {
           selector: 'node.pnode-label',
-          style: { 'background-color': '#0f172a', 'border-color': '#334155', 'color': '#94a3b8' }
+          style: { 'background-color': cv('--bg-primary'), 'border-color': cv('--bg-tertiary'), 'color': cv('--text-muted') }
         },
         {
           selector: 'node.pnode-entry',
-          style: { 'background-color': '#064e3b', 'border-color': '#10b981', 'color': '#d1fae5' }
+          style: { 'background-color': cv('--cfg-entry-bg'), 'border-color': cv('--cfg-entry-border'), 'color': cv('--cfg-entry-text') }
         },
         {
           selector: 'node.pnode-exit',
-          style: { 'background-color': '#450a0a', 'border-color': '#ef4444', 'color': '#fee2e2' }
+          style: { 'background-color': cv('--cfg-exit-bg'), 'border-color': cv('--accent-red'), 'color': cv('--cfg-exit-text') }
         },
         {
           selector: 'node.pnode-dead',
@@ -1930,52 +1936,52 @@ function renderCFGGraph(f) {
         {
           selector: 'node.pnode-selected',
           style: {
-            'border-color': '#38bdf8',
+            'border-color': cv('--primary'),
             'border-width': 3,
-            'color': '#ffffff',
+            'color': cv('--node-focus-text'),
             'shadow-blur': 12,
-            'shadow-color': '#38bdf8',
+            'shadow-color': cv('--primary'),
             'shadow-opacity': 0.8
           }
         },
         {
           selector: 'node.pnode-neighbor',
           style: {
-            'border-color': '#22c55e',
+            'border-color': cv('--accent-green'),
             'border-width': 2,
-            'color': '#ffffff'
+            'color': cv('--node-focus-text')
           }
         },
         {
           selector: 'edge',
           style: {
             'width': 2,
-            'line-color': '#475569',
-            'target-arrow-color': '#38bdf8',
+            'line-color': cv('--border-strong'),
+            'target-arrow-color': cv('--primary'),
             'target-arrow-shape': 'triangle',
             'curve-style': 'bezier',
             'arrow-scale': 1.1,
             'label': 'data(label)',
             'font-size': '10px',
-            'color': '#cbd5e1',
+            'color': cv('--text-soft'),
             'font-family': 'ui-monospace, monospace',
             'text-background-opacity': 0.85,
-            'text-background-color': '#0f172a',
+            'text-background-color': cv('--bg-primary'),
             'text-background-padding': '2px',
             'text-background-shape': 'roundrectangle'
           }
         },
         {
           selector: 'edge.edge-then',
-          style: { 'line-color': '#22c55e', 'target-arrow-color': '#22c55e', 'color': '#4ade80' }
+          style: { 'line-color': cv('--accent-green'), 'target-arrow-color': cv('--accent-green'), 'color': cv('--green-text') }
         },
         {
           selector: 'edge.edge-else',
-          style: { 'line-color': '#f97316', 'target-arrow-color': '#f97316', 'color': '#fb923c' }
+          style: { 'line-color': cv('--accent-orange'), 'target-arrow-color': cv('--accent-orange'), 'color': cv('--orange-text') }
         },
         {
           selector: 'edge.edge-highlight',
-          style: { 'line-color': '#38bdf8', 'target-arrow-color': '#38bdf8', 'width': 3 }
+          style: { 'line-color': cv('--primary'), 'target-arrow-color': cv('--primary'), 'width': 3 }
         }
       ]
     });
@@ -2075,7 +2081,7 @@ function showPNodeInspector(funId, pnodeId) {
       const v = f._varById.get(lv.id);
       const curType = getTypeForVar(f, lv.id, currentCfgPass, currentCfgContour);
       html += `
-        <div style="margin-bottom:0.6rem; background:rgba(0,0,0,0.25); padding:0.4rem; border-radius:6px;">
+        <div style="margin-bottom:0.6rem; background:var(--inset-bg); padding:0.4rem; border-radius:6px;">
           <div style="display:flex; justify-content:space-between; align-items:center;">
             <span><strong style="color:var(--accent-green);">${escapeHtml(lv.name || 'v'+lv.id)}</strong> <span style="font-size:0.75rem; color:var(--text-dim);">(id: ${lv.id})</span></span>
             <span class="badge badge-type">${escapeHtml(curType)}</span>
@@ -2117,7 +2123,7 @@ function showPNodeInspector(funId, pnodeId) {
       const v = f._varById.get(rv.id);
       const curType = getTypeForVar(f, rv.id, currentCfgPass, currentCfgContour);
       html += `
-        <div style="margin-bottom:0.6rem; background:rgba(0,0,0,0.25); padding:0.4rem; border-radius:6px;">
+        <div style="margin-bottom:0.6rem; background:var(--inset-bg); padding:0.4rem; border-radius:6px;">
           <div style="display:flex; justify-content:space-between; align-items:center;">
             <span><strong style="color:var(--primary);">${escapeHtml(rv.name || 'v'+rv.id)}</strong> <span style="font-size:0.75rem; color:var(--text-dim);">(id: ${rv.id})</span></span>
             <span class="badge badge-type">${escapeHtml(curType)}</span>
@@ -2157,7 +2163,7 @@ function showPNodeInspector(funId, pnodeId) {
     `;
     pn.contour_calls.forEach(cc => {
       html += `
-        <div style="margin-bottom:0.4rem; background:rgba(168,85,247,0.1); border:1px solid rgba(168,85,247,0.2); padding:0.4rem; border-radius:6px;">
+        <div style="margin-bottom:0.4rem; background:color-mix(in srgb, var(--accent-purple) 10%, transparent); border:1px solid color-mix(in srgb, var(--accent-purple) 20%, transparent); padding:0.4rem; border-radius:6px;">
           <div style="font-weight:600; color:var(--text-main);">${escapeHtml(cc.callee_name)} <span style="font-size:0.75rem; color:var(--text-muted);">(fun #${cc.callee_id})</span></div>
           <div style="font-size:0.75rem; color:var(--text-muted); margin:0.2rem 0;">Caller: ES#${cc.from_es} &rarr; Callee: ES#${cc.to_es}</div>
           <div style="display:flex; gap:0.3rem; margin-top:0.3rem;">
@@ -2323,7 +2329,7 @@ function jumpToPassContour(passNum, esId, csId) {
       rows.forEach(r => {
         if (r.cells[0] && r.cells[0].textContent.trim() === String(csId)) {
           r.scrollIntoView({ behavior: 'smooth', block: 'center' });
-          r.style.outline = '2px solid #c084fc';
+          r.style.outline = '2px solid var(--purple-text)';
           setTimeout(() => { r.style.outline = 'none'; }, 2200);
         }
       });
@@ -2656,7 +2662,7 @@ function renderPassSplitsSection(passNum, pMeta, passData, basePassNum, baseMeta
       const prodsHtml = products.map(pr => {
         const pBadgeCls = pr.is_new ? 'diff-badge-new' : 'badge-contour';
         const pLabel = pr.is_new ? `NEW ES#${pr.id}` : `ES#${pr.id}`;
-        const sigHtml = pr.sig ? `<code style="font-size:0.7rem; color:#e2e8f0;">${escapeHtml(pr.sig)}</code>` : '';
+        const sigHtml = pr.sig ? `<code style="font-size:0.7rem; color:var(--text-code);">${escapeHtml(pr.sig)}</code>` : '';
         const cfgBtn = sp.target_fun_id >= 0
           ? `<button class="btn-sm" style="padding:0.05rem 0.3rem; font-size:0.66rem;" onclick="jumpToCFG(${sp.target_fun_id}, ${pr.id}, ${effectPass})" title="Inspect ES#${pr.id} in CFG (Pass ${effectPass})">🔀</button>`
           : '';
@@ -2684,7 +2690,7 @@ function renderPassSplitsSection(passNum, pMeta, passData, basePassNum, baseMeta
       const prodsHtml = products.map(pr => {
         const pBadgeCls = pr.is_new ? 'diff-badge-new' : 'badge-kind';
         const pLabel = pr.is_new ? `NEW CS#${pr.id}` : `CS#${pr.id}`;
-        const sigHtml = pr.sig ? `<code style="font-size:0.7rem; color:#e2e8f0;">${escapeHtml(pr.sig)}</code>` : '';
+        const sigHtml = pr.sig ? `<code style="font-size:0.7rem; color:var(--text-code);">${escapeHtml(pr.sig)}</code>` : '';
         return `
           <div class="split-product-pill">
             <span class="badge ${pBadgeCls}" style="cursor:pointer;" onclick="jumpToPassContour(${effectPass}, null, ${pr.id})" title="Highlight CS#${pr.id} in Pass ${effectPass}">${pLabel}</span>
@@ -2774,7 +2780,7 @@ function renderPassSplitsSection(passNum, pMeta, passData, basePassNum, baseMeta
         const lineBtn = e.line > 0
           ? `<a href="#" onclick="jumpToSource(${e.line}); return false;" style="color:var(--text-muted); text-decoration:underline;" title="Jump to Python Source Line ${e.line}">L${e.line}</a>`
           : '';
-        const argsCode = e.arg_summary ? `<code style="font-size:0.68rem; color:#cbd5e1;">(${escapeHtml(e.arg_summary)})</code>` : '';
+        const argsCode = e.arg_summary ? `<code style="font-size:0.68rem; color:var(--text-soft);">(${escapeHtml(e.arg_summary)})</code>` : '';
         return `
           <div class="split-impact-item">
             <span style="color:var(--text-dim); font-family:var(--font-mono);">Edge #${e.edge_id}:</span>
@@ -2790,7 +2796,7 @@ function renderPassSplitsSection(passNum, pMeta, passData, basePassNum, baseMeta
       const extraId = `split-extra-${spPass}-${rowIdx}`;
       const btnId = `split-btn-${spPass}-${rowIdx}`;
       impactCellHtml = `
-        <div style="font-size:0.74rem; font-weight:600; color:#38bdf8; margin-bottom:0.2rem;">
+        <div style="font-size:0.74rem; font-weight:600; color:var(--primary); margin-bottom:0.2rem;">
           🔀 ${edges.length} Call Edge${edges.length === 1 ? '' : 's'} Re-routed
         </div>
         <div class="split-impact-list">
@@ -2820,7 +2826,7 @@ function renderPassSplitsSection(passNum, pMeta, passData, basePassNum, baseMeta
         const lineBtn = d.line > 0
           ? `<a href="#" onclick="jumpToSource(${d.line}); return false;" style="color:var(--text-muted); text-decoration:underline;" title="Jump to Python Source Line ${d.line}">L${d.line}</a>`
           : '';
-        const detHtml = d.detail ? `<code style="font-size:0.68rem; color:#cbd5e1;">[${escapeHtml(d.detail)}]</code>` : '';
+        const detHtml = d.detail ? `<code style="font-size:0.68rem; color:var(--text-soft);">[${escapeHtml(d.detail)}]</code>` : '';
         return `
           <div class="split-impact-item">
             ${avBadge} ${varCode}
@@ -2836,7 +2842,7 @@ function renderPassSplitsSection(passNum, pMeta, passData, basePassNum, baseMeta
       const extraId = `split-extra-${spPass}-${rowIdx}`;
       const btnId = `split-btn-${spPass}-${rowIdx}`;
       impactCellHtml = `
-        <div style="font-size:0.74rem; font-weight:600; color:#c084fc; margin-bottom:0.2rem;">
+        <div style="font-size:0.74rem; font-weight:600; color:var(--purple-text); margin-bottom:0.2rem;">
           📦 ${defs.length} Creation Point${defs.length === 1 ? '' : 's'} Separated
         </div>
         <div class="split-impact-list">
@@ -3047,7 +3053,7 @@ function renderPassWithOptionalDiff(passNum, pMeta, passData, basePassNum, baseM
           if (ev.css_before !== ev.css_after) deltas.push(`CSS ${ev.css_before}&rarr;${ev.css_after}`);
           if (ev.viol_before !== undefined && ev.viol_after !== undefined) deltas.push(`Viol ${ev.viol_before}`);
           const deltaStr = deltas.length > 0 ? `<span style="color:var(--text-muted); font-size:0.7rem;">(${deltas.join(', ')})</span>` : '';
-          chip.innerHTML = `<strong style="color:#38bdf8; font-family:var(--font-mono);">${escapeHtml(ev.stage)}</strong>: <span>${ev.splits} split${ev.splits === 1 ? '' : 's'}</span> ${deltaStr}`;
+          chip.innerHTML = `<strong style="color:var(--primary); font-family:var(--font-mono);">${escapeHtml(ev.stage)}</strong>: <span>${ev.splits} split${ev.splits === 1 ? '' : 's'}</span> ${deltaStr}`;
           eventsBadges.appendChild(chip);
         });
       } else {
@@ -3327,7 +3333,7 @@ function renderPassWithOptionalDiff(passNum, pMeta, passData, basePassNum, baseM
       <td><strong>${escapeHtml(cs.sym)}</strong></td>
       <td>${arityHtml}</td>
       <td>${fldsHtml || '-'}</td>
-      <td>${diffBadgeHtml}${cs.split_origin >= 0 ? `Split from <a href="#" onclick="jumpToPassContour(${passNum}, null, ${cs.split_origin}); return false;" style="color:#c084fc; text-decoration:underline;">CS#${cs.split_origin}</a>` : 'Original'}</td>
+      <td>${diffBadgeHtml}${cs.split_origin >= 0 ? `Split from <a href="#" onclick="jumpToPassContour(${passNum}, null, ${cs.split_origin}); return false;" style="color:var(--purple-text); text-decoration:underline;">CS#${cs.split_origin}</a>` : 'Original'}</td>
     `;
     cssTbody.appendChild(tr);
   });
@@ -3532,7 +3538,7 @@ function renderDataflowTable(filterText, highlightAvId) {
   avarsToShow.forEach(av => {
     const tr = document.createElement('tr');
     if (highlightAvId && av.id === highlightAvId) {
-      tr.style.background = 'rgba(16, 185, 129, 0.15)';
+      tr.style.background = 'color-mix(in srgb, var(--accent-green) 15%, transparent)';
       tr.style.outline = '2px solid var(--accent-green)';
     }
     const typeStr = (av.type || []).map(t => t.sym + (t.is_const ? `(${t.val})` : '')).join(' | ');
@@ -3617,8 +3623,8 @@ function renderTransferFunctions(filterQuery) {
   shown.forEach(({ f, pn }) => {
     const tr = document.createElement('tr');
     let statusBadge = '<span class="badge badge-live">ACTIVE</span>';
-    if (!pn.live && !pn.fa_live) statusBadge = '<span class="badge" style="background:#475569; color:#cbd5e1; font-size:0.65rem;">DEAD</span>';
-    else if (!pn.live && pn.fa_live) statusBadge = '<span class="badge" style="background:#334155; color:#94a3b8; font-size:0.65rem;">FOLDED</span>';
+    if (!pn.live && !pn.fa_live) statusBadge = '<span class="badge" style="background:var(--border-strong); color:var(--text-soft); font-size:0.65rem;">DEAD</span>';
+    else if (!pn.live && pn.fa_live) statusBadge = '<span class="badge" style="background:var(--bg-tertiary); color:var(--text-muted); font-size:0.65rem;">FOLDED</span>';
     const rvalsHtml = (pn.rvals || []).map(v =>
       `<span class="badge badge-var" onclick="jumpToCFG(${f.id}); showVarInspector(${f.id}, ${v.id});">${escapeHtml(v.name || 'v'+v.id)}</span> <span class="badge badge-type">${escapeHtml(v.type || 'void')}</span>`
     ).join(', ') || '-';

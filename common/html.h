@@ -70,9 +70,18 @@ struct IfaExplorerData {
 };
 IfaExplorerData ifa_explorer_data(FA *fa, const std::vector<IfaExplorerSource> &sources,
                                   cchar *cg_lang, const std::vector<std::string> &cg_lines);
+// How an embedder presents the explorer page: the defaults are pyc's.
+struct IfaExplorerPage {
+  std::string brand = "pyc Compiler Explorer";  // header and <title>
+  std::string home_href;   // when set, the header links back here
+  std::string home_label;  // the link's text (default: "back")
+  // CSS appended after the explorer's own: typically overrides of its
+  // :root custom properties (explorer.css), which every color goes through.
+  std::string theme_css;
+};
 // The standalone explorer page for `json` (an explorer document, with its
 // passes), exactly as dump_html writes it.
-std::string ifa_explorer_html(cchar *title, const std::string &json);
+std::string ifa_explorer_html(cchar *title, const std::string &json, const IfaExplorerPage &look = {});
 // Turns per-run recording for ifa_explorer_data on or off (it also enables
 // the FA and inlining event sidecars the explorer reads).
 void ifa_explorer_enable(bool on);
