@@ -221,6 +221,7 @@ static Vec<Fun *> varargs_funs;
 static Map<Sym *, Map<MPosition *, Vec<Fun *> *> *> sym_match_cache;
 // Per function, its signature wrappers by call shape ("npositional|kw|kw").
 static Map<Fun *, Map<cchar *, Fun *> *> signature_cache;
+static Map<Fun *, Map<cchar *, Fun *> *> call_site_default_cache;  // has_call_site_default
 // issues/189: per function, its unpack wrappers by call shape and arity.
 static Map<Fun *, Map<cchar *, Fun *> *> unpack_cache;
 static Map<PNode *, cchar *> unpacking_refusals;
@@ -272,6 +273,7 @@ void pattern_reset() {
   varargs_funs.clear();
   sym_match_cache.clear();
   signature_cache.clear();
+  call_site_default_cache.clear();
   unpack_cache.clear();
   unpacking_refusals.clear();
   vk_clear();
@@ -1190,12 +1192,14 @@ Fun *Matcher::build(PMatch *m, Vec<Fun *> &done_matches) {
       key += "|";
       if (name) key += name;
     }
+    IFAAST *site = if1->callback->has_call_site_default(f) ? ast : nullptr;
+    if (site) key += "@" + std::to_string((uintptr_t)site);
     cchar *k = if1_cannonicalize_string(if1, key.c_str());
     Map<cchar *, Fun *> *c = unpack_cache.get(f);
     if (!c) unpack_cache.put(f, (c = new Map<cchar *, Fun *>));
     Fun *w = c->get(k);
     if (!w) {
-      w = if1->callback->unpack_wrapper(f, match_star_at, arity, names);
+      w = if1->callback->unpack_wrapper(f, match_star_at, arity, names, site);
       if (w) c->put(k, w);
     }
     if (!w || done_matches.set_in(w)) return 0;
@@ -1245,12 +1249,14 @@ Fun *Matcher::build(PMatch *m, Vec<Fun *> &done_matches) {
     }
     if (!direct) {
       key = std::to_string(npositional) + key;
+      IFAAST *site = if1->callback->has_call_site_default(f) ? ast : nullptr;
+      if (site) key += "@" + std::to_string((uintptr_t)site);
       cchar *k = if1_cannonicalize_string(if1, key.c_str());
       Map<cchar *, Fun *> *c = signature_cache.get(f);
       if (!c) signature_cache.put(f, (c = new Map<cchar *, Fun *>));
       Fun *w = c->get(k);
       if (!w) {
-        w = if1->callback->signature_wrapper(f, npositional, keywords);
+        w = if1->callback->signature_wrapper(f, npositional, keywords, site);
         if (w) c->put(k, w);
       }
       if (!w || done_matches.set_in(w)) return 0;
@@ -1295,14 +1301,28 @@ Fun *Matcher::build(PMatch *m, Vec<Fun *> &done_matches) {
       fprintf(stderr, " nactuals=%d\n", m->actuals.n);
     }
     qsort(m->default_args.v, m->default_args.n, sizeof(void *), compar_last_position);
-    DefaultCache *c = f->default_cache;
     Fun *oldf = f;
-    if (!c) c = f->default_cache = new DefaultCache;
-    if (!(fnew = c->cache.get(&m->default_args))) {
-      f = if1->callback->default_wrapper(f, m->default_args);
-      if (f) c->cache.put(new Vec<MPosition *>(m->default_args), f);
-    } else
-      f = fnew;
+    if (if1->callback->has_call_site_default(f)) {
+      // One wrapper per call site (IFACallbacks::has_call_site_default).
+      std::string key = std::to_string((uintptr_t)ast);
+      for (MPosition *p : m->default_args.values()) key += "|" + std::to_string((uintptr_t)p);
+      cchar *k = if1_cannonicalize_string(if1, key.c_str());
+      Map<cchar *, Fun *> *sc = call_site_default_cache.get(f);
+      if (!sc) call_site_default_cache.put(f, (sc = new Map<cchar *, Fun *>));
+      if (!(fnew = sc->get(k))) {
+        f = if1->callback->default_wrapper(f, m->default_args, ast);
+        if (f) sc->put(k, f);
+      } else
+        f = fnew;
+    } else {
+      DefaultCache *c = f->default_cache;
+      if (!c) c = f->default_cache = new DefaultCache;
+      if (!(fnew = c->cache.get(&m->default_args))) {
+        f = if1->callback->default_wrapper(f, m->default_args);
+        if (f) c->cache.put(new Vec<MPosition *>(m->default_args), f);
+      } else
+        f = fnew;
+    }
     if (!f || done_matches.set_in(f)) return 0;
     done_matches.set_add(f);
     Vec<MPosition *> defaults;
