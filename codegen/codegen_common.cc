@@ -2170,6 +2170,12 @@ bool cg_unaryop_prim(int idx) { return idx == P_prim_lnot || idx == P_prim_minus
 bool virtual_cg_is_const_folded_send(PNode *pn) {
   if (!pn || !pn->code || pn->code->kind != Code_SEND) return false;
   if (!pn->prim || (pn->prim->nonfunctional && pn->prim->index != P_prim_await)) return false;
+  // A registered primitive with an effect (`print` through
+  // P_prim_primitive) runs even when its result is known: the inliner can
+  // put one where a call's constant result is (a function `{ print(x); 7 }`
+  // whose reply is dead because its value is the constant 7), and folding
+  // it dropped the print.
+  if (pn->prim->index == P_prim_primitive && !is_functional(if1, pn->code)) return false;
   if (pn->lvals.n != 1) return false;
   Var *lv = pn->lvals.v[0];
   if (!lv) return false;
