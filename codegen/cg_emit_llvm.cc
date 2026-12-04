@@ -573,6 +573,15 @@ static Sym *fun_sym_for_var(Var *v);
 
 llvm::Value *value_for_var(EmitCtx &ctx, Var *v) {
   if (!v) return nullptr;
+  // A Var typed by ONE function holds that function (see the ifa/210 rule
+  // below), whatever slot it has. Asked first, because a phi target's slot
+  // is filled by the moves into it, and a move from a formal typed by a
+  // function -- left out of the signature -- stored nothing: after
+  // list.__setitem__'s bounds check (issues/179) renamed `value`, the list
+  // stored null for `d = {"a": f}`, and the call through it trapped.
+  if (v->type && v->type->is_fun)
+    if (Sym *fs = fun_sym_for_var(v))
+      if (fs->fun) return fun_identity_token(fs);
   // Phi-target Var: load from its alloca slot every time
   // (each read sees the current store, which lets loops
   // re-read updated state).

@@ -2415,14 +2415,19 @@ Var **destruct(Var **lvals, int nlvals, AVar *r, Sym *t, AVar *result, int &tvar
   return lend;
 }
 
+// A negative constant counts from the end, as codegen's record read does
+// (cg.cc, `fidx += t->has.n`). Unnormalized, `u[-1]` on ("a", 2.5, 3) read
+// every field here and typed as {str, float, int}, which nothing can hold.
 bool get_obj_index(AVar *index, int *i, int n) {
   if (index->var->sym->type && index->var->sym->imm_int(i) == 0) {
     *i -= fa->tuple_index_base;
+    if (*i < 0) *i += n;
     if (*i >= 0 && *i < n) return true;
   }
   if (index->out->n == 1 && index->out->v[0]->sym->is_constant)
     if (index->out->v[0]->sym->imm_int(i) == 0) {
       *i -= fa->tuple_index_base;
+      if (*i < 0) *i += n;
       if (*i >= 0 && *i < n) return true;
     }
   return false;
@@ -10313,6 +10318,25 @@ static void classify_rval_confluence(AVar *av) {
 
 
 
+// issues/179: the formal `av` is an SSU rename of, if it is one. SSU renames
+// a variable at a branch it is live across (a phy or phi), and the new Var
+// keeps the variable's Sym: it is the same program variable, under a new
+// name. A demand on the rename is a demand on the formal. `list.__getitem__`
+// is the case: its bounds check is an `if`, `self` is read after it, and
+// stage 5's imprecision landed on the renamed `self`, which split_ess_for_type
+// skipped as a non-formal rvalue, so nothing split. This is identity, not
+// the writer walk below (ifa/157 measured that one dead).
+static AVar *ssu_rename_of_formal(AVar *av) {
+  if (!av || !av->contour_is_entry_set || !av->var || av->var->is_formal || !av->var->sym) return nullptr;
+  EntrySet *es = (EntrySet *)av->contour;
+  if (!es || !es->fun) return nullptr;
+  for (MPosition *pp : es->fun->positional_arg_positions) {
+    AVar *f = es->args.get(pp);
+    if (f && f->var && f->var->is_formal && f->var->sym == av->var->sym && !f->is_lvalue) return f;
+  }
+  return nullptr;
+}
+
 static AVar *backtrack_to_own_formal(AVar *av) {
   EntrySet *es = av->contour_is_entry_set ? (EntrySet *)av->contour : nullptr;
   Vec<AVar *> seen, work, viacs;
@@ -10387,6 +10411,8 @@ static AVar *backtrack_to_own_formal(AVar *av) {
       if (!av->is_lvalue) {
         if (av->var->is_formal)
           target = av;
+        else if (AVar *f = ssu_rename_of_formal(av))
+          target = f;
         else {
           ++census.tc_skip_rval, log(LOG_SPLITTING, "[stage1] av %d ES/non-formal-rval skipped\n", av->id);
           if (getenv("IFA_DBG_RETCONF")) classify_rval_confluence(av);  // ifa/157
