@@ -309,13 +309,11 @@ static AType *apply_restrict_pred(AVar *v, AType *t) {
 // A send that does not complete gates the walk past it (gate_send). The
 // gate is on the send's result AVar, in the send's own contour, and it is
 // lifted by re-walking that contour, which re-asks the question.
+static void resume_walk(EntrySet *es, PNode *p);
+static Vec<PNode *> *ifs_testing(Fun *f, Var *v);
 static void release_gate(AVar *v) {
   v->gates_flow = 0;
-  EntrySet *es = (EntrySet *)v->contour;
-  if (!es->in_es_worklist) {
-    es->in_es_worklist = 1;
-    fa->es_worklist.enqueue(es);
-  }
+  resume_walk((EntrySet *)v->contour, v->var ? v->var->def : nullptr);
 }
 
 // ifa/186: push v's current `out` to every AVar it flows to.
@@ -356,11 +354,12 @@ static void propagate_out_change(AVar *v) {
     // this deref is safe and the enqueue self-suppresses —
     // sound, since the global contour has no per-ES state
     // to re-analyze.
+    // issues/175: resume at the IFs testing it, not the whole contour.
     EntrySet *es = (EntrySet *)v->contour;
-    if (!es->in_es_worklist) {
-      es->in_es_worklist = 1;
-      fa->es_worklist.enqueue(es);
-    }
+    if (!es->walked.n || !es->fun || !v->var)
+      resume_walk(es, nullptr);
+    else if (Vec<PNode *> *ifs = ifs_testing(es->fun, v->var))
+      for (PNode *p : *ifs) resume_walk(es, p);
   }
   // Issue 035: forward is an open-hash set — cascading update_in
   // in bucket (heap-layout) order lets the constant-cap's
@@ -3295,10 +3294,58 @@ static void add_pnode_constraints(PNode *p, EntrySet *es, Vec<PNode *> &done) {
   for (PNode *n : p->cfg_succ) if (done.set_add(n)) add_pnode_constraints(n, es, done);
 }
 
+// issues/175: the walk resumes where it was asked to, once the contour has
+// been walked this pass. Walking the whole function again for every IF
+// condition that grew cost hq2x ~580 walks of a 7400-node function per
+// pass, and every operator's exception check made that function twice as
+// large.
 static void add_es_constraints(EntrySet *es) {
-  for (Var *v : es->fun->fa_Vars) add_var_constraint(make_AVar(v, es));
-  Vec<PNode *> done;
-  add_pnode_constraints(es->fun->entry, es, done);
+  if (!es->walked.n) {
+    es->resume.clear();
+    for (Var *v : es->fun->fa_Vars) add_var_constraint(make_AVar(v, es));
+    es->walked.set_add(es->fun->entry);
+    add_pnode_constraints(es->fun->entry, es, es->walked);
+    return;
+  }
+  Vec<PNode *> r;
+  r.move(es->resume);
+  for (PNode *p : r)
+    if (p) add_pnode_constraints(p, es, es->walked);
+}
+
+// issues/175: resume the walk of `es` at `p`, if the walk has passed it; a
+// node not reached yet will be walked with whatever the types are then.
+static void resume_walk(EntrySet *es, PNode *p) {
+  if (!es->walked.n) {  // not walked this pass: the first walk does it all
+    if (!es->in_es_worklist) {
+      es->in_es_worklist = 1;
+      fa->es_worklist.enqueue(es);
+    }
+    return;
+  }
+  if (!p || !es->walked.set_in(p)) return;
+  es->resume.set_add(p);
+  if (!es->in_es_worklist) {
+    es->in_es_worklist = 1;
+    fa->es_worklist.enqueue(es);
+  }
+}
+
+// The IF nodes of `f` that test `v`. Vars belong to one Fun and do not
+// change during analysis, so this is built once per Fun.
+static Vec<PNode *> *ifs_testing(Fun *f, Var *v) {
+  static Map<Fun *, Map<Var *, Vec<PNode *> *> *> by_fun;
+  Map<Var *, Vec<PNode *> *> *m = by_fun.get(f);
+  if (!m) {
+    by_fun.put(f, (m = new Map<Var *, Vec<PNode *> *>));
+    for (PNode *p : f->fa_if_PNodes) {
+      if (!p || !p->rvals.n || !p->rvals[0]) continue;
+      Vec<PNode *> *ps = m->get(p->rvals[0]);
+      if (!ps) m->put(p->rvals[0], (ps = new Vec<PNode *>));
+      ps->add(p);
+    }
+  }
+  return m->get(v);
 }
 
 static inline bool is_fa_Var(Var *v) {
@@ -3382,6 +3429,32 @@ static void positional_arg_positions_in_order(AEdge *e, Vec<MPosition *> &out) {
   if (out.n > 1) qsort(out.v, out.n, sizeof(out[0]), compar_mposition_path);
 }
 
+// issues/175: a call followed by its pending-exception check got an edge to
+// a contour that can raise. The frontend may have folded the check's test
+// (IFACallbacks::provably_constant_isinstance) to "no exception" while no
+// resolved callee could raise; re-run that test now, so its answer widens
+// and the check's exceptional arm is walked. The check follows the call
+// directly, every node of it carrying the call's AST (emit_exc_check).
+static void requeue_exc_check(PNode *call, EntrySet *es) {
+  IFAAST *ast = call->code ? call->code->ast : nullptr;
+  if (!ast) return;
+  PNode *n = call;
+  for (int i = 0; i < 16 && n && n->cfg_succ.n == 1; i++) {
+    n = n->cfg_succ[0];
+    if (!n->code || n->code->ast != ast) return;
+    if (n->code->kind != Code_IF) continue;
+    if (!n->code->exc_check || !n->rvals.n || !n->rvals[0]) return;
+    PNode *test = n->rvals[0]->def;
+    if (!test || !test->code || test->code->kind != Code_SEND || test->lvals.n != 1) return;
+    AVar *r = make_AVar(test->lvals[0], es);
+    if (!r->in_send_worklist) {
+      r->in_send_worklist = 1;
+      fa->send_worklist.enqueue(r);
+    }
+    return;
+  }
+}
+
 static void analyze_edge(AEdge *e_arg) {
   Vec<AEdge *> edges;
   make_entry_set(e_arg, edges);
@@ -3401,7 +3474,7 @@ static void analyze_edge(AEdge *e_arg) {
         filter = es_filter;
       if (filter && type_intersection(actual->out, filter) == fa->type_world.bottom_type) goto LskipEdge;
     }
-    if (ee->from) ee->from->out_edges.set_add(ee);
+    if (ee->from && ee->from->out_edges.set_add(ee) && ee->to && ee->to->can_raise) requeue_exc_check(ee->pnode, ee->from);
     for (MPosition *p : arg_positions) {
       AVar *actual = ee->args.get(p), *formal = make_AVar(ee->to->fun->args.get(p), ee->to),
            *filtered = get_filtered(ee, p, formal);
@@ -6489,6 +6562,8 @@ static void clear_es(EntrySet *es) {
   // full -- so it is cleared in full. Left alone it does not go stale,
   // it ACCUMULATES, because the traversal appends to it.
   es->out_edges.clear();
+  es->walked.clear();
+  es->resume.clear();
   es->backedges.clear();
   es->cs_backedges.clear();
   es->creates.clear();
@@ -12601,6 +12676,18 @@ static void unwidened_kinds(AVar *x, Vec<cchar *> &kinds) {
   }
 }
 
+// Is `v` defined by an SSU merge -- a phi or phy at a join -- rather than by
+// an operation? ssu.cc points such a Var's def at the join's PNode.
+static bool ssu_merge_var(Var *v) {
+  PNode *d = v ? v->def : nullptr;
+  if (!d) return false;
+  for (Vec<PNode *> *ps : {&d->phi, &d->phy})
+    for (PNode *p : *ps)
+      for (Var *lv : p->lvals)
+        if (lv == v) return true;
+  return false;
+}
+
 void show_numeric_coercions(FA *fa, FILE *fp) {
   coerced_avars.clear();
   foreach_var(collect_coerced);
@@ -12726,10 +12813,40 @@ void show_numeric_coercions(FA *fa, FILE *fp) {
         }
     return find_avar_user_loc(x, f, ln, &col) && *f && *ln > 0;
   };
+  // A variable SSU does not rename (a module global) has one Var for every
+  // write, and Var::def names whichever write SSU visited last, so it moves
+  // whenever the control flow does (issues/175's operator checks moved
+  // `x = True; if c > 5: x = 7` from line 9 to 11). Report its first write.
+  Map<Var *, Vec<PNode *> *> writes;
+  bool writes_built = false;
+  auto first_write = [&](Var *v, cchar **f, int *ln) -> bool {
+    if (!writes_built) {
+      writes_built = true;
+      for (EntrySet *es : fa->ess)
+        if (es && es->fun)
+          for (PNode *pn : es->fun->fa_all_PNodes)
+            for (Var *lv : pn->lvals) {
+              if (!lv) continue;
+              auto *w = writes.get(lv);
+              if (!w) writes.put(lv, (w = new Vec<PNode *>));
+              w->set_add(pn);
+            }
+    }
+    auto *w = writes.get(v);
+    if (!w || w->set_count() < 2) return false;
+    bool found = false;
+    for (PNode *pn : *w) {
+      cchar *pf = nullptr;
+      int pl = 0, pc = 0;
+      if (!pn || !extract_pnode_loc(pn, &pf, &pl, &pc) || !pf || pl <= 0) continue;
+      if (!found || (!strcmp(pf, *f) && pl < *ln)) *f = pf, *ln = pl, found = true;
+    }
+    return found;
+  };
   auto entry_for = [&](AVar *av) -> Entry * {
     cchar *filename = nullptr;
     int line = 0, col = 0;
-    bool found = find_avar_user_loc(av, &filename, &line, &col);
+    bool found = (av->var && first_write(av->var, &filename, &line)) || find_avar_user_loc(av, &filename, &line, &col);
     // A field or element has no line of its own (find_avar_user_loc gives its
     // class's): report it at its first write.
     if (!av->contour_is_entry_set && av->contour != GLOBAL_CONTOUR) found = false, filename = nullptr, line = 0;
@@ -12880,7 +12997,13 @@ void show_numeric_coercions(FA *fa, FILE *fp) {
     // The expressions this origin widens, as they would have been reported.
     Vec<Entry *> rs, rshown;
     for (AVar *y : reach)
-      if (Entry *x = y ? entry_for(y) : nullptr)
+      // A value an SSU merge defines (a phi or phy at a join) is a variable
+      // carried across control flow, not another expression the origin
+      // widens; it counted once per join, so issues/175's operator checks,
+      // which add joins, changed the count.
+      if (y && y->var && ssu_merge_var(y->var))
+        continue;
+      else if (Entry *x = y ? entry_for(y) : nullptr)
         if (strcmp(x->loc, e->loc)) rs.add(x);
     qsort(rs.v, rs.n, sizeof(rs[0]), by_loc);
     kept(rs, rshown);
@@ -13473,13 +13596,33 @@ static bool compute_es_can_raise() {
   bool any = false;
   for (EntrySet *es : fa->ess) {
     if (es->can_raise) continue;
-    if (es->fun && es->fun->sym && es->fun->sym->direct_raise) es->can_raise = 1, any = true;
+    // issues/175: seeded from what THIS contour's walk reached -- its
+    // exceptional exit (`raises`, ifa/049) -- not from the Sym's `raise`
+    // statements. int.__floordiv__ raises ZeroDivisionError on a zero
+    // divisor; seeded from the Sym, `x // 2` counted as raising, and so did
+    // every contour above it. A raise caught in its own function never
+    // reaches the exit and is not counted either. A generator or coroutine
+    // body does not leave by that exit -- its raise ends the body and
+    // surfaces at the resume (resumes_generator below) -- so it is seeded
+    // from its `raise` statements, as before.
+    Sym *fs = es->fun ? es->fun->sym : nullptr;
+    if (es->raises || (fs && (fs->is_generator || fs->is_async) && fs->direct_raise)) es->can_raise = 1, any = true;
   }
   bool changed = true;
   while (changed) {
     changed = false;
+    // issues/175: a generator body's exception leaves through whatever
+    // resumes it (IFACallbacks::resumes_generator), which has no edge to it.
+    bool gen_raises = false;
+    for (EntrySet *es : fa->ess)
+      if (es->can_raise && es->fun && es->fun->sym && es->fun->sym->is_generator) gen_raises = true;
     for (EntrySet *es : fa->ess) {
       if (es->can_raise) continue;
+      if (gen_raises && es->fun && if1->callback && if1->callback->resumes_generator(es->fun)) {
+        es->can_raise = 1;
+        changed = any = true;
+        continue;
+      }
       for (AEdge *e : es->out_edges) {
         if (e && e->to && e->to->can_raise) {
           es->can_raise = 1;
@@ -13683,6 +13826,7 @@ static void analyze_to_convergence() {
   bool first_pass = true;
   bool loop_again = false;  // ifa/issues/055
   bool arity_flipped = false;  // ifa/197
+  bool raise_flipped = false;  // issues/175
   do {
     // ifa/issues/111 M3: clear only the closure the last pass
     // invalidated, when that is armed and enabled. Falls back to the
@@ -13708,6 +13852,11 @@ static void analyze_to_convergence() {
     // so every send dispatches with the flag already set (the match cache
     // keys on the epoch, pattern.cc).
     if (arity_flipped) fa_selective_armed = false;
+    // issues/175: an EntrySet gained can_raise. An exception check after a
+    // call into it was folded to "no exception" in the contours a selective
+    // reset would keep; those values are only ever widened, never re-asked,
+    // so the pass after the bit grows starts from bottom everywhere.
+    if (raise_flipped) fa_selective_armed = false;
     if ((!first_pass || analysis_pass > 0) && !clear_results_selective()) clear_results();
     first_pass = false;
     int arity_epoch_at_start = dispatch_arity_epoch;
@@ -13764,6 +13913,7 @@ static void analyze_to_convergence() {
     complete_pass();
     arity_flipped = dispatch_arity_epoch != arity_epoch_at_start;
     bool raise_grew = compute_es_can_raise();  // on the converged graph; see its comment
+    raise_flipped = raise_grew;
     dbg_dump_contours(analysis_pass);  // ifa/issues/055
     // The pass cap bounds the WHOLE loop, including passes kept
     // alive only by reanalyze() (issue 033): with the splitter

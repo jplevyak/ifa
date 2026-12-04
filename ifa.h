@@ -178,6 +178,13 @@ class IFACallbacks : public gc {
   // Must be conservative: an unrecognized pattern or unresolved call
   // info returns nullptr, never a forced (and possibly wrong) type.
   virtual AType *provably_constant_isinstance(AVar *operand_av, EntrySet *es, PNode *send_pnode) { return nullptr; }
+  // issues/175: does `f` resume a generator body (run it to its next
+  // yield) by a means FA has no edge for -- a runtime call? An exception a
+  // generator body raises leaves through whatever resumed it, not through
+  // the call that created it, so EntrySet::can_raise (compute_es_can_raise)
+  // gives every contour of such an `f` the bit when any generator body can
+  // raise. The default (false) is a frontend with no generators.
+  virtual bool resumes_generator(Fun *f) { return false; }
   // ifa/issues/050 (3b, stage 1): `move_pnode` is a MOVE whose SOURCE is
   // a mutable global cell -- a memory slot whose AVar is shared across
   // the whole program, so FA's own type for it is the flow-insensitive

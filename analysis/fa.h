@@ -214,6 +214,12 @@ class EntrySet : public gc {
   Vec<CreationSet *> creates;
   Vec<EntrySet *> display;
   Vec<AEdge *> out_edges;
+  // issues/175: this pass's walk of the contour (add_es_constraints). Once
+  // walked, a trigger resumes the walk at the node that asked -- an IF
+  // whose condition grew, a gated send released -- instead of walking the
+  // function again from its entry. Cleared with out_edges, every pass.
+  Vec<PNode *> walked;
+  Vec<PNode *> resume;
   Vec<AEdge *> backedges;
   Vec<AEdge *> es_cs_backedges;
   Vec<CreationSet *> cs_backedges;
