@@ -1136,6 +1136,8 @@ void report_call_resolution(FA *fa) {
           fprintf(stderr, "CALL %s -> %s\n", f->sym->name ? f->sym->name : "?", t->sym->name ? t->sym->name : "?");
       } else if (nil_tested_target(n, f, nullptr)) {
         ++niltest;
+        if (atoi(getenv("PYC_DBG_CALLS")) >= 2)
+          fprintf(stderr, "NILTEST %s:%d in %s\n", n->code->pathname(), n->code->line(), f->sym->name ? f->sym->name : "?");
       } else {
         ++dynamic;
         // PYC_DBG_CALLS=3 names each dynamic call and its candidates.
