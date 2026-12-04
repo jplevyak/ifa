@@ -3,7 +3,7 @@
 (summary fa_rc=0 clone_rc=0 funs=2)
 
 ;; llvm-output (module header, target, debug metadata stripped):
-@cbcont = internal global ptr null
+@g.cbcont = internal global ptr null
 
 define noundef ptr @_CG_f_93_0() {
 main_prelude:

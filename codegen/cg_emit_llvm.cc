@@ -469,13 +469,18 @@ void declare_globals(FA *fa) {
     llvm::Type *t = sym_to_llvm_type(v->type);
     if (!t) continue;
     cchar *name = cg_get_string(v);
-    std::string final_name;
+    // A program variable's name is not a C identifier's: `g.` keeps it out
+    // of the namespace the runtime and libm externs live in. A global named
+    // `sqrt` (`from math import sqrt`) used to take `@sqrt`, and LLVM then
+    // renamed the libm extern declared after it to `@sqrt.4`, which does not
+    // link; getOrInsertFunction("abort") would have returned the variable.
+    std::string final_name = "g.";
     if (name && name[0]) {
-      final_name = name;
+      final_name += name;
     } else if (s->name && s->name[0] && strchr(s->name, ' ') == nullptr) {
-      final_name = s->name;
+      final_name += s->name;
     } else {
-      final_name = "g" + std::to_string(v->id);
+      final_name += std::to_string(v->id);
     }
     // The same global Sym reached through another Var: same slot.
     auto existing = sym_global.find(s);

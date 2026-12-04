@@ -5,13 +5,13 @@
 ;; llvm-output (module header, target, debug metadata stripped):
 %Point.77 = type { ptr, [0 x i8] }
 
-@Point = internal global ptr null
+@g.Point = internal global ptr null
 @_CG_type_Point_77 = internal global i64 0
 
 define noundef ptr @_CG_f_85_0() {
 main_prelude:
   %proto = call ptr @GC_malloc(i64 8)
-  store ptr %proto, ptr @Point, align 8
+  store ptr %proto, ptr @g.Point, align 8
   br label %entry
 
 entry:                                            ; preds = %main_prelude

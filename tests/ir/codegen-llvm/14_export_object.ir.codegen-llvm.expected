@@ -5,8 +5,8 @@
 ;; llvm-output (module header, target, debug metadata stripped):
 %Box.77 = type { ptr, i64 }
 
-@gcont = internal global ptr null
-@Box = internal global ptr null
+@g.gcont = internal global ptr null
+@g.Box = internal global ptr null
 @_CG_type_Box_77 = internal global i64 0
 
 define noundef i64 @_CG_f_83_0(ptr noundef %0) {
@@ -19,7 +19,7 @@ entry:
 define noundef ptr @_CG_f_92_1() {
 main_prelude:
   %proto = call ptr @GC_malloc(i64 16)
-  store ptr %proto, ptr @Box, align 8
+  store ptr %proto, ptr @g.Box, align 8
   br label %entry
 
 entry:                                            ; preds = %main_prelude
