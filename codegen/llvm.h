@@ -25,6 +25,14 @@ struct LLVMJitModule;
 LLVMJitModule *llvm_jit_compile_persistent();
 int llvm_jit_call_persistent(LLVMJitModule *mod, int argc, char **argv);
 void llvm_jit_free_persistent(LLVMJitModule *mod);
+// A persistent module's machine code, cached as an object file (langwb's
+// meta modules). `llvm_jit_set_persistent_object_out(path)`: the next
+// llvm_jit_compile_persistent() also writes its object to `path` (written
+// to a temporary and renamed, so a reader never sees half a file); null or
+// "" for none. `llvm_jit_load_persistent_object(path)`: a module from such
+// a file, or null (no file, or one LLJIT can't link: compile instead).
+void llvm_jit_set_persistent_object_out(const char *path);
+LLVMJitModule *llvm_jit_load_persistent_object(const char *path);
 
 // Stage-2 REPL bitcode cache.
 // llvm_jit_cache_path: set by the caller (repl.cc) before calling
