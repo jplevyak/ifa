@@ -1,6 +1,10 @@
 # 215 — a primitive-argument violation is not backtracked to the merged CreationSet that supplies its type
 
-**Status:** open. Filed 2026-12-04, found building issues/218 phase 1.
+**Status:** closed 2026-12-04. Filed the same day, found building
+[issues/218](../../../issues/218-list-index-bounds-check-without-the-cost.md)
+phase 1. Fixed as planned: a type violation now starts ifa/152's backtrack
+(Resolution, below). The residual, switching `__list_iter__.__next__` to an
+unchecked read, is issues/218's.
 
 ## Symptom
 
@@ -65,3 +69,38 @@ backtrack; say so here before changing anything else.
 
 The repro types; `make test` green; a corpus `check` sweep with every
 verdict unchanged and the contour counts reported.
+
+## Resolution (2026-12-04)
+
+Built as planned, in the ifa/152 block of the CS_DEF_PARTITION stage
+(fa.cc, after the `declining` walk). Each type violation with an offending
+type (`ATypeViolation::type`, what the operation refused) seeds a
+backward walk from its AVar. The walk nominates the nearest CreationSet
+with two or more live creation points whose content (`cs_content_avars_both`)
+supplies one of those types, and does not walk past it. The nominee is
+added as a candidate and marked demanded: the violation decides whether to
+split, the walk only which CreationSet. It runs when `higher_stages_idle`
+holds, as the violation reach above it does, because early passes carry
+thousands of transient violations.
+
+**Stop condition met.** With the repro's iterator change,
+`IFA_DBG_CSDEFSPLIT=1` shows the merged list (`cs=1421`, 11 live creation
+points) `VIOLATION-BACKTRACKED` from the `chr` argument, then partitioned
+(`KEY sets=1 defs=11 groups=2`). bytes_from_list types and prints
+`b'ABC'`, `b''`, `300`.
+
+**A repro that needs no library change**,
+`tests/violation_backtracks_to_merged_list.py`: an `encode(xs)` with
+`parts = []` filled with a str, called as `encode([])`. The two `[]` share
+one CreationSet, `chr(v)` sees str, and the program failed at HEAD with
+the same `illegal primitive argument type ... str`. It passes now on both
+backends and under `--strict`.
+
+**Verification.** `make test` green (622/0 on both backends, all 18 IR
+phases; run before the new fixture was added, which passes alone on both
+backends). Corpus `check` sweep `check__default__6c1bfc55+73431b23`: every
+column identical to the previous tree for all 77 programs (verdicts,
+warnings, EntrySets, CreationSets, shapes). The new walk changes nothing
+the corpus compiles. Compile wall 1276 -> 1297 s (othello3 250 -> 251 s).
+The run wall moved 1262 -> 1340 s with identical contours, so that is
+machine load, not this change.

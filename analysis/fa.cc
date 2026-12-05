@@ -9405,6 +9405,63 @@ static int split_owner_of_demanded(CreationSet *I, bool dbg, bool allow_defs1 = 
                       bcs->id, bcs->sym->name ? bcs->sym->name : "?", cs->id, cs_live_defs(bcs));
           }
     }
+    // ifa/215: a type violation is a demand too, and its own types say
+    // what to look for. `chr(v)` refusing `str` names no CreationSet: the
+    // list that supplies the str is a CreationSet several creation points
+    // share (`bytes([])`'s `[]` and `parts = []` in list.__pyc_tobytes__,
+    // start-merged), and its element, {str}, is representable, so no
+    // other clause makes it a candidate. Walk back from the violating AVar
+    // and nominate the NEAREST CreationSet with two or more live creation
+    // points whose content supplies the offending type (`v->type`, what
+    // the operation refused): the violation decides whether to split, the
+    // walk only which CreationSet. The walk stops at a nominated
+    // CreationSet; one further upstream is the next pass's question.
+    //
+    // Gated on higher_stages_idle, as the violation reach above is: early
+    // passes carry thousands of transient violations.
+    if (higher_stages_idle) {
+      Vec<AVar *> vseen;
+      for (ATypeViolation *v : fa->type_violations) {
+        if (!v || !v->av || !v->type || !v->type->type) continue;
+        if (!vseen.set_add(v->av)) continue;
+        Vec<CreationSet *> want;
+        for (CreationSet *w : v->type->type->sorted)
+          if (w) want.set_add(w);
+        if (!want.n) continue;
+        Vec<AVar *> seen, work;
+        seen.set_add(v->av);
+        work.add(v->av);
+        for (int i = 0; i < work.n && i < 20000; i++) {
+          AVar *y = work.v[i];
+          if (!y->contour_is_entry_set && y->contour != GLOBAL_CONTOUR) {
+            CreationSet *bcs = (CreationSet *)y->contour;
+            if (bcs && bcs->sym && fa->css_set.set_in(bcs) && cs_live_defs(bcs) >= 2) {
+              Vec<AVar *> bcontent;
+              cs_content_avars_both(bcs, bcontent);
+              bool supplies = false;
+              for (AVar *bc : bcontent)
+                if (bc && bc->out && bc->out->type) {
+                  for (CreationSet *w : bc->out->type->sorted)
+                    if (w && want.set_in(w)) { supplies = true; break; }
+                  if (supplies) break;
+                }
+              if (supplies) {
+                bool fresh = !demanded.set_in(bcs);
+                css.set_add(bcs);
+                demanded.set_add(bcs);
+                if (fresh) ++bt_noms_this_pass;
+                if (dbg)
+                  fprintf(stderr, "[csdefsplit] p=%d cs=%d sym=%s VIOLATION-BACKTRACKED from av=%d defs=%d\n",
+                          analysis_pass, bcs->id, bcs->sym->name ? bcs->sym->name : "?", v->av->id, cs_live_defs(bcs));
+                continue;  // nearest: do not walk past it
+              }
+            }
+          }
+          for (AVar *b : y->backward)
+            if (b && seen.set_add(b)) work.add(b);
+        }
+      }
+    }
   }
   if (dbg)
     fprintf(stderr, "[csdefsplit] p=%d ENTER candidates=%d (confluence=%d demand=%d)\n", analysis_pass,
