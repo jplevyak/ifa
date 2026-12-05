@@ -781,6 +781,17 @@ switch (p->prim->index) {
         update_gen(result, rtype);
         break;
       }
+      // issues/219: the name of a class value. An instance (or anything
+      // else that is not a class) has no `__name__`: CPython's
+      // AttributeError, here a compile-time violation.
+      case P_prim_class_name: {
+        AVar *t = make_AVar(p->rvals[2], es);
+        for (CreationSet *cs : t->out->sorted)
+          if (cs && cs->sym && !cs->sym->is_meta_type)
+            type_violation(ATypeViolation_kind::PRIMITIVE_ARGUMENT, t, make_abstract_type(cs->sym), result);
+        update_gen(result, make_abstract_type(sym_string));
+        break;
+      }
       case P_prim_typeof_element: {
         AVar *t = make_AVar(p->rvals[2], es);
         AType *rtype = fa->type_world.bottom_type;

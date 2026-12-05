@@ -58,6 +58,26 @@ Sym *closure_fun_type(Var *v);
 // named `_CG_type_<name>_<family id>`.
 Sym *cg_tag_family(Sym *t);
 cchar *cg_tag_name(Sym *t);
+// issues/219: a class used as a VALUE (`c = A`, `type(x)`, `x.__class__`)
+// is, at run time, the address of its family's canonical descriptor,
+// `_CG_class_<name>_<family id>`. Every tag descriptor of the family points
+// at it (`_CG_TypeObject::cls`), so `type(x)` of an instance is one load and
+// two clones of one class give the same class value. cg_class_value_of
+// returns the class a meta Sym or class Sym denotes as a value, or null when
+// it is not a user class (builtin classes have no class object yet).
+Sym *cg_class_value_of(Sym *s);
+cchar *cg_class_object_name(Sym *cls);
+// issues/219: how `type(x)` (P_prim_typeof) reads at run time. Returns the
+// class when every member of x's type is one class (the value is that
+// class object); sets *by_tag and returns null when x is a union of tagged
+// user classes (the value is `x->__pyc_tag->cls`); returns null with
+// *by_tag false and a reason in *why when some member has no class object
+// (a builtin type, None), which the caller refuses.
+Sym *cg_typeof_plan(Sym *xtype, bool *by_tag, cchar **why);
+// issues/219: how `c.__name__` (P_prim_class_name) reads: the class when c
+// names a class, or is one class (its name is a constant), else *dynamic when c is a union of
+// user classes (read from the class object); null with a reason otherwise.
+Sym *cg_class_name_plan(Var *c, bool *dynamic, cchar **why);
 // ifa/206 step 2: a class whose clones must be told apart at run time.
 // Clones share their family's tag until a field READ through a union
 // receiver finds two of them disagreeing in layout or representation at the
@@ -514,6 +534,8 @@ class VirtualCGEmitter {
   virtual bool emit_send_index_store(PNode *pn) { return false; }
   virtual bool emit_send_sizeof(PNode *pn) { return false; }
   virtual bool emit_send_primitive(PNode *pn) { return false; }
+  // issues/219: `type(x)`, by cg_typeof_plan.
+  virtual bool emit_send_typeof(PNode *pn) { return false; }
   // ifa/issues/181: called when NO emitter above claimed the prim. Return
   // true only after deliberately handling it (a runtime trap, or a skip
   // whose reason is written down). Declining is a compile error: a prim

@@ -1609,6 +1609,37 @@ static int c_prim_sizeof(FILE *fp, FA *fa, Fun *f, PNode *n) {
 }
 
 // The `primitive` hook (a registered primitive, by its name operand). (ifa/issues/200 D2)
+// issues/219: `type(x)` / `x.__class__`, the class object of x's class: a
+// constant when x is of one class, else read through x's tag.
+static int c_prim_typeof(FILE *fp, FA *fa, Fun *f, PNode *n) {
+  if (n->prim->index != P_prim_typeof && n->prim->index != P_prim_class_name) return 0;
+  int o = (n->rvals.v[0]->sym == sym_primitive) ? 2 : 1;
+  Var *x = n->rvals[o];
+  Var *r = n->lvals.n ? n->lvals[0] : nullptr;
+  if (!r || !r->live || !cg_get_string(r)) return 1;
+  bool by_tag;
+  cchar *why;
+  if (n->prim->index == P_prim_class_name) {
+    Sym *c = cg_class_name_plan(x, &by_tag, &why);
+    if (c) {
+      char *e = escape_string(c->name, (int)strlen(c->name));
+      fprintf(fp, "  %s = _CG_String_n(%s,%d);\n", cg_get_string(r), e, (int)strlen(c->name));
+    } else if (by_tag)
+      fprintf(fp, "  %s = _CG_String(((_CG_TypeObject *)(void *)%s)->name);\n", cg_get_string(r), cg_get_string(x));
+    else
+      codegen_fail(n, "__name__ cannot be compiled: %s (issues/219)", why);
+    return 1;
+  }
+  Sym *c = cg_typeof_plan(x->type, &by_tag, &why);
+  if (c)
+    fprintf(fp, "  %s = ((_CG_any)&%s);\n", cg_get_string(r), cg_class_object_name(c));
+  else if (by_tag)
+    fprintf(fp, "  %s = (_CG_any)((*(_CG_TypeObject **)(void *)%s)->cls);\n", cg_get_string(r), cg_get_string(x));
+  else
+    codegen_fail(n, "type(x) cannot be compiled: %s (issues/219)", why);
+  return 1;
+}
+
 static int c_prim_primitive(FILE *fp, FA *fa, Fun *f, PNode *n) {
   switch (n->prim->index) {
     default:
@@ -1781,7 +1812,8 @@ static Fun *get_target_fun(PNode *n, Fun *f) {
 
 static void simple_move(FILE *fp, Var *lhs, Var *rhs) {
   if (!lhs->live) return;
-  if (lhs->sym->type_kind || rhs->sym->type_kind) return;
+  // issues/219: a class used as a value moves like any other value.
+  if (lhs->sym->type_kind || (rhs->sym->type_kind && !cg_class_value_of(rhs->sym))) return;
   if (!cg_get_string(lhs) || !cg_get_string(rhs)) return;
   // A null ->type means FA never resolved a type for this Var at all
   // (e.g. the value lives only on a branch arm FA proved unreachable
@@ -2043,6 +2075,7 @@ class CBackendEmitter : public VirtualCGEmitter {
   bool emit_send_index_store(PNode *pn) override { return c_prim_index_store(fp, fa, f, pn) != 0; }
   bool emit_send_sizeof(PNode *pn) override { return c_prim_sizeof(fp, fa, f, pn) != 0; }
   bool emit_send_primitive(PNode *pn) override { return c_prim_primitive(fp, fa, f, pn) != 0; }
+  bool emit_send_typeof(PNode *pn) override { return c_prim_typeof(fp, fa, f, pn) != 0; }
 
   bool emit_send_is(PNode *pn) override {
     if (pn->prim->index == P_prim_is && pn->rvals.n >= 4) {
@@ -3547,6 +3580,14 @@ static void build_type_strings(FILE *fp, FA *fa, Vec<Var *> &globals) {
   // or, for a family ifa/206 step 2 splits, one per concrete type.
   cg_plan_concrete_tags(fa);
   std::set<std::string> emitted_types;
+  // issues/219: the class objects first, so the tags can point at them.
+  for (Sym *s : allsyms)
+    if (s->type_kind == Type_RECORD && !s->is_system_type)
+      if (Sym *c = cg_class_value_of(s)) {
+        std::string cn = cg_class_object_name(c);
+        if (emitted_types.insert(cn).second)
+          fprintf(fp, "_CG_TypeObject %s = { PYC_TAG_OBJECT, \"%s\", &%s };\n", cn.c_str(), c->name, cn.c_str());
+      }
   for (Sym *s : allsyms) {
     if (s->type_kind == Type_RECORD && !s->is_system_type) {
       Vec<Sym *> ms;
@@ -3554,7 +3595,12 @@ static void build_type_strings(FILE *fp, FA *fa, Vec<Var *> &globals) {
       for (Sym *m : ms) {
         std::string tn = cg_tag_name(m);
         if (emitted_types.find(tn) == emitted_types.end()) {
-          fprintf(fp, "_CG_TypeObject %s = { PYC_TAG_OBJECT, \"%s\" };\n", tn.c_str(), m->name);
+          Sym *c = cg_class_value_of(m);
+          if (c)
+            fprintf(fp, "_CG_TypeObject %s = { PYC_TAG_OBJECT, \"%s\", &%s };\n", tn.c_str(), m->name,
+                    cg_class_object_name(c));
+          else
+            fprintf(fp, "_CG_TypeObject %s = { PYC_TAG_OBJECT, \"%s\" };\n", tn.c_str(), m->name);
           emitted_types.insert(tn);
         }
       }
@@ -3593,6 +3639,17 @@ void c_codegen_print_c(FILE *fp, FA *fa, Fun *init) {
       cg_set_string(v, "NULL");
       continue;
     }
+    // issues/219: a class used as a value is its class object's address.
+    // It was the bare class name (undeclared in C), or for the class's own
+    // Var an instance-typed global nothing ever stored to, so every class
+    // value was NULL and `c is A` held for any two classes.
+    if (s->type_kind == Type_RECORD || s->is_meta_type)
+      if (Sym *c = cg_class_value_of(s)) {
+        char ss[300];
+        snprintf(ss, sizeof(ss), "((_CG_any)&%s)", cg_class_object_name(c));
+        cg_set_string(v, dupstr(ss));
+        continue;
+      }
     if (s->imm.const_kind != IF1_NUM_KIND_NONE && s->imm.const_kind != IF1_CONST_KIND_STRING &&
         s->imm.const_kind != IF1_CONST_KIND_BYTES) {
       char ss[100];

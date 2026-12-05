@@ -60,6 +60,7 @@ Prim *prim_is = 0;
 Prim *prim_await = 0;
 Prim *prim_copy = 0;
 Prim *prim_make_seq = 0;  // issues/110
+Prim *prim_class_name = 0;  // issues/219
 Prim *prim_yield = 0;
 Prim *prim_id = 0;
 
@@ -488,4 +489,12 @@ void prim_init(Primitives *p, IF1 *if1) {
   n = (char *)if1->strings.put((char *)"id");
   p->prims.add(prim_id);
   p->prim_map[0][0].put(n, prim_id);
+
+  static PrimType prim_class_name_arg_types[] = {PRIM_TYPE_ANY};
+  static PrimType prim_class_name_ret_types[] = {PRIM_TYPE_ANY};
+  prim_class_name = new Prim(62, "class_name", "prim_class_name", 2, 0, 1, prim_class_name_arg_types,
+                             prim_class_name_ret_types, 0);
+  n = (char *)if1->strings.put((char *)"class_name");
+  p->prims.add(prim_class_name);
+  p->prim_map[0][0].put(n, prim_class_name);
 }

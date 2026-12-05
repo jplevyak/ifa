@@ -3,10 +3,13 @@
 (summary fa_rc=0 clone_rc=0 funs=1)
 
 ;; llvm-output (module header, target, debug metadata stripped):
+%_CG_TypeObject = type { i32, ptr, ptr }
 %Point.77 = type { ptr, i32 }
 
 @g.Point = internal global ptr null
-@_CG_type_Point_77 = internal global i64 0
+@_CG_class_Point_77 = internal global %_CG_TypeObject { i32 0, ptr getelementptr inbounds (<{ i64, [6 x i8] }>, ptr @.str.lit, i32 0, i32 1, i32 0), ptr @_CG_class_Point_77 }
+@.str.lit = private constant <{ i64, [6 x i8] }> <{ i64 5, [6 x i8] c"Point\00" }>
+@_CG_type_Point_77 = internal global %_CG_TypeObject { i32 0, ptr getelementptr inbounds (<{ i64, [6 x i8] }>, ptr @.str.lit, i32 0, i32 1, i32 0), ptr @_CG_class_Point_77 }
 
 define noundef ptr @_CG_f_89_0() {
 main_prelude:

@@ -3,11 +3,14 @@
 (summary fa_rc=0 clone_rc=0 funs=2)
 
 ;; llvm-output (module header, target, debug metadata stripped):
+%_CG_TypeObject = type { i32, ptr, ptr }
 %Box.77 = type { ptr, i64 }
 
 @g.gcont = internal global ptr null
 @g.Box = internal global ptr null
-@_CG_type_Box_77 = internal global i64 0
+@_CG_class_Box_77 = internal global %_CG_TypeObject { i32 0, ptr getelementptr inbounds (<{ i64, [4 x i8] }>, ptr @.str.lit, i32 0, i32 1, i32 0), ptr @_CG_class_Box_77 }
+@.str.lit = private constant <{ i64, [4 x i8] }> <{ i64 3, [4 x i8] c"Box\00" }>
+@_CG_type_Box_77 = internal global %_CG_TypeObject { i32 0, ptr getelementptr inbounds (<{ i64, [4 x i8] }>, ptr @.str.lit, i32 0, i32 1, i32 0), ptr @_CG_class_Box_77 }
 
 define noundef i64 @_CG_f_83_0(ptr noundef %0) {
 entry:

@@ -241,6 +241,81 @@ cchar *cg_tag_name(Sym *t) {
   return dupstr(buf);
 }
 
+Sym *cg_class_value_of(Sym *s) {
+  if (s && s->is_meta_type) s = s->meta_type;
+  if (!s || s->type_kind != Type_RECORD || s->is_system_type || !s->name || s->is_vector) return nullptr;
+  Sym *f = cg_tag_family(s);
+  if (!f || f->is_system_type || f == sym_tuple || f == sym_list || sym_tuple->specializers.set_in(f)) return nullptr;
+  return f;
+}
+
+cchar *cg_class_object_name(Sym *cls) {
+  Sym *f = cg_tag_family(cls);
+  char buf[256];
+  snprintf(buf, sizeof(buf), "_CG_class_%s_%d", f && f->name ? f->name : "anon", f ? f->id : 0);
+  return dupstr(buf);
+}
+
+Sym *cg_typeof_plan(Sym *xtype, bool *by_tag, cchar **why) {
+  *by_tag = false;
+  *why = nullptr;
+  Vec<Sym *> members;
+  if (xtype && xtype->type_kind == Type_SUM) {
+    for (Sym *m : xtype->has) if (m) members.add(m);
+  } else if (xtype)
+    members.add(xtype);
+  Sym *one = nullptr;
+  bool tagged = true;
+  for (Sym *m : members) {
+    Sym *c = cg_class_value_of(m);
+    if (!c) {
+      *why = m == sym_nil_type ? "type(None) has no class object yet" : "a builtin type has no class object yet";
+      return nullptr;
+    }
+    if (!cg_has_classtag(m)) tagged = false;
+    if (one && one != c) one = (Sym *)-1;
+    else if (!one) one = c;
+  }
+  if (!one) {
+    *why = "the argument has no type";
+    return nullptr;
+  }
+  if (one != (Sym *)-1) return one;
+  if (!tagged) {
+    *why = "an instance of a class with no class tag";
+    return nullptr;
+  }
+  *by_tag = true;
+  return nullptr;
+}
+
+Sym *cg_class_name_plan(Var *cv, bool *dynamic, cchar **why) {
+  *dynamic = false;
+  *why = nullptr;
+  // A Var that names a class (`C.__name__`) has the class's record as its
+  // type, like an instance would: its Sym says it is the class.
+  if (cv && cv->sym && cv->sym->type_kind == Type_RECORD)
+    if (Sym *c = cg_class_value_of(cv->sym)) return c;
+  Sym *ctype = cv ? cv->type : nullptr;
+  Vec<Sym *> members;
+  if (ctype && ctype->type_kind == Type_SUM) {
+    for (Sym *m : ctype->has) if (m) members.add(m);
+  } else if (ctype)
+    members.add(ctype);
+  Sym *one = nullptr;
+  for (Sym *m : members) {
+    Sym *c = m->is_meta_type ? cg_class_value_of(m) : nullptr;
+    if (!c) {
+      *why = m->is_meta_type ? "a builtin class has no class object yet" : "the value is not a class";
+      return nullptr;
+    }
+    if (one && one != c) *dynamic = true;
+    if (!one) one = c;
+  }
+  if (!one) *why = "the argument has no type";
+  return *dynamic ? nullptr : one;
+}
+
 bool cg_tag_is_concrete(Sym *t) { return t && cg_has_classtag(t) && cg_split_tag_families.get(cg_tag_family(t)); }
 
 void cg_tag_family_members(Sym *t, Vec<Sym *> &out) {
@@ -2287,6 +2362,7 @@ void virtual_cg_emit_send(VirtualCGEmitter *emitter, PNode *pn) {
     if (emitter->emit_send_index_store(pn)) return;
     if (emitter->emit_send_sizeof(pn)) return;
     if (emitter->emit_send_primitive(pn)) return;
+    if (emitter->emit_send_typeof(pn)) return;
     if (emitter->emit_send_default_prim(pn)) return;
     // ifa/issues/181: no emitter claimed this prim. It must not silently
     // produce no code -- a live result then reads as zero, which is how

@@ -138,13 +138,41 @@ static inline bool llvm_member_exists(Sym *s, int i) { return cg_member_width(s,
 // matters (identity comparison at dispatch sites), so an internal
 // i64 global per class FAMILY suffices (ifa/130 A3: cg_tag_name, one per
 // class and its clones, not one per name); named as the C backend names it.
+//
+// issues/219: a descriptor is `{ i32 tag, ptr name, ptr cls }`, the C
+// backend's _CG_TypeObject, because a class used as a value is the address
+// of its family's class object (cg_class_object_name) and `type(x)` reads
+// `cls` through the instance's tag.
+static llvm::StructType *type_object_struct() {
+  // Looked up in the current context, never cached: one process can build
+  // several modules, each in its own context (ifa-test).
+  if (llvm::StructType *t = llvm::StructType::getTypeByName(*TheContext, "_CG_TypeObject")) return t;
+  llvm::Type *ptr = llvm::PointerType::getUnqual(*TheContext);
+  return llvm::StructType::create(*TheContext, {llvm::Type::getInt32Ty(*TheContext), ptr, ptr}, "_CG_TypeObject");
+}
+
+llvm::Value *materialize_pyc_string(cchar *raw, int len);
+
+static llvm::GlobalVariable *type_object_global(cchar *name, cchar *pyname, llvm::GlobalVariable *cls) {
+  if (llvm::GlobalVariable *gv = TheModule->getNamedGlobal(name)) return gv;
+  llvm::StructType *st = type_object_struct();
+  llvm::GlobalVariable *gv = new llvm::GlobalVariable(*TheModule, st, /*isConstant=*/false,
+                                                      llvm::GlobalValue::InternalLinkage, nullptr, name);
+  // The name as a pyc string, so `__name__` of a class value is one load.
+  llvm::Constant *nm = llvm::cast<llvm::Constant>(materialize_pyc_string(pyname ? pyname : "?", -1));
+  gv->setInitializer(llvm::ConstantStruct::get(
+      st, {llvm::ConstantInt::get(llvm::Type::getInt32Ty(*TheContext), 0), nm, cls ? (llvm::Constant *)cls : gv}));
+  return gv;
+}
+
+static llvm::GlobalVariable *get_class_object_global(Sym *cls) {
+  return type_object_global(cg_class_object_name(cls), cls->name, nullptr);
+}
+
 static llvm::GlobalVariable *get_classtag_global(Sym *cls) {
-  char buf[300];
-  snprintf(buf, sizeof(buf), "%s", cg_tag_name(cls));
-  if (llvm::GlobalVariable *gv = TheModule->getNamedGlobal(buf)) return gv;
-  llvm::Type *i64 = llvm::Type::getInt64Ty(*TheContext);
-  return new llvm::GlobalVariable(*TheModule, i64, /*isConstant=*/false, llvm::GlobalValue::InternalLinkage,
-                                  llvm::ConstantInt::get(i64, 0), buf);
+  Sym *c = cg_class_value_of(cls);
+  return type_object_global(cg_tag_name(cls), cls && cls->name ? cls->name : "?",
+                            c ? get_class_object_global(c) : nullptr);
 }
 
 llvm::Type *sym_to_llvm_type(Sym *s) {
@@ -583,6 +611,13 @@ llvm::Value *value_for_var(EmitCtx &ctx, Var *v) {
   if (v->type && v->type->is_fun)
     if (Sym *fs = fun_sym_for_var(v))
       if (fs->fun) return fun_identity_token(fs);
+  // issues/219: a class used as a value is its class object's address,
+  // whether the Var names the class or FA folded it to one.
+  if (v->sym && (v->sym->type_kind == Type_RECORD || v->sym->is_meta_type))
+    if (Sym *c = cg_class_value_of(v->sym)) return get_class_object_global(c);
+  if (Sym *k = get_constant(v))
+    if (k->is_meta_type)
+      if (Sym *c = cg_class_value_of(k)) return get_class_object_global(c);
   // Phi-target Var: load from its alloca slot every time
   // (each read sees the current store, which lets loops
   // re-read updated state).
@@ -2196,6 +2231,44 @@ static bool emit_send_strcat(EmitCtx &ctx, PNode *pn) {
 //   - String: i64 at (s - 8)  (_CG_string layout: {i64 len, char data[]})
 //   - List:   i32 at (l - 12) (_CG_list_struct: {u32 total @-16,
 //             u32 len @-12, void* ptr @-8, char data[] @0})
+// issues/219: `type(x)` / `x.__class__` (see cg.cc's c_prim_typeof).
+static bool emit_send_typeof(EmitCtx &ctx, PNode *pn) {
+  if (!pn->prim || (pn->prim->index != P_prim_typeof && pn->prim->index != P_prim_class_name)) return false;
+  int o = (pn->rvals.v[0]->sym == sym_primitive) ? 2 : 1;
+  Var *x = pn->rvals[o];
+  Var *r = pn->lvals.n ? pn->lvals[0] : nullptr;
+  if (!r || !r->live) return true;
+  bool by_tag;
+  cchar *why;
+  if (pn->prim->index == P_prim_class_name) {
+    Sym *c = cg_class_name_plan(x, &by_tag, &why);
+    if (c)
+      put_result(ctx, r, materialize_pyc_string(c->name));
+    else if (by_tag) {
+      llvm::Value *cls = value_for_var(ctx, x);
+      if (!cls) return true;
+      llvm::Type *ptr = llvm::PointerType::getUnqual(*TheContext);
+      llvm::Value *np = Builder->CreateStructGEP(type_object_struct(), cls, 1, "namep");
+      put_result(ctx, r, Builder->CreateLoad(ptr, np, "name"));
+    } else
+      codegen_fail(pn, "__name__ cannot be compiled: %s (issues/219)", why);
+    return true;
+  }
+  Sym *c = cg_typeof_plan(x->type, &by_tag, &why);
+  if (c) {
+    put_result(ctx, r, get_class_object_global(c));
+  } else if (by_tag) {
+    llvm::Value *obj = value_for_var(ctx, x);
+    if (!obj) return true;
+    llvm::Type *ptr = llvm::PointerType::getUnqual(*TheContext);
+    llvm::Value *tag = Builder->CreateLoad(ptr, obj, "classtag");
+    llvm::Value *clsp = Builder->CreateStructGEP(type_object_struct(), tag, 2, "clsp");
+    put_result(ctx, r, Builder->CreateLoad(ptr, clsp, "cls"));
+  } else
+    codegen_fail(pn, "type(x) cannot be compiled: %s (issues/219)", why);
+  return true;
+}
+
 static bool emit_send_len(EmitCtx &ctx, PNode *pn) {
   if (!pn || !pn->prim || pn->prim->index != P_prim_len) return false;
   if (pn->lvals.n < 1) return false;
@@ -3361,6 +3434,7 @@ class LLVMEmitter : public VirtualCGEmitter {
   bool emit_send_new(PNode *pn) override { return ::emit_send_new(ctx, pn); }
   bool emit_send_clone(PNode *pn) override { return ::emit_send_clone(ctx, pn); }
   bool emit_send_len(PNode *pn) override { return ::emit_send_len(ctx, pn); }
+  bool emit_send_typeof(PNode *pn) override { return ::emit_send_typeof(ctx, pn); }
   bool emit_send_strcat(PNode *pn) override { return ::emit_send_strcat(ctx, pn); }
   bool emit_send_is(PNode *pn) override { return ::emit_send_is(ctx, pn); }
   bool emit_send_coerce(PNode *pn) override { return ::emit_send_coerce(ctx, pn); }
