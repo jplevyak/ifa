@@ -84,7 +84,10 @@ static void mark_live_avars(FA *fa) {
       // if a pnode is live, and it is not a function call, it's inputs (rvals)
       // must be live
       Vec<Fun *> *calls = f->calls.get(p);
-      if (p->live && !calls) {
+      // issues/218: a raiser primitive's call is to its raiser, applied with
+      // no arguments; its operands are read by the primitive itself.
+      bool raiser_prim = p->prim && p->prim->raiser;
+      if (p->live && (!calls || raiser_prim)) {
         // issues/022: a `P_prim_await` operand must stay live even
         // when FA has proven the awaited RESULT is a compile-time
         // constant (constant-propagated through the awaited
@@ -132,7 +135,8 @@ static void mark_live_avars(FA *fa) {
             }
           }
         };
-        for (Var *v : p->rvals) if (is_await || !v->constant) {
+        int rv_end = prim_operand_end(p->prim, p->rvals.n);
+        for (int rv_i = 0; rv_i < rv_end; rv_i++) if (Var *v = p->rvals[rv_i]; is_await || !v->constant) {
           form_AVarMapElem(x, v->avars) {
             AVar *av = x->value;
             if (!av->live) mark_live_avar(av);
@@ -249,6 +253,8 @@ static void mark_live_pnodes(FA *fa) {
                     if (x->live || x == f->exit) if (p->dom->is_dominated_by(x->dom)) goto Live;
               break;
             case Code_SEND:
+              // issues/218: a checked index can raise, whatever its result.
+              if (p->prim && p->prim->raiser) goto Live;
               if (p->prim) {
                 switch (p->prim->index) {  // handle side effects
                   default:

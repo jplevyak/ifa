@@ -37,6 +37,7 @@
 #include <string>
 #include <vector>
 
+#include "llvm/IR/MDBuilder.h"
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DerivedTypes.h"
@@ -1618,6 +1619,101 @@ static llvm::Value *vector_data_ptr(Sym *t, llvm::Value *obj) {
   uint64_t sz = TheModule->getDataLayout().getTypeAllocSize(st);
   return Builder->CreateConstGEP1_64(llvm::Type::getInt8Ty(*TheContext), obj, sz, "vdata");
 }
+// issues/218: a checked list index (index_object_checked /
+// set_index_object_checked). Branches on `idx` outside [-len, len): the
+// out-of-range arm calls the raiser FA resolved for the send (leaving the
+// IndexError pending for the exception check after the subscript) and
+// jumps to `*join`; the in-range arm is left as the insert point. Returns
+// false, emitting nothing, for an unchecked send.
+// Where the out-of-range arm goes after the raiser, as cg.cc's
+// c_oob_begin: never back into the in-range path (a call that may write
+// any memory, rejoining it, cost score4 and timsort 11 % each).
+// - DIRECT: the exception check that follows (cg_raiser_exc_check_if).
+//   The arm branches to that IF's false edge block, which the guard
+//   creates and emit_block_terminator then uses; the in-range arm gives
+//   the reload's destination null, and the reload move is skipped by
+//   emit_pnode's Code_MOVE.
+// - RETURN: the function has no exception check, so nothing in it can
+//   catch: return at once (ifa/049).
+// - otherwise: branch to `*join`, where the caller merges a zero.
+static Vec<PNode *> llvm_taken_exc_reloads;
+static Map<PNode *, llvm::BasicBlock *> llvm_direct_exc_edge;
+
+static bool emit_list_bounds_guard(EmitCtx &ctx, PNode *pn, llvm::Value *obj, llvm::Value *idx64,
+                                   llvm::BasicBlock **oob_bb, llvm::BasicBlock **join, int64_t static_len = -1) {
+  if (!pn->prim || !pn->prim->raiser) return false;
+  Vec<Fun *> *c = ctx.fn ? ctx.fn->calls.get(pn) : nullptr;
+  llvm::Function *rf = (c && c->n == 1 && c->v[0] && c->v[0]->cg_string)
+                           ? TheModule->getFunction(c->v[0]->cg_string) : nullptr;
+  if (!rf || rf->arg_size() != 0) {
+    codegen_fail(pn, "a checked index whose raiser did not resolve to one function");
+    return false;
+  }
+  llvm::Type *i8 = llvm::Type::getInt8Ty(*TheContext);
+  llvm::Type *i32 = llvm::Type::getInt32Ty(*TheContext);
+  llvm::Type *i64 = llvm::Type::getInt64Ty(*TheContext);
+  llvm::Value *len;
+  if (static_len >= 0)  // a fixed-length list literal (a RECORD): its field count
+    len = llvm::ConstantInt::get(i64, static_len);
+  else {
+    llvm::Value *len_addr = Builder->CreateGEP(i8, obj, llvm::ConstantInt::get(i64, -12), "len_addr");
+    len = Builder->CreateZExt(Builder->CreateLoad(i32, len_addr, "len32"), i64, "list_len");
+  }
+  llvm::Value *is_neg = Builder->CreateICmpSLT(idx64, llvm::ConstantInt::get(i64, 0), "idx_neg");
+  llvm::Value *normed = Builder->CreateSelect(is_neg, Builder->CreateAdd(idx64, len), idx64, "idx_chk");
+  llvm::Value *oob = Builder->CreateICmpUGE(normed, len, "idx_oob");
+  llvm::Function *fn = Builder->GetInsertBlock()->getParent();
+  *oob_bb = llvm::BasicBlock::Create(*TheContext, "idx.oob", fn);
+  llvm::BasicBlock *ok_bb = llvm::BasicBlock::Create(*TheContext, "idx.ok", fn);
+  *join = llvm::BasicBlock::Create(*TheContext, "idx.join", fn);
+  llvm::MDBuilder mdb(*TheContext);
+  Builder->CreateCondBr(oob, *oob_bb, ok_bb, mdb.createBranchWeights(1, 1 << 20));
+  Builder->SetInsertPoint(*oob_bb);
+  Builder->CreateCall(rf, {});
+  if (PNode *iff = cg_raiser_exc_check_if(ctx.fa, pn)) {
+    PNode *m = cg_raiser_exc_reload(pn);
+    llvm::BasicBlock *edge = llvm_direct_exc_edge.get(iff);
+    if (!edge) {
+      edge = llvm::BasicBlock::Create(*TheContext, "f_edge.exc", fn);
+      llvm_direct_exc_edge.put(iff, edge);
+    }
+    Builder->CreateBr(edge);
+    (*join)->eraseFromParent();
+    *join = nullptr;
+    *oob_bb = nullptr;
+    llvm_taken_exc_reloads.set_add(m);
+    Builder->SetInsertPoint(ok_bb);
+    llvm::Type *ty = sym_to_llvm_type(m->rvals[0]->type);
+    if (!ty) ty = llvm::PointerType::getUnqual(*TheContext);
+    put_result(ctx, m->lvals[0], llvm::Constant::getNullValue(ty));
+    return true;
+  }
+  if (!cg_raiser_exc_reload(pn) && ctx.fn && !cg_fun_has_exc_check(ctx.fn) && !ctx.fn->sym->is_async &&
+      !ctx.fn->sym->is_generator) {
+    llvm::Type *ret_ty = ctx.llvm_fn->getReturnType();
+    if (ret_ty->isVoidTy())
+      Builder->CreateRetVoid();
+    else
+      Builder->CreateRet(llvm::Constant::getNullValue(ret_ty));
+    (*join)->eraseFromParent();
+    *join = nullptr;
+    *oob_bb = nullptr;
+    Builder->SetInsertPoint(ok_bb);
+    return true;
+  }
+  *oob_bb = Builder->GetInsertBlock();
+  Builder->CreateBr(*join);
+  Builder->SetInsertPoint(ok_bb);
+  return true;
+}
+
+// Ends the in-range arm at `join`, if the out-of-range arm rejoins.
+static void bounds_guard_join(llvm::BasicBlock *join) {
+  if (!join) return;
+  Builder->CreateBr(join);
+  Builder->SetInsertPoint(join);
+}
+
 bool emit_send_index_load(EmitCtx &ctx, PNode *pn) {
   if (!pn || !pn->prim || pn->prim->index != P_prim_index_object)
     return false;
@@ -1676,6 +1772,8 @@ bool emit_send_index_load(EmitCtx &ctx, PNode *pn) {
 
   // List (not vector, not RECORD): GEP through _CG_list_ptr(obj)
   if (t && !t->is_vector && t->type_kind != Type_RECORD) {
+    llvm::BasicBlock *oob_bb = nullptr, *join = nullptr;
+    bool checked = emit_list_bounds_guard(ctx, pn, obj, idx, &oob_bb, &join);
     llvm::Value *data = load_list_data_ptr(obj);
     llvm::Value *idx_normed = emit_norm_idx(obj, idx, /*is_string=*/false);
     // ifa/200 A6: the element's storage type is the LIST's element type
@@ -1686,7 +1784,17 @@ bool emit_send_index_load(EmitCtx &ctx, PNode *pn) {
     llvm::Value *gep = Builder->CreateGEP(store_ty, data, idx_normed);
     llvm::Value *loaded = Builder->CreateLoad(
         store_ty, gep, cg_get_string(dst_v) ? cg_get_string(dst_v) : "");
-    put_result(ctx, dst_v, slot_store_cast(loaded, elem_ty));
+    llvm::Value *res = slot_store_cast(loaded, elem_ty);
+    if (checked && join) {
+      // Out of range, the destination is the element type's zero.
+      llvm::BasicBlock *ok_end = Builder->GetInsertBlock();
+      bounds_guard_join(join);
+      llvm::PHINode *phi = Builder->CreatePHI(res->getType(), 2, "idx.val");
+      phi->addIncoming(llvm::Constant::getNullValue(res->getType()), oob_bb);
+      phi->addIncoming(res, ok_end);
+      res = phi;
+    }
+    put_result(ctx, dst_v, res);
     return true;
   }
 
@@ -1698,11 +1806,26 @@ bool emit_send_index_load(EmitCtx &ctx, PNode *pn) {
   // field (`self.length`), not generically discoverable here, so
   // it's excluded (still-open gap, issues/025).
   llvm::Value *idx_use = idx;
+  // issues/218: a checked read of a fixed-length list literal.
+  llvm::BasicBlock *rec_oob = nullptr, *rec_join = nullptr;
+  bool rec_checked = t && !t->is_vector && t->type_kind == Type_RECORD &&
+                     emit_list_bounds_guard(ctx, pn, obj, idx, &rec_oob, &rec_join, t->has.n);
+  auto rec_result = [&](llvm::Value *res) {
+    if (rec_checked && rec_join) {
+      llvm::BasicBlock *ok_end = Builder->GetInsertBlock();
+      bounds_guard_join(rec_join);
+      llvm::PHINode *phi = Builder->CreatePHI(res->getType(), 2, "idx.val");
+      phi->addIncoming(llvm::Constant::getNullValue(res->getType()), rec_oob);
+      phi->addIncoming(res, ok_end);
+      res = phi;
+    }
+    put_result(ctx, dst_v, res);
+  };
   if (t && !t->is_vector) idx_use = emit_norm_idx_const_len(idx, t->has.n);
   llvm::Type *field_ty = nullptr;
   if (llvm::Value *fgep = record_field_gep(t, obj, idx_use, &field_ty)) {
     llvm::Value *loaded = coerce_slot_value(Builder->CreateLoad(field_ty, fgep), elem_ty);
-    put_result(ctx, dst_v, loaded);
+    rec_result(loaded);
     return true;
   }
   if (t && t->is_vector) {
@@ -1715,7 +1838,7 @@ bool emit_send_index_load(EmitCtx &ctx, PNode *pn) {
   llvm::Value *gep = Builder->CreateGEP(elem_ty, obj, idx_use);
   llvm::Value *loaded = Builder->CreateLoad(
       elem_ty, gep, cg_get_string(dst_v) ? cg_get_string(dst_v) : "");
-  put_result(ctx, dst_v, loaded);
+  rec_result(loaded);
   return true;
 }
 
@@ -1770,7 +1893,7 @@ bool emit_send_index_store(EmitCtx &ctx, PNode *pn) {
   llvm::Value *obj = value_for_var(ctx, pn->rvals.v[o]);
   llvm::Value *idx = value_for_var(ctx, pn->rvals.v[o + 1]);
   llvm::Value *val =
-      value_for_var(ctx, pn->rvals.v[pn->rvals.n - 1]);
+      value_for_var(ctx, pn->rvals.v[prim_operand_end(pn->prim, pn->rvals.n) - 1]);  // issues/218
   if (!obj || !idx || !val) return false;
   llvm::Type *elem_ty = val->getType();
   llvm::Type *i64 = llvm::Type::getInt64Ty(*TheContext);
@@ -1785,6 +1908,8 @@ bool emit_send_index_store(EmitCtx &ctx, PNode *pn) {
   // List: GEP through _CG_list_ptr(obj)
   if (t && !t->is_vector && t->type_kind != Type_RECORD &&
       !(sym_string && sym_string->specializers.set_in(t))) {
+    llvm::BasicBlock *oob_bb = nullptr, *join = nullptr;
+    bool checked = emit_list_bounds_guard(ctx, pn, obj, idx, &oob_bb, &join);
     llvm::Value *data = load_list_data_ptr(obj);
     llvm::Value *idx_normed = emit_norm_idx(obj, idx, /*is_string=*/false);
     // ifa/200 A6: store at the LIST's element type, converting the value
@@ -1794,16 +1919,26 @@ bool emit_send_index_store(EmitCtx &ctx, PNode *pn) {
     llvm::Type *store_ty = list_elem_llvm_type(t, elem_ty);
     llvm::Value *gep = Builder->CreateGEP(store_ty, data, idx_normed);
     Builder->CreateStore(slot_store_cast(val, store_ty), gep);
+    if (checked) bounds_guard_join(join);
     return true;
   }
 
   // Vector / RECORD: same normalization (and the same @vector
   // exclusion) as emit_send_index_load's fallback above.
   llvm::Value *idx_use = idx;
+  // issues/218: a checked store into a fixed-length list literal.
+  llvm::BasicBlock *rec_oob = nullptr, *rec_join = nullptr;
+  bool rec_checked = t && !t->is_vector && t->type_kind == Type_RECORD &&
+                     emit_list_bounds_guard(ctx, pn, obj, idx, &rec_oob, &rec_join, t->has.n);
+  auto rec_done = [&]() {
+    if (!rec_checked) return;
+    bounds_guard_join(rec_join);
+  };
   if (t && !t->is_vector) idx_use = emit_norm_idx_const_len(idx, t->has.n);
   llvm::Type *field_ty = nullptr;
   if (llvm::Value *fgep = record_field_gep(t, obj, idx_use, &field_ty)) {
     Builder->CreateStore(coerce_slot_value(val, field_ty), fgep);
+    rec_done();
     return true;
   }
   if (t && t->is_vector) {
@@ -1814,6 +1949,7 @@ bool emit_send_index_store(EmitCtx &ctx, PNode *pn) {
   }
   llvm::Value *gep = Builder->CreateGEP(elem_ty, obj, idx_use);
   Builder->CreateStore(val, gep);
+  rec_done();
   return true;
 }
 
@@ -4518,7 +4654,24 @@ static llvm::BasicBlock *exc_dead_arm_block(EmitCtx &ctx) {
   return bb;
 }
 
+static void emit_block_terminator_core(EmitCtx &ctx, PNode *closer);
 void emit_block_terminator(EmitCtx &ctx, PNode *closer) {
+  emit_block_terminator_core(ctx, closer);
+  // issues/218: a false edge block a checked subscript branched to, which
+  // the IF did not end up using, must still end. cg_raiser_exc_check_if
+  // only names an IF emitted with both arms, so this should not happen.
+  if (closer && closer->code && closer->code->kind == Code_IF)
+    if (llvm::BasicBlock *bb = llvm_direct_exc_edge.get(closer))
+      if (!bb->getTerminator()) {
+        llvm::IRBuilderBase::InsertPointGuard g(*Builder);
+        Builder->SetInsertPoint(bb);
+        cg_trap_census("llvm", "jump_to_unreachable_block", ctx.fn);
+        Builder->CreateCall(get_intrinsic_decl(llvm::Intrinsic::trap));
+        Builder->CreateUnreachable();
+      }
+}
+
+static void emit_block_terminator_core(EmitCtx &ctx, PNode *closer) {
 
   if (!closer || !closer->code) {
     { cg_trap_census("llvm", "unreachable_terminator", ctx.fn); Builder->CreateUnreachable(); }
@@ -4591,7 +4744,10 @@ void emit_block_terminator(EmitCtx &ctx, PNode *closer) {
       if (t_bb && f_bb) {
         if (cond) {
           llvm::BasicBlock *t_edge = llvm::BasicBlock::Create(*TheContext, "t_edge", ctx.llvm_fn);
-          llvm::BasicBlock *f_edge = llvm::BasicBlock::Create(*TheContext, "f_edge", ctx.llvm_fn);
+          // issues/218: a checked subscript's out-of-range arm already
+          // branches to this IF's false edge block.
+          llvm::BasicBlock *f_edge = llvm_direct_exc_edge.get(closer);
+          if (!f_edge) f_edge = llvm::BasicBlock::Create(*TheContext, "f_edge", ctx.llvm_fn);
           Builder->CreateCondBr(cond, t_edge, f_edge);
           Builder->SetInsertPoint(t_edge);
           emit_phy_moves(ctx, closer, 0);
@@ -5050,6 +5206,7 @@ void emit_pnode(EmitCtx &ctx, PNode *pn, Vec<PNode *> &done) {
       case Code_LABEL:
         break;  // boundary only
       case Code_MOVE:
+        if (llvm_taken_exc_reloads.set_in(pn)) break;  // issues/218: the checked subscript did it
         emit_move(ctx, pn);
         break;
       case Code_SEND:

@@ -10,6 +10,7 @@
 Prim::Prim(int aindex, cchar *astring, cchar *aname, int anargs, int apos, int anrets, PrimType *aarg_types,
            PrimType *aret_types, int options) {
   index = aindex;
+  raiser = 0;
   string = astring;
   name = aname;
   nargs = anargs;
@@ -20,7 +21,27 @@ Prim::Prim(int aindex, cchar *astring, cchar *aname, int anargs, int apos, int a
   nonfunctional = options & PRIM_NON_FUNCTIONAL;
 }
 
-Primitives::Primitives(IF1 *if1) { prim_init(this, if1); }
+Prim *prim_index_object_checked = 0;
+Prim *prim_set_index_object_checked = 0;
+
+static Prim *add_raiser_variant(Primitives *p, IF1 *if1, Prim *base, cchar *name, PrimType *arg_types) {
+  Prim *v = new Prim(base->index, name, base->name, base->nargs - 1, base->pos, base->nrets, arg_types,
+                     base->ret_types, base->nonfunctional ? PRIM_NON_FUNCTIONAL : 0);
+  v->raiser = 1;
+  cchar *n = if1->strings.put((char *)name);
+  p->prims.add(v);
+  p->prim_map[0][0].put(n, v);
+  return v;
+}
+
+Primitives::Primitives(IF1 *if1) {
+  prim_init(this, if1);
+  static PrimType get_types[] = {PRIM_TYPE_ANY, PRIM_TYPE_ANY, PRIM_TYPE_ANY};
+  static PrimType set_types[] = {PRIM_TYPE_ANY, PRIM_TYPE_ANY, PRIM_TYPE_ANY, PRIM_TYPE_ANY};
+  prim_index_object_checked = add_raiser_variant(this, if1, prim_index_object, "index_object_checked", get_types);
+  prim_set_index_object_checked =
+      add_raiser_variant(this, if1, prim_set_index_object, "set_index_object_checked", set_types);
+}
 
 Prim *Primitives::find(int nargs, Sym *f, Sym *a1, Sym *a2) {
   Prim *prim = 0;

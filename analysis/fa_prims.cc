@@ -47,6 +47,20 @@
 #include "prim.h"
 #include "var.h"
 
+// issues/218: a raiser variant (prim_index_object_checked, ...) applies its
+// last rval, with no arguments, when the index is out of range. The call is
+// a real edge from this send, so the callee's contour exists, its exception
+// CreationSet exists, and this contour can raise (compute_es_can_raise).
+// The raiser never returns, so nothing it returns joins the result.
+static void apply_prim_raiser(PNode *p, EntrySet *es) {
+  if (!p->prim || !p->prim->raiser) return;
+  Vec<AVar *> args;
+  Vec<cchar *> names;
+  names.add(0);
+  AVar *r = make_AVar(p->rvals[p->rvals.n - 1], es);
+  all_applications(p, es, r, args, names, 0, Partial_NEVER);
+}
+
 // `o`: the index of the first real operand -- 2 when the send carries the
 // `primitive` marker symbol, 1 otherwise. Computed by the caller, which
 // already had to know it.
@@ -123,6 +137,7 @@ switch (p->prim->index) {
         prim_make_vector_constraints(p, es);
         break;
       case P_prim_index_object: {
+        apply_prim_raiser(p, es);
         AVar *vec = make_AVar(p->rvals[o], es);
         AVar *index = make_AVar(p->rvals[o + 1], es);
         set_container(result, vec);
@@ -151,6 +166,7 @@ switch (p->prim->index) {
         break;
       }
       case P_prim_set_index_object: {
+        apply_prim_raiser(p, es);
         AVar *vec = make_AVar(p->rvals[o], es);
         AVar *index = make_AVar(p->rvals[o + 1], es);
         AVar *val = make_AVar(p->rvals[o + 2], es);

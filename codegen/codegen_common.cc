@@ -2169,9 +2169,55 @@ bool cg_binop_family(int idx) {
 
 bool cg_unaryop_prim(int idx) { return idx == P_prim_lnot || idx == P_prim_minus || idx == P_prim_not; }
 
+PNode *cg_raiser_exc_reload(PNode *prim) {
+  if (!prim || !prim->prim || !prim->prim->raiser || prim->cfg_succ.n != 1) return nullptr;
+  PNode *m = prim->cfg_succ[0];
+  if (!m || !m->code || m->code->kind != Code_MOVE || !m->live || !m->fa_live) return nullptr;
+  if (m->cfg_pred.n != 1 || m->cfg_succ.n != 1 || m->lvals.n != 1 || m->rvals.n != 1) return nullptr;
+  Var *t = m->lvals[0];
+  if (!t || t->uses.n != 1) return nullptr;
+  PNode *is = m->cfg_succ[0];
+  if (!is || t->uses[0] != is || !is->prim || is->prim->index != P_prim_isinstance) return nullptr;
+  if (is->rvals.n < 4 || is->rvals[2] != t || !is->lvals.n) return nullptr;
+  Sym *cls = is->rvals[3]->sym;
+  if (!cls || !(cls == sym_nil_type || cls->meta_type == sym_nil_type)) return nullptr;
+  if (is->cfg_succ.n != 1) return nullptr;
+  PNode *iff = is->cfg_succ[0];
+  if (!iff || !iff->code || iff->code->kind != Code_IF || !iff->code->exc_check || !iff->rvals.n ||
+      iff->rvals[0] != is->lvals[0])
+    return nullptr;
+  return m;
+}
+
+PNode *cg_raiser_exc_check_if(FA *fa, PNode *prim) {
+  PNode *m = cg_raiser_exc_reload(prim);
+  if (!m || !cg_get_string(m->lvals[0])) return nullptr;
+  PNode *iff = m->cfg_succ[0]->cfg_succ[0];
+  if (!iff->live || !iff->fa_live || iff->cfg_succ.n != 2 || cg_const_if_successor(fa, iff) >= 0) return nullptr;
+  if (!iff->cfg_succ[0] || !iff->cfg_succ[0]->fa_live || !iff->cfg_succ[1] || !iff->cfg_succ[1]->fa_live) return nullptr;
+  if (!iff->code->label[1]) return nullptr;
+  return iff;
+}
+
+bool cg_fun_has_exc_check(Fun *f) {
+  static Map<Fun *, int> memo;
+  if (int r = memo.get(f)) return r == 2;
+  bool has = false;
+  for (PNode *p : f->fa_all_PNodes)
+    if (p && p->live && p->fa_live && p->code && p->code->kind == Code_IF && p->code->exc_check) {
+      has = true;
+      break;
+    }
+  memo.put(f, has ? 2 : 1);
+  return has;
+}
+
 bool virtual_cg_is_const_folded_send(PNode *pn) {
   if (!pn || !pn->code || pn->code->kind != Code_SEND) return false;
   if (!pn->prim || (pn->prim->nonfunctional && pn->prim->index != P_prim_await)) return false;
+  // issues/218: a checked index can raise; knowing the element it would
+  // read (a one-element literal, `[1][i]`) does not make the check moot.
+  if (pn->prim->raiser) return false;
   // A registered primitive with an effect (`print` through
   // P_prim_primitive) runs even when its result is known: the inliner can
   // put one where a call's constant result is (a function `{ print(x); 7 }`

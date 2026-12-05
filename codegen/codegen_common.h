@@ -530,6 +530,25 @@ bool cg_unaryop_prim(int idx);
 // Returns true if the SEND operation's lvalue was fully constant-folded
 // by the IF1 optimizer, meaning we shouldn't emit the computation at runtime.
 bool virtual_cg_is_const_folded_send(PNode *pn);
+// issues/218: the exception check's reload of the pending-exception slot
+// (emit_exc_check's MOVE) when it directly follows the raiser primitive
+// `prim` and feeds only that check: the move, its `isinstance(t, None)`
+// and the exc_check IF, in sequence. When the out-of-range arm jumps
+// straight to that IF's propagate arm (cg_raiser_exc_check_if), the
+// in-range arm assigns the move's destination null, so it never loads the
+// slot, and the move is skipped.
+// Null if `prim` is not a raiser or the shape is not exactly that.
+PNode *cg_raiser_exc_reload(PNode *prim);
+// issues/218: the exc_check IF that cg_raiser_exc_reload's move feeds.
+// A checked subscript's out-of-range arm jumps straight to this IF's
+// propagate (false) arm, so it never rejoins the in-range path. Null
+// unless the IF is emitted with both arms (not folded, neither arm dead),
+// so the jump has somewhere to land.
+PNode *cg_raiser_exc_check_if(FA *fa, PNode *prim);
+// issues/218: does `f` contain a live exception check at all? With none,
+// nothing in `f` can catch, and a checked subscript's out-of-range arm
+// returns at once (as a raising call with no check after it does, ifa/049).
+bool cg_fun_has_exc_check(Fun *f);
 
 // The unified primitive dispatch loop for SEND operations.
 // Maps `pn->prim->index` to the appropriate `emit_send_*` interface hook.

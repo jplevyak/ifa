@@ -85,6 +85,12 @@ class Prim : public gc {
   int nrets;
   int pos;  // position of primitive symbol
   uint nonfunctional : 1;
+  // issues/218: the LAST rval is a function, applied (with no arguments)
+  // when the operation fails, instead of being an operand. A raiser
+  // variant shares its base primitive's `index`, so every analysis that
+  // switches on the index treats it as the base operation; code that
+  // counts operands asks prim_operand_end().
+  uint raiser : 1;
   PrimType *arg_types;  // vector excluding primitive symbol
   PrimType *ret_types;
   Vec<AType *> args;
@@ -98,5 +104,14 @@ RegisteredPrim *prim_reg(cchar *name, PrimitiveTransferFunctionPtr ptrfn, Primit
 RegisteredPrim *prim_get(cchar *name);
 
 #include "prim_data.h"
+
+// issues/218: bounds-checked index_object / set_index_object. Same
+// `index` as the unchecked primitive; the trailing rval is the function
+// applied when the index is out of range.
+extern Prim *prim_index_object_checked;
+extern Prim *prim_set_index_object_checked;
+
+// One past the last operand rval of `p` (the raiser, if any, follows).
+static inline int prim_operand_end(Prim *prim, int nrvals) { return prim && prim->raiser ? nrvals - 1 : nrvals; }
 
 #endif

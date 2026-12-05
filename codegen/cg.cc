@@ -917,12 +917,74 @@ static int c_prim_setter(FILE *fp, FA *fa, Fun *f, PNode *n) {
 }
 
 // The `index_load` hook (`index_object`). (ifa/issues/200 D2)
+// issues/218: the function a raiser primitive (index_object_checked, ...)
+// calls when its operation fails: the one target FA resolved for the send.
+static Fun *cg_prim_raiser_fun(Fun *f, PNode *n) {
+  if (!n->prim || !n->prim->raiser) return nullptr;
+  Vec<Fun *> *c = f->calls.get(n);
+  if (!c || c->n != 1 || !c->v[0]) {
+    codegen_fail(n, "a checked index whose raiser did not resolve to one function");
+    return nullptr;
+  }
+  return c->v[0];
+}
+
+// issues/218: where a checked subscript's out-of-range arm goes, after it
+// calls the raiser. It must not rejoin the in-range path: a call that may
+// write any memory, flowing back into the code after the subscript, makes
+// clang reload around every subscript (score4 and timsort each ran 11 %
+// slower for it).
+//
+// - DIRECT: the exception check that follows (cg_raiser_exc_check_if).
+//   The arm jumps to its propagate arm, labelled `Lx<label id>` by
+//   write_c_pnode. The in-range arm never reloads the pending-exception
+//   slot: the reload's destination is null before the test (the slot is
+//   clear when a subscript starts, since every earlier raise was routed by
+//   its own check), so clang folds the check away there. The reload move
+//   is skipped when write_c_pnode reaches it.
+// - RETURN: `f` has no exception check at all, so nothing in it can
+//   catch. Return at once, as a raising call with no check after it does
+//   (ifa/049); the caller's check sees the pending exception.
+// - otherwise (a check of some other shape, a generator): rejoin, with
+//   the destination zeroed.
+static Vec<PNode *> c_taken_exc_reloads;
+static Vec<PNode *> c_direct_exc_ifs;
+struct COobArm {
+  PNode *iff = nullptr;
+  bool ret = false;
+};
+static COobArm c_oob_begin(FILE *fp, FA *fa, Fun *f, PNode *n) {
+  COobArm o;
+  if (PNode *iff = cg_raiser_exc_check_if(fa, n)) {
+    PNode *m = cg_raiser_exc_reload(n);
+    fprintf(fp, "%s = 0; ", cg_get_string(m->lvals[0]));
+    c_taken_exc_reloads.set_add(m);
+    c_direct_exc_ifs.set_add(iff);
+    o.iff = iff;
+  } else if (!cg_raiser_exc_reload(n) && !cg_fun_has_exc_check(f) && !f->sym->is_async && !f->sym->is_generator)
+    o.ret = true;
+  return o;
+}
+// The out-of-range arm's body: `{ raise(); <leave> }`.
+static void c_oob_arm(FILE *fp, Fun *f, const COobArm &o, cchar *raiser, Var *dest) {
+  fprintf(fp, "{ %s(); ", raiser);
+  if (o.iff)
+    fprintf(fp, "goto Lx%d; ", o.iff->code->label[1]->id);
+  else if (o.ret) {
+    cchar *rv = f->exit && f->exit->rvals.n >= 4 ? c_rhs(f->exit->rvals[3]) : nullptr;
+    fprintf(fp, rv ? "return %s; " : "return; ", rv);
+  } else if (dest && dest->live)
+    fprintf(fp, "memset(&%s,0,sizeof(%s)); ", cg_get_string(dest), cg_get_string(dest));
+  fputs("} else ", fp);
+}
+
 static int c_prim_index_load(FILE *fp, FA *fa, Fun *f, PNode *n) {
   int o = (n->rvals.v[0]->sym == sym_primitive) ? 2 : 1;
   switch (n->prim->index) {
     default:
       return 0;
     case P_prim_index_object: {
+      int ne = prim_operand_end(n->prim, n->rvals.n);  // issues/218: the raiser is not an index
       fputs("  ", fp);
       assert(n->lvals.n == 1);
       Sym *t = n->rvals[o]->type;
@@ -931,9 +993,9 @@ static int c_prim_index_load(FILE *fp, FA *fa, Fun *f, PNode *n) {
         fprintf(fp, "%s = %s->v[%s%s];\n", cg_get_string(n->lvals[0]), cg_get_string(n->rvals[o]),
                 index_cast(n->rvals[o + 1]), cg_get_string(n->rvals[o + 1]));
       } else if (t->type_kind != Type_RECORD || !n->rvals[o + 1]->sym->constant) {
-        bool single_idx = n->rvals.n - (o + 1) == 1;
+        bool single_idx = ne - (o + 1) == 1;
         bool index_mismatch = false;
-        for (int i = o + 1; i < n->rvals.n; i++) {
+        for (int i = o + 1; i < ne; i++) {
           if (!cg_repr(n->rvals[i]).scalar()) { index_mismatch = true; break; }
         }
         // NOTE (issue 035, read side): this branch deliberately gets NO
@@ -958,6 +1020,24 @@ static int c_prim_index_load(FILE *fp, FA *fa, Fun *f, PNode *n) {
           // dropping the statement: the index computation can still
           // trap (_CG_norm_idx bounds-checks), so the expression has to
           // stay evaluated.
+          // issues/218: the checked read. Out of range, call the raiser
+          // (which leaves the IndexError pending; the exception check
+          // after the subscript routes it) and zero the destination
+          // instead of reading.
+          // A list literal of fixed length is a RECORD whose length is its
+          // field count.
+          if (Fun *rf = cg_prim_raiser_fun(f, n)) {
+            if (single_idx && !sym_string->specializers.set_in(t) && !sym_bytes->specializers.set_in(t)) {
+              char len[64];
+              if (t->type_kind == Type_RECORD)
+                snprintf(len, sizeof(len), "%d", t->has.n);
+              else
+                snprintf(len, sizeof(len), "_CG_prim_len(0,%s)", cg_get_string(n->rvals[o]));
+              COobArm oob = c_oob_begin(fp, fa, f, n);
+              fprintf(fp, "if (__builtin_expect(_CG_idx_oob(%s,%s),0)) ", cg_get_string(n->rvals[o + 1]), len);
+              c_oob_arm(fp, f, oob, cg_get_string(rf), n->lvals[0]);
+            }
+          }
           if (n->lvals[0]->live)
             fprintf(fp, "%s = (%s)", cg_get_string(n->lvals[0]), c_type(n->lvals[0]));
           else
@@ -977,12 +1057,12 @@ static int c_prim_index_load(FILE *fp, FA *fa, Fun *f, PNode *n) {
         } else {
           cchar *ety = c_type(e);
           fprintf(fp, "((%s", ety);
-          for (int i = o + 1; i < n->rvals.n; i++) fprintf(fp, "*");
+          for (int i = o + 1; i < ne; i++) fprintf(fp, "*");
           if (t->type_kind == Type_RECORD)
             cg_emit_record_index_base(fp, t, cg_get_string(n->rvals[o]));
           else
             fprintf(fp, ")(_CG_list_ptr(%s)))", cg_get_string(n->rvals[o]));
-          for (int i = o + 1; i < n->rvals.n; i++) {
+          for (int i = o + 1; i < ne; i++) {
             if (i != o + 1) fputs(", ", fp);
             if (single_idx && t->type_kind != Type_RECORD)
               fprintf(fp, "[_CG_norm_idx(%s,(int32)_CG_prim_len(0,%s))-%d]", cg_get_string(n->rvals[i]),
@@ -1053,6 +1133,12 @@ static int c_prim_index_load(FILE *fp, FA *fa, Fun *f, PNode *n) {
           // not a compile error or a clean rejection.
           int fidx = atoi(n->rvals[o + 1]->sym->constant);
           if (fidx < 0) fidx += t->has.n;
+          // issues/218: a constant index past a list literal's end raises.
+          if (Fun *rf = cg_prim_raiser_fun(f, n))
+            if (fidx < 0 || fidx >= t->has.n) {
+              fprintf(fp, "%s();\n", cg_get_string(rf));
+              break;
+            }
           Sym *field_type = (fidx >= 0 && fidx < t->has.n && t->has[fidx]) ? t->has[fidx]->type : nullptr;
           if (resolve_uniform_size(field_type) && cg_get_string(n->lvals[0])) {
             // A dead/nameless destination (cg_get_string == null) would
@@ -1107,15 +1193,16 @@ static int c_prim_index_store(FILE *fp, FA *fa, Fun *f, PNode *n) {
     default:
       return 0;
     case P_prim_set_index_object: {
+      int ne = prim_operand_end(n->prim, n->rvals.n);  // issues/218: the raiser is not an operand
       fputs("  ", fp);
       Sym *t = n->rvals[o]->type;
       if (t->is_vector) {
         fprintf(fp, "%s->v[%s%s] = %s;\n", cg_get_string(n->rvals[o]), index_cast(n->rvals[o + 1]),
-                cg_get_string(n->rvals[o + 1]), cg_get_string(n->rvals[n->rvals.n - 1]));
+                cg_get_string(n->rvals[o + 1]), cg_get_string(n->rvals[ne - 1]));
       } else if (t->type_kind != Type_RECORD || !n->rvals[o + 1]->sym->constant) {
         // Mirrors P_prim_index_object's negative-index normalization
         // above (issues/025) -- same single-index-only scope.
-        bool single_idx = (n->rvals.n - 1) - (o + 1) == 1;
+        bool single_idx = (ne - 1) - (o + 1) == 1;
         Sym *e = t && t->element ? t->element->type : nullptr;
         cchar *ety = c_type(e);
         // issue 035 (056/077-class guard, this time on the VALUE
@@ -1132,10 +1219,10 @@ static int c_prim_index_store(FILE *fp, FA *fa, Fun *f, PNode *n) {
         // runtime-assert convention 056 already set for this same
         // call site's INDEX argument. Found via
         // shedskin_examples/tictactoe/tictactoe.py.
-        Var *val_v = n->rvals[n->rvals.n - 1];
+        Var *val_v = n->rvals[ne - 1];
         bool value_mismatch = e && val_v->type && cg_repr_mismatch(e, val_v->type);
         bool index_mismatch = false;
-        for (int i = o + 1; i < n->rvals.n - 1; i++) {
+        for (int i = o + 1; i < ne - 1; i++) {
           if (!cg_repr(n->rvals[i]).scalar()) { index_mismatch = true; break; }
         }
         if (value_mismatch) {
@@ -1144,13 +1231,26 @@ static int c_prim_index_store(FILE *fp, FA *fa, Fun *f, PNode *n) {
         } else if (index_mismatch) {
           codegen_fail(n, "list index is not an integer type (ifa/102)");
         } else {
+          // issues/218: the checked store; out of range, the raiser runs
+          // in place of the store.
+          if (Fun *rf = cg_prim_raiser_fun(f, n))
+            if (single_idx) {
+              char len[64];
+              if (t->type_kind == Type_RECORD)
+                snprintf(len, sizeof(len), "%d", t->has.n);
+              else
+                snprintf(len, sizeof(len), "_CG_prim_len(0,%s)", cg_get_string(n->rvals[o]));
+              COobArm oob = c_oob_begin(fp, fa, f, n);
+              fprintf(fp, "if (__builtin_expect(_CG_idx_oob(%s,%s),0)) ", cg_get_string(n->rvals[o + 1]), len);
+              c_oob_arm(fp, f, oob, cg_get_string(rf), nullptr);
+            }
           fprintf(fp, "((%s", ety);
-          for (int i = o + 1; i < n->rvals.n - 1; i++) fprintf(fp, "*");
+          for (int i = o + 1; i < ne - 1; i++) fprintf(fp, "*");
           if (t->type_kind == Type_RECORD)
             cg_emit_record_index_base(fp, t, cg_get_string(n->rvals[o]));
           else
             fprintf(fp, ")(_CG_list_ptr(%s)))", cg_get_string(n->rvals[o]));
-          for (int i = o + 1; i < n->rvals.n - 1; i++) {
+          for (int i = o + 1; i < ne - 1; i++) {
             if (single_idx && t->type_kind != Type_RECORD)
               fprintf(fp, "[_CG_norm_idx(%s,(int32)_CG_prim_len(0,%s))-%d]", cg_get_string(n->rvals[i]),
                       cg_get_string(n->rvals[o]), fa->tuple_index_base);
@@ -1168,13 +1268,19 @@ static int c_prim_index_store(FILE *fp, FA *fa, Fun *f, PNode *n) {
         // invalid C field name `->e-1`).
         int fidx = atoi(n->rvals[o + 1]->sym->constant);
         if (fidx < 0) fidx += t->has.n;
+        // issues/218: a constant index past a list literal's end raises.
+        if (Fun *rf = cg_prim_raiser_fun(f, n))
+          if (fidx < 0 || fidx >= t->has.n) {
+            fprintf(fp, "%s();\n", cg_get_string(rf));
+            break;
+          }
         // issue 035 (same guard as the non-Type_RECORD branch above,
         // needed a second time -- a fixed-size tuple-list's constant-
         // index field can independently end up pointer-representable
         // while the assigned value resolved to a scalar, or vice
         // versa. Found via tests/list_element_type_mismatch_salvage.py
         // itself hitting this exact branch, not the one above.
-        Var *val_v2 = n->rvals[n->rvals.n - 1];
+        Var *val_v2 = n->rvals[ne - 1];
         Sym *field_ty = (fidx >= 0 && fidx < t->has.n && t->has[fidx]) ? t->has[fidx]->type : nullptr;
         bool field_mismatch = field_ty && val_v2->type && cg_repr_mismatch(field_ty, val_v2->type);
         if (field_mismatch) {
@@ -2993,6 +3099,7 @@ static void write_c_pnode(FILE *fp, FA *fa, Fun *f, PNode *n, Vec<PNode *> &done
         fprintf(fp, " L%d:;\n", n->code->label[0]->id);
         break;
       case Code_MOVE: {
+        if (c_taken_exc_reloads.set_in(n)) break;  // issues/218: the checked subscript did it
         CBackendEmitter emitter(fp, fa, f);
         emitter.emit_move(n);
         break;
@@ -3062,6 +3169,8 @@ static void write_c_pnode(FILE *fp, FA *fa, Fun *f, PNode *n, Vec<PNode *> &done
           else
             emit_goto_or_trap(fp, n, n->cfg_succ[0], n->code->label[0]->id);
           fprintf(fp, "  } else {\n");
+          // issues/218: a checked subscript's out-of-range arm lands here.
+          if (c_direct_exc_ifs.set_in(n)) fprintf(fp, " Lx%d:;\n", n->code->label[1]->id);
           do_phy_nodes(fp, n, 1);
           do_phi_nodes(fp, n, 1);
           if (dead1)
