@@ -154,23 +154,28 @@ struct LLVMJitModule {
   int (*entry)(int, char **) = nullptr;
 };
 
-// Where the next persistent compile writes its object ("" for nowhere).
-static std::string persistent_object_out;
+// Where the next persistent compile writes its object ("" for nowhere), and
+// the header the file starts with.
+static std::string persistent_object_out, persistent_object_header;
 
-void llvm_jit_set_persistent_object_out(const char *path) { persistent_object_out = path ? path : ""; }
+void llvm_jit_set_persistent_object_out(const char *path, const char *header) {
+  persistent_object_out = path ? path : "";
+  persistent_object_header = header ? header : "";
+}
 
 namespace {
 // Writes the object LLJIT compiles to `path`; never supplies one (a cached
 // object is loaded whole, by llvm_jit_load_persistent_object).
 class WriteObjectCache : public llvm::ObjectCache {
  public:
-  explicit WriteObjectCache(std::string path) : path_(std::move(path)) {}
+  WriteObjectCache(std::string path, std::string header) : path_(std::move(path)), header_(std::move(header)) {}
   void notifyObjectCompiled(const llvm::Module *, llvm::MemoryBufferRef obj) override {
     std::string tmp = path_ + ".tmp." + std::to_string(getpid());
     std::error_code ec;
     {
       llvm::raw_fd_ostream os(tmp, ec, llvm::sys::fs::OF_None);
       if (ec) return;
+      os << header_;
       os.write(obj.getBufferStart(), obj.getBufferSize());
       if (os.has_error()) {
         os.clear_error();
@@ -182,7 +187,7 @@ class WriteObjectCache : public llvm::ObjectCache {
   std::unique_ptr<llvm::MemoryBuffer> getObject(const llvm::Module *) override { return nullptr; }
 
  private:
-  std::string path_;
+  std::string path_, header_;
 };
 
 // An LLJIT that resolves the process's own symbols (the meta primitives),
@@ -219,13 +224,17 @@ std::unique_ptr<llvm::orc::LLJIT> make_persistent_jit(llvm::ObjectCache *cache) 
 }
 }  // namespace
 
-LLVMJitModule *llvm_jit_load_persistent_object(const char *path) {
+LLVMJitModule *llvm_jit_load_persistent_object(const char *path, const char *header) {
   if (!path || !*path) return nullptr;
   auto mb = llvm::MemoryBuffer::getFile(path);
   if (!mb) return nullptr;
+  llvm::StringRef data = (*mb)->getBuffer();
+  llvm::StringRef want = header ? header : "";
+  if (!data.starts_with(want) || data.size() == want.size()) return nullptr;
+  auto obj = llvm::MemoryBuffer::getMemBufferCopy(data.substr(want.size()), path);
   auto jit = make_persistent_jit(nullptr);
   if (!jit) return nullptr;
-  if (auto err = jit->addObjectFile(std::move(*mb))) {
+  if (auto err = jit->addObjectFile(std::move(obj))) {
     llvm::consumeError(std::move(err));
     return nullptr;
   }
@@ -245,11 +254,12 @@ LLVMJitModule *llvm_jit_compile_persistent() {
   llvm::InitializeNativeTargetAsmPrinter();
   llvm::InitializeNativeTargetAsmParser();
 
-  std::string out = std::move(persistent_object_out);
+  std::string out = std::move(persistent_object_out), header = std::move(persistent_object_header);
   persistent_object_out.clear();
+  persistent_object_header.clear();
   if (!out.empty()) {
     // The object cache outlives the compile: the JIT module owns it.
-    auto cache = std::make_unique<WriteObjectCache>(out);
+    auto cache = std::make_unique<WriteObjectCache>(out, header);
     auto jit = make_persistent_jit(cache.get());
     if (jit) {
       auto mod = std::make_unique<LLVMJitModule>();
