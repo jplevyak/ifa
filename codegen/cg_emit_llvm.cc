@@ -23,6 +23,7 @@
 
 #include "codegen/llvm_internal.h"
 #include "codegen/codegen_common.h"
+#include "codegen/llvm.h"
 #include "builtin.h"  // sym_bool, sym_int32, sym_string, etc.
 #include "fa.h"
 #include "fun.h"
@@ -42,11 +43,15 @@
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/IRBuilder.h"
+#include "llvm/IR/MDBuilder.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Intrinsics.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/Type.h"
 #include "llvm/IR/Verifier.h"
+
+// See llvm.h.
+cchar *(*llvm_codegen_display_path)(cchar *pathname) = nullptr;
 
 namespace {
 
@@ -1232,6 +1237,70 @@ static void emit_salvage_trap(EmitCtx &ctx, cchar *kind, Var *dst_v = nullptr) {
   }
 }
 
+// Integer `/` and `%` by zero are undefined in LLVM (`sdiv x, 0` is poison:
+// the program read garbage, and a branch on it crashed), as is INT_MIN / -1.
+// A zero divisor stops the program with a message naming the source line
+// (a private function in the module, so no runtime library must supply
+// it); -1 wraps (`x / -1` is `0 - x`, `x % -1` is 0). Returns the divisor
+// to divide by (never 0 or -1) and sets `*neg1` to "the divisor is -1".
+static llvm::Function *get_div_zero_fn() {
+  const char *name = "_CG_div_by_zero";
+  if (llvm::Function *f = TheModule->getFunction(name)) return f;
+  llvm::Type *i32 = llvm::Type::getInt32Ty(*TheContext);
+  llvm::Type *i64 = llvm::Type::getInt64Ty(*TheContext);
+  llvm::Type *ptr = llvm::PointerType::getUnqual(*TheContext);
+  llvm::Type *void_ty = llvm::Type::getVoidTy(*TheContext);
+  llvm::Function *f = llvm::Function::Create(llvm::FunctionType::get(void_ty, {ptr, i64}, false),
+                                             llvm::Function::PrivateLinkage, name, TheModule.get());
+  f->setDoesNotReturn();
+  f->addFnAttr(llvm::Attribute::Cold);
+  f->addFnAttr(llvm::Attribute::NoInline);
+  llvm::IRBuilder<> b(llvm::BasicBlock::Create(*TheContext, "entry", f));
+  llvm::Function *write_fn = get_runtime_helper("write", i64, {i32, ptr, i64});
+  llvm::Function *exit_fn = get_runtime_helper("exit", void_ty, {i32});
+  // The program may have declared these itself (MLite's `exit(i64)`):
+  // call them as declared.
+  auto call = [&](llvm::Function *fn, std::vector<llvm::Value *> args) {
+    llvm::FunctionType *ft = fn->getFunctionType();
+    for (size_t i = 0; i < args.size() && i < ft->getNumParams(); ++i) {
+      llvm::Type *want = ft->getParamType(i);
+      if (args[i]->getType() != want && args[i]->getType()->isIntegerTy() && want->isIntegerTy())
+        args[i] = b.CreateSExtOrTrunc(args[i], want);
+    }
+    b.CreateCall(fn, args);
+  };
+  call(write_fn, {llvm::ConstantInt::get(i32, 2), f->getArg(0), f->getArg(1)});
+  call(exit_fn, {llvm::ConstantInt::get(i32, 1)});
+  b.CreateUnreachable();
+  return f;
+}
+
+static llvm::Value *guard_int_divisor(PNode *pn, llvm::Value *rhs, llvm::Value **neg1) {
+  llvm::Type *ty = rhs->getType();
+  llvm::Value *is_zero = Builder->CreateICmpEQ(rhs, llvm::ConstantInt::get(ty, 0), "div.zero");
+  llvm::Function *cur = Builder->GetInsertBlock()->getParent();
+  llvm::BasicBlock *zero_bb = llvm::BasicBlock::Create(*TheContext, "div.by_zero", cur);
+  llvm::BasicBlock *ok_bb = llvm::BasicBlock::Create(*TheContext, "div.ok", cur);
+  Builder->CreateCondBr(is_zero, zero_bb, ok_bb,
+                        llvm::MDBuilder(*TheContext).createBranchWeights(1, 1000000));
+  Builder->SetInsertPoint(zero_bb);
+  char msg[512];
+  cchar *file = pn->code ? pn->code->pathname() : nullptr;
+  if (file && llvm_codegen_display_path) file = llvm_codegen_display_path(file);
+  int line = pn->code ? pn->code->line() : 0;
+  if (file && *file && line > 0)
+    snprintf(msg, sizeof(msg), "%s:%d: error: integer division by zero\n", file, line);
+  else
+    snprintf(msg, sizeof(msg), "error: integer division by zero\n");
+  llvm::Value *text = Builder->CreateGlobalString(msg, "div.zero.msg");
+  Builder->CreateCall(get_div_zero_fn(),
+                      {text, llvm::ConstantInt::get(llvm::Type::getInt64Ty(*TheContext), strlen(msg))});
+  Builder->CreateUnreachable();
+  Builder->SetInsertPoint(ok_bb);
+  *neg1 = Builder->CreateICmpEQ(rhs, llvm::ConstantInt::getSigned(ty, -1), "div.neg1");
+  return Builder->CreateSelect(*neg1, llvm::ConstantInt::get(ty, 1), rhs);
+}
+
 // `**`, matching pyc_c_runtime.h's _CG_prim_pow: int ** int is exact
 // (_CG_int_pow), and anything else is libm's pow on doubles. There was
 // no handler at all -- `**` is not in cg_binop_family, and the default
@@ -1334,8 +1403,14 @@ bool emit_send_binop(EmitCtx &ctx, PNode *pn) {
                      : Builder->CreateMul(lhs, rhs, "", false, int_op_is_nsw(dst_v, lhs));
       break;
     case P_prim_div:
-      res = is_float ? Builder->CreateFDiv(lhs, rhs)
-                     : Builder->CreateSDiv(lhs, rhs);
+      if (is_float) {
+        res = Builder->CreateFDiv(lhs, rhs);
+      } else {
+        llvm::Value *neg1 = nullptr;
+        llvm::Value *d = guard_int_divisor(pn, rhs, &neg1);
+        res = Builder->CreateSelect(neg1, Builder->CreateSub(llvm::ConstantInt::get(lhs->getType(), 0), lhs),
+                                    Builder->CreateSDiv(lhs, d));
+      }
       break;
     case P_prim_mod: {
       // Same fix as pyc_c_runtime.h's _CG_prim_mod (issues/041): LLVM's
@@ -1346,8 +1421,15 @@ bool emit_send_binop(EmitCtx &ctx, PNode *pn) {
       // `-7 % 3` giving -1 instead of Python's 2). Apply the standard
       // truncated-to-floored adjustment via select, no new blocks
       // needed.
-      llvm::Value *rem = is_float ? Builder->CreateFRem(lhs, rhs)
-                                   : Builder->CreateSRem(lhs, rhs);
+      llvm::Value *rem = nullptr;
+      if (is_float) {
+        rem = Builder->CreateFRem(lhs, rhs);
+      } else {
+        llvm::Value *neg1 = nullptr;
+        llvm::Value *d = guard_int_divisor(pn, rhs, &neg1);
+        rem = Builder->CreateSelect(neg1, llvm::ConstantInt::get(lhs->getType(), 0),
+                                    Builder->CreateSRem(lhs, d));
+      }
       llvm::Value *zero = is_float ? (llvm::Value *)llvm::ConstantFP::get(lhs->getType(), 0.0)
                                     : (llvm::Value *)llvm::ConstantInt::get(lhs->getType(), 0);
       llvm::Value *rem_nonzero = is_float ? Builder->CreateFCmpUNE(rem, zero)  // C's !=

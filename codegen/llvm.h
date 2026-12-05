@@ -5,6 +5,10 @@
 
 void llvm_codegen_print_ir(FILE *fp, FA *fa, Fun *main, cchar *input_filename);
 void llvm_codegen_write_ir(FA *fa, Fun *main, cchar *filename);
+// The source file a run-time error message names (a division by zero),
+// from a Code's pathname: the embedder may map its own names (langwb's
+// "<input>" for the main program). Null: the pathname as it is.
+extern cchar *(*llvm_codegen_display_path)(cchar *pathname);
 int llvm_codegen_compile(cchar *filename);
 
 // JIT-execute the module built by the most recent llvm_codegen_write_ir

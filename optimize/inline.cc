@@ -319,6 +319,15 @@ static Sym *inline_rval_constant(Var *v) {
   return nullptr;
 }
 
+// The call `p` now does what the callee's `s` did: it reports where `s` is
+// (a run-time error in the inlined primitive names the callee's line, not
+// the call's). The Code is copied: clones of the caller may share it.
+static void inline_take_loc(PNode *p, PNode *s) {
+  if (!p->code || !s->code || !s->code->ast || p->code->ast == s->code->ast) return;
+  p->code = new Code(*p->code);
+  p->code->ast = s->code->ast;
+}
+
 static void inline_single_pnode(Fun *f, PNode *p, Fun *fn, PNode *s) {
   // Pre-check: bail if any (callsite arg, formal) pair both
   // have Type_SUM.  The substitution loop below needs ONE
@@ -351,6 +360,7 @@ static void inline_single_pnode(Fun *f, PNode *p, Fun *fn, PNode *s) {
   Vec<Var *> rvals;
   rvals.move(p->rvals);
   p->prim = s->prim;
+  inline_take_loc(p, s);
   f->calls.put(p, fn->calls.get(s));
   for (Var *v : s->rvals) {
     if (Sym *c = inline_rval_constant(v)) {
@@ -561,6 +571,7 @@ static void inline_prim_chain(Fun *f, PNode *p, Fun *fn, Vec<PNode *> *chain) {
 
   // chain[0]: reuse `p`.
   p->prim = chain->v[0]->prim;
+  inline_take_loc(p, chain->v[0]);
   f->calls.put(p, fn->calls.get(chain->v[0]));
   p->lvals.clear();
   if (intermediates[0]) p->lvals.add(intermediates[0]);
@@ -571,6 +582,7 @@ static void inline_prim_chain(Fun *f, PNode *p, Fun *fn, Vec<PNode *> *chain) {
   for (int i = 1; i < chain->n; i++) {
     PNode *n = new PNode(new Code(Code_SEND));
     n->prim = chain->v[i]->prim;
+    if (chain->v[i]->code) n->code->ast = chain->v[i]->code->ast;
     f->calls.put(n, fn->calls.get(chain->v[i]));
     if (intermediates[i]) n->lvals.add(intermediates[i]);
     // CFG insertion: n takes prev's successors; prev now points only at n.
