@@ -1034,7 +1034,7 @@ static int c_prim_index_load(FILE *fp, FA *fa, Fun *f, PNode *n) {
               else
                 snprintf(len, sizeof(len), "_CG_prim_len(0,%s)", cg_get_string(n->rvals[o]));
               COobArm oob = c_oob_begin(fp, fa, f, n);
-              fprintf(fp, "if (__builtin_expect(_CG_idx_oob(%s,%s),0)) ", cg_get_string(n->rvals[o + 1]), len);
+              fprintf(fp, "if (_CG_idx_oob_unlikely(%s,%s)) ", cg_get_string(n->rvals[o + 1]), len);
               c_oob_arm(fp, f, oob, cg_get_string(rf), n->lvals[0]);
             }
           }
@@ -1241,7 +1241,7 @@ static int c_prim_index_store(FILE *fp, FA *fa, Fun *f, PNode *n) {
               else
                 snprintf(len, sizeof(len), "_CG_prim_len(0,%s)", cg_get_string(n->rvals[o]));
               COobArm oob = c_oob_begin(fp, fa, f, n);
-              fprintf(fp, "if (__builtin_expect(_CG_idx_oob(%s,%s),0)) ", cg_get_string(n->rvals[o + 1]), len);
+              fprintf(fp, "if (_CG_idx_oob_unlikely(%s,%s)) ", cg_get_string(n->rvals[o + 1]), len);
               c_oob_arm(fp, f, oob, cg_get_string(rf), nullptr);
             }
           fprintf(fp, "((%s", ety);
