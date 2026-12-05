@@ -1663,7 +1663,40 @@ bool emit_send_index_load(EmitCtx &ctx, PNode *pn) {
   // Closure (Type_FUN, a struct: its function, then its captures): a
   // constant index is a struct slot, as a call unpacks it (langwb's
   // `closure_capture(c, k)` reads slot k + 1). Not a list.
-  if (Sym *ct = closure_fun_type(pn->rvals.v[o])) {
+  // A value that may be a closure of several functions (a SUM of closure
+  // types): the slot is read the same way when it is at the same offset,
+  // with the same type, in each of them.
+  Sym *ct = closure_fun_type(pn->rvals.v[o]);
+  Var *ov = pn->rvals.v[o];
+  if (!ct && ov && ov->type && ov->type->type_kind == Type_SUM) {
+    std::vector<Sym *> cts;
+    for (Sym *m : ov->type->has) {
+      if (m && m->type_kind == Type_FUN && !m->fun && m->has.n) cts.push_back(m);
+      else if (m != sym_nil_type) { cts.clear(); break; }
+    }
+    auto *ci = llvm::dyn_cast<llvm::ConstantInt>(idx);
+    if (!cts.empty() && ci) {
+      const llvm::DataLayout &dl = TheModule->getDataLayout();
+      int64_t k = ci->getSExtValue();
+      bool same = true;
+      llvm::StructType *s0 = sym_to_llvm_struct(cts[0]);
+      for (Sym *m : cts) {
+        llvm::StructType *sm = sym_to_llvm_struct(m);
+        if (!s0 || !sm || k < 0 || k >= (int64_t)sm->getNumElements() || k >= (int64_t)s0->getNumElements() ||
+            sm->getElementType((unsigned)k) != s0->getElementType((unsigned)k) ||
+            dl.getStructLayout(sm)->getElementOffset((unsigned)k) != dl.getStructLayout(s0)->getElementOffset((unsigned)k)) {
+          same = false;
+          break;
+        }
+      }
+      if (!same) {
+        codegen_fail(pn, "a closure's slot is at the same place in each closure it may be");
+        return false;
+      }
+      ct = cts[0];
+    }
+  }
+  if (ct) {
     llvm::StructType *cs = sym_to_llvm_struct(ct);
     auto *ci = llvm::dyn_cast<llvm::ConstantInt>(idx);
     if (!cs || !ci || ci->getSExtValue() < 0 ||
@@ -4233,6 +4266,30 @@ static void emit_send_call_impl(EmitCtx &ctx, PNode *pn) {
     if ((!fv0 || !fv0->getType()->isPointerTy()) && v0->sym->fun && v0->sym->fun->cg_string)
       fv0 = TheModule->getFunction(v0->sym->fun->cg_string);
     if (!fv0 || !fv0->getType()->isPointerTy()) return;
+    // A value that may be a closure of one of several functions (a SUM of
+    // closure types, e.g. one record field holding either): a closure is a
+    // struct, its function in slot 0 and its captures after, so the
+    // identity is slot 0 and a candidate's captures come from its own
+    // closure type's struct.
+    std::vector<Sym *> clo_types;
+    if (v0->type && v0->type->type_kind == Type_SUM) {
+      for (Sym *m : v0->type->has) {
+        if (m && m->type_kind == Type_FUN && !m->fun && m->has.n) clo_types.push_back(m);
+        else if (m != sym_nil_type) { clo_types.clear(); break; }
+      }
+    }
+    llvm::Value *clo_ptr = nullptr;
+    if (!clo_types.empty()) {
+      clo_ptr = fv0;
+      fv0 = Builder->CreateLoad(llvm::PointerType::getUnqual(*TheContext), clo_ptr, "clo_fn");
+    }
+    auto closure_type_of = [&](Fun *fv) -> Sym * {
+      for (Sym *ct : clo_types) {
+        Sym *h0 = ct->has[0];
+        if (h0 && (h0 == fv->sym || h0->fun == fv || (h0->type && h0->type->fun == fv))) return ct;
+      }
+      return nullptr;
+    };
     std::vector<llvm::Function *> cands;
     for (int fi = 0; fi < callees->n; fi++) {
       Fun *fv = (*callees)[fi];
@@ -4274,8 +4331,21 @@ static void emit_send_call_impl(EmitCtx &ctx, PNode *pn) {
         if (av->type && av->type->is_fun) continue;
         if (ai >= lft->getNumParams()) break;
         int i = (int)Position2int(cp->pos[0]) - 1;
-        if (i < 0 || i >= pn->rvals.n) { args_ok = false; break; }
-        llvm::Value *aval = value_for_var(ctx, pn->rvals[i]);
+        llvm::Value *aval = nullptr;
+        if (clo_ptr) {
+          // A closure's captures are its slots; the call's arguments follow.
+          Sym *ct = closure_type_of(fv);
+          if (!ct) { args_ok = false; break; }
+          if (i < ct->has.n) {
+            llvm::StructType *cst = sym_to_llvm_struct(ct);
+            if (!cst || i < 0 || i >= (int)cst->getNumElements()) { args_ok = false; break; }
+            aval = Builder->CreateLoad(cst->getElementType(i), Builder->CreateStructGEP(cst, clo_ptr, i), "clo_arg");
+          } else {
+            i -= ct->has.n - 1;
+          }
+        }
+        if (!aval && (i < 0 || i >= pn->rvals.n)) { args_ok = false; break; }
+        if (!aval) aval = value_for_var(ctx, pn->rvals[i]);
         if (!aval) { args_ok = false; break; }
         if (ai < lft->getNumParams()) {
           llvm::Type *pt = lft->getParamType(ai);
