@@ -4352,19 +4352,21 @@ static void emit_send_call_impl(EmitCtx &ctx, PNode *pn) {
     // closure types, e.g. one record field holding either): a closure is a
     // struct, its function in slot 0 and its captures after, so the
     // identity is slot 0 and a candidate's captures come from its own
-    // closure type's struct.
+    // closure type's struct. The SUM may also hold plain functions (a
+    // lambda that captures nothing), whose value is their address: those
+    // are compared first, by the value itself, and only a value none of
+    // them is can be a closure whose slot 0 is read (a closure is a heap
+    // struct, never a function's address).
     std::vector<Sym *> clo_types;
     if (v0->type && v0->type->type_kind == Type_SUM) {
       for (Sym *m : v0->type->has) {
         if (m && m->type_kind == Type_FUN && !m->fun && m->has.n) clo_types.push_back(m);
+        else if (m && m->fun) continue;  // a plain function (its symbol, or its type)
         else if (m != sym_nil_type) { clo_types.clear(); break; }
       }
     }
-    llvm::Value *clo_ptr = nullptr;
-    if (!clo_types.empty()) {
-      clo_ptr = fv0;
-      fv0 = Builder->CreateLoad(llvm::PointerType::getUnqual(*TheContext), clo_ptr, "clo_fn");
-    }
+    llvm::Value *clo_ptr = clo_types.empty() ? nullptr : fv0;
+    llvm::Value *clo_fn = nullptr;  // slot 0, loaded before the first closure candidate
     auto closure_type_of = [&](Fun *fv) -> Sym * {
       for (Sym *ct : clo_types) {
         Sym *h0 = ct->has[0];
@@ -4372,13 +4374,20 @@ static void emit_send_call_impl(EmitCtx &ctx, PNode *pn) {
       }
       return nullptr;
     };
+    // Plain candidates first, then closures (see above).
     std::vector<llvm::Function *> cands;
-    for (int fi = 0; fi < callees->n; fi++) {
-      Fun *fv = (*callees)[fi];
-      if (!fv || !fv->cg_string) return;
-      llvm::Function *lf = TheModule->getFunction(fv->cg_string);
-      if (!lf) return;
-      cands.push_back(lf);
+    std::vector<Fun *> order;
+    for (int pass = 0; pass < 2; pass++) {
+      for (int fi = 0; fi < callees->n; fi++) {
+        Fun *fv = (*callees)[fi];
+        if (!fv || !fv->cg_string) return;
+        bool is_clo = clo_ptr && closure_type_of(fv);
+        if (is_clo != (pass == 1)) continue;
+        llvm::Function *lf = TheModule->getFunction(fv->cg_string);
+        if (!lf) return;
+        cands.push_back(lf);
+        order.push_back(fv);
+      }
     }
     llvm::BasicBlock *fmerge_bb = llvm::BasicBlock::Create(*TheContext, "fnid.merge", cur_fn);
     llvm::AllocaInst *fres_slot = nullptr;
@@ -4387,12 +4396,14 @@ static void emit_send_call_impl(EmitCtx &ctx, PNode *pn) {
       fres_slot = tmp.CreateAlloca(res_ty, nullptr, "fnid.res");
       tmp.CreateStore(llvm::Constant::getNullValue(res_ty), fres_slot);
     }
-    for (int fi = 0; fi < callees->n; fi++) {
-      Fun *fv = (*callees)[fi];
+    for (size_t fi = 0; fi < order.size(); fi++) {
+      Fun *fv = order[fi];
       llvm::Function *lf = cands[fi];
+      Sym *ct = clo_ptr ? closure_type_of(fv) : nullptr;
+      if (ct && !clo_fn) clo_fn = Builder->CreateLoad(llvm::PointerType::getUnqual(*TheContext), clo_ptr, "clo_fn");
       llvm::BasicBlock *hit_bb = llvm::BasicBlock::Create(*TheContext, "fnid.hit", cur_fn);
       llvm::BasicBlock *next_bb = llvm::BasicBlock::Create(*TheContext, "fnid.next", cur_fn);
-      llvm::Value *cmp = Builder->CreateICmpEQ(fv0, lf, "fncmp");
+      llvm::Value *cmp = Builder->CreateICmpEQ(ct ? clo_fn : fv0, lf, "fncmp");
       Builder->CreateCondBr(cmp, hit_bb, next_bb);
       Builder->SetInsertPoint(hit_bb);
       // Route live formals from the call-site rvals, coercing to
@@ -4414,10 +4425,8 @@ static void emit_send_call_impl(EmitCtx &ctx, PNode *pn) {
         if (ai >= lft->getNumParams()) break;
         int i = (int)Position2int(cp->pos[0]) - 1;
         llvm::Value *aval = nullptr;
-        if (clo_ptr) {
+        if (ct) {
           // A closure's captures are its slots; the call's arguments follow.
-          Sym *ct = closure_type_of(fv);
-          if (!ct) { args_ok = false; break; }
           if (i < ct->has.n) {
             llvm::StructType *cst = sym_to_llvm_struct(ct);
             if (!cst || i < 0 || i >= (int)cst->getNumElements()) { args_ok = false; break; }
