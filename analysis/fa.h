@@ -336,6 +336,8 @@ enum AVarRestrictPred {
   RP_IsNotNilType,   // keep cs if cs->sym->type != sym_nil_type
   RP_IsInstanceOf,   // keep cs if restrict_pred_cls->meta_type->implementors.in(cs->sym->type)
   RP_NotInstanceOf,  // keep cs if !restrict_pred_cls->meta_type->implementors.in(cs->sym->type)
+  RP_FrontendTest,     // keep cs if callback->narrowing_test_holds(restrict_pred_cls, cs)
+  RP_NotFrontendTest,  // keep cs if !callback->narrowing_test_holds(restrict_pred_cls, cs)
 };
 
 class AVar : public gc {
