@@ -130,6 +130,7 @@ class BasicSym : public gc {
 
   unsigned int is_structure : 1;  // Sym is a structure (C compatibility)
   unsigned int is_vector : 1;     // Homogenous type (->element only)
+  unsigned int unset_analyzed : 1;  // issues/219: construction_set_fields is the answer
 
   unsigned int fun_returns_value : 1;  // used by analysis.cpp
   unsigned int live : 1;               // used by if1.cpp
@@ -252,6 +253,14 @@ class Sym : public BasicSym {
                             // `ClassName.attr` reads are unaffected --
                             // see issue 078's "Attempt 1" for why that
                             // distinction matters.      *type*
+
+  // issues/219: set ONLY on a user class's prototype Sym (`cls->self`) by
+  // the frontend: the fields every instance holds once construction
+  // returns (class attributes, and fields __init__ assigns on every path
+  // before `self` escapes). Any other field may be read unset, and a read
+  // of it raises AttributeError. Empty with unset_analyzed clear: not
+  // analysed (a library class), every field treated as set.   *type*
+  Vec<cchar *> construction_set_fields;
 
   void *temp;  // algorithmic temp             *type*
   llvm::Type *llvm_type;

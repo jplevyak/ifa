@@ -49,6 +49,7 @@ BasicSym::BasicSym(void)
       is_union_type(0),
       is_structure(0),
       is_vector(0),
+      unset_analyzed(0),
       fun_returns_value(0),
       live(0),
       can_raise(0),

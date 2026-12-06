@@ -2244,6 +2244,218 @@ bool cg_binop_family(int idx) {
 
 bool cg_unaryop_prim(int idx) { return idx == P_prim_lnot || idx == P_prim_minus || idx == P_prim_not; }
 
+// issues/219 -- see codegen_common.h.
+static Map<Sym *, Vec<cchar *> *> cg_unset_checked;    // class family -> field names
+static Map<Sym *, Vec<cchar *> *> cg_unset_unchecked;  // family -> fields some plain read reads
+static bool cg_unset_planned = false;
+
+static bool cg_family_may_lack(Sym *fam, cchar *name) {
+  Sym *proto = fam ? fam->self : nullptr;
+  if (!proto || proto == fam || !proto->unset_analyzed || !name) return false;
+  return !proto->construction_set_fields.set_in((char *)if1_cannonicalize_string(if1, name));
+}
+
+static cchar *cg_selector_name(PNode *n) {
+  Sym *sel = n->rvals.n > 3 ? n->rvals[3]->sym : nullptr;
+  if (!sel) return nullptr;
+  return sel->name ? sel->name : sel->constant;
+}
+
+Fun *cg_unset_raiser(Fun *f, PNode *n) {
+  if (!n || !n->prim || !n->prim->raiser || n->prim->index != P_prim_period) return nullptr;
+  Vec<Fun *> *c = f->calls.get(n);
+  if (!c || !c->n) return nullptr;
+  if (c->n != 1 || !c->v[0]) {
+    codegen_fail(n, "a checked attribute read whose raiser did not resolve to one function (issues/219)");
+    return nullptr;
+  }
+  return c->v[0];
+}
+
+void cg_plan_unset_fields(FA *fa) {
+  if (cg_unset_planned) return;
+  cg_unset_planned = true;
+  for (Fun *f : fa->funs)
+    for (PNode *p : f->fa_all_PNodes) {
+      if (!p->live || !p->fa_live || !p->prim || !p->prim->raiser || p->prim->index != P_prim_period) continue;
+      if (!f->calls.get(p)) continue;
+      cchar *name = cg_selector_name(p);
+      Sym *rt = p->rvals[1]->type;
+      if (!name || !rt) continue;
+      name = if1_cannonicalize_string(if1, name);
+      Vec<Sym *> ms;
+      if (rt->type_kind == Type_SUM)
+        for (Sym *m : rt->has) ms.add(m);
+      else
+        ms.add(rt);
+      for (Sym *m : ms) {
+        if (!m || m->type_kind != Type_RECORD) continue;
+        Sym *fam = cg_tag_family(m);
+        if (!cg_family_may_lack(fam, name)) continue;
+        Vec<cchar *> *v = cg_unset_checked.get(fam);
+        if (!v) cg_unset_checked.put(fam, (v = new Vec<cchar *>));
+        v->set_add((char *)name);
+      }
+    }
+  // A tracked field that some read reads WITHOUT a check (a read FA proved
+  // safe in its contour, or one emitted by no checked prim) cannot hold the
+  // sentinel: that read would take it for a value.
+  for (Fun *f : fa->funs)
+    for (PNode *p : f->fa_all_PNodes) {
+      if (!p->live || !p->fa_live || !p->prim || p->prim->index != P_prim_period) continue;
+      if (p->prim->raiser && f->calls.get(p)) continue;
+      cchar *name = cg_selector_name(p);
+      Sym *rt = p->rvals.n > 1 ? p->rvals[1]->type : nullptr;
+      if (!name || !rt) continue;
+      name = if1_cannonicalize_string(if1, name);
+      Vec<Sym *> ms;
+      if (rt->type_kind == Type_SUM)
+        for (Sym *m : rt->has) ms.add(m);
+      else
+        ms.add(rt);
+      for (Sym *m : ms) {
+        if (!m || m->type_kind != Type_RECORD) continue;
+        Sym *fam = cg_tag_family(m);
+        Vec<cchar *> *v = cg_unset_checked.get(fam);
+        if (!v || !v->set_in((char *)name)) continue;
+        Vec<cchar *> *u = cg_unset_unchecked.get(fam);
+        if (!u) cg_unset_unchecked.put(fam, (u = new Vec<cchar *>));
+        u->set_add((char *)name);
+      }
+    }
+}
+
+static bool cg_type_has_nil(Sym *t) {
+  if (!t) return false;
+  if (t == sym_nil_type) return true;
+  if (t->type_kind == Type_SUM)
+    for (Sym *m : t->has)
+      if (m == sym_nil_type) return true;
+  return false;
+}
+
+// What one record type's field asks of the representation (the strongest
+// wins across a family, cg_unset_family_repr): the bit when "unset" cannot
+// live in the value; else the sentinel when None is a value; else NULL. A
+// clone whose layout holds no such field (no type) asks nothing.
+static int cg_unset_clone_need(Sym *t, int i) {
+  Sym *ft = t->has[i]->type;
+  if (!ft) return CG_UNSET_NONE;
+  // The NULL and sentinel forms live in the field's value, so the store of
+  // that value must be emitted (cg_field_live), and the field must hold a
+  // pointer: typed, or a union of pointers (`_CG_any`; pyc boxes nothing,
+  // so no scalar shares one). None is NULL, so a None-able field -- None
+  // alone included -- needs the sentinel.
+  if (!cg_field_live(t, i) || !cg_repr(ft).pointer_like()) return CG_UNSET_BIT;
+  if (!cg_type_has_nil(ft)) return CG_UNSET_NULL;
+  Vec<cchar *> *u = cg_unset_unchecked.get(cg_tag_family(t));
+  if (u && u->set_in((char *)if1_cannonicalize_string(if1, t->has[i]->name))) return CG_UNSET_BIT;
+  return CG_UNSET_SENTINEL;
+}
+
+// Clones of one class may share a class tag, and then nothing at run time
+// tells them apart: a read through either tests the field as one of them
+// says. So "unset" is represented the same way in every clone of the
+// family -- per family and field name, the strongest any clone needs (the
+// sentinel serves a never-None pointer as well as NULL does).
+static Map<Sym *, Map<cchar *, int> *> cg_unset_family_reprs;
+static Map<Sym *, int> cg_unset_family_bits;  // family -> 1 + has some bit field
+
+static int cg_unset_rank(int r) { return r == CG_UNSET_BIT ? 3 : r == CG_UNSET_SENTINEL ? 2 : r == CG_UNSET_NULL ? 1 : 0; }
+
+static void cg_unset_family_plan() {
+  static bool done = false;
+  if (done) return;
+  done = true;
+  for (Sym *t : if1->allsyms) {
+    if (!t || t->type_kind != Type_RECORD) continue;
+    Sym *fam = cg_tag_family(t);
+    if (!cg_unset_checked.get(fam)) continue;
+    Map<cchar *, int> *m = cg_unset_family_reprs.get(fam);
+    if (!m) cg_unset_family_reprs.put(fam, (m = new Map<cchar *, int>));
+    for (int i = 0; i < t->has.n; i++) {
+      if (!cg_unset_field(t, i)) continue;
+      cchar *nm = if1_cannonicalize_string(if1, t->has[i]->name);
+      int need = cg_unset_clone_need(t, i), cur = m->get(nm);
+      if (cg_unset_rank(need) > cg_unset_rank(cur)) m->put(nm, need);
+    }
+  }
+  Vec<Sym *> fams;
+  cg_unset_family_reprs.get_keys(fams);
+  for (Sym *fam : fams) {
+    Vec<int> reprs;
+    cg_unset_family_reprs.get(fam)->get_values(reprs);
+    bool bit = false;
+    for (int r : reprs) bit = bit || r == CG_UNSET_BIT;
+    cg_unset_family_bits.put(fam, bit ? 2 : 1);
+  }
+}
+
+int cg_unset_repr(Sym *t, int i) {
+  if (!cg_unset_field(t, i)) return CG_UNSET_NONE;
+  cg_unset_family_plan();
+  Map<cchar *, int> *m = cg_unset_family_reprs.get(cg_tag_family(t));
+  int r = m ? m->get(if1_cannonicalize_string(if1, t->has[i]->name)) : 0;
+  return r ? r : CG_UNSET_BIT;  // no clone gave the field a type: nothing reads a value
+}
+
+bool cg_unset_field(Sym *t, int i) {
+  if (!t || t->type_kind != Type_RECORD || i < 0 || i >= t->has.n || !t->has[i] || !t->has[i]->name) return false;
+  Vec<cchar *> *v = cg_unset_checked.get(cg_tag_family(t));
+  return v && v->set_in((char *)if1_cannonicalize_string(if1, t->has[i]->name));
+}
+
+// Family-wide too, so the words sit at one offset in clones that share a tag
+// (their layouts agree field for field; ifa/206 gives any that do not a tag
+// of their own).
+int cg_unset_words(Sym *t) {
+  if (!t || t->type_kind != Type_RECORD || !cg_unset_checked.get(cg_tag_family(t))) return 0;
+  cg_unset_family_plan();
+  return cg_unset_family_bits.get(cg_tag_family(t)) == 2 ? (t->has.n + 63) / 64 : 0;
+}
+
+void cg_unset_arms(PNode *n, cchar *field, Vec<Sym *> &classes, Vec<int> &index, bool *by_tag) {
+  *by_tag = false;
+  Sym *rt = n && n->rvals.n > 1 ? n->rvals[1]->type : nullptr;
+  if (!rt || !field) return;
+  Vec<Sym *> ms;
+  if (rt->type_kind == Type_SUM)
+    for (Sym *m : rt->has) ms.add(m);
+  else
+    ms.add(rt);
+  int others = 0;
+  for (Sym *m : ms) {
+    // A None receiver is refused before the read (the None check codegen
+    // emits for a None-able receiver), so it needs no tag test here.
+    if (m == sym_nil_type) continue;
+    int fi = -1;
+    if (m && m->type_kind == Type_RECORD)
+      for (int i = 0; i < m->has.n && fi < 0; i++)  // the first, as the read and the store take
+        if (m->has[i] && m->has[i]->name == field) fi = i;
+    if (fi >= 0 && cg_unset_field(m, fi)) {
+      // Clones sharing a tag are one test (cg_unset_family_plan made their
+      // representations agree).
+      bool dup = false;
+      for (int k = 0; k < classes.n; k++)
+        if (index[k] == fi && !strcmp(cg_tag_name(classes[k]), cg_tag_name(m))) dup = true;
+      if (!dup) {
+        classes.add(m);
+        index.add(fi);
+      }
+    } else
+      others++;
+  }
+  *by_tag = others > 0 || classes.n > 1;
+}
+
+cchar *cg_unset_message(Sym *t, cchar *field) {
+  Sym *fam = cg_tag_family(t);
+  char buf[512];
+  snprintf(buf, sizeof(buf), "'%s' object has no attribute '%s'", fam && fam->name ? fam->name : "object",
+           field ? field : "?");
+  return dupstr(buf);
+}
+
 PNode *cg_raiser_exc_reload(PNode *prim) {
   if (!prim || !prim->prim || !prim->prim->raiser || prim->cfg_succ.n != 1) return nullptr;
   PNode *m = prim->cfg_succ[0];

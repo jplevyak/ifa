@@ -561,6 +561,42 @@ bool virtual_cg_is_const_folded_send(PNode *pn);
 // slot, and the move is skipped.
 // Null if `prim` is not a raiser or the shape is not exactly that.
 PNode *cg_raiser_exc_reload(PNode *prim);
+// issues/219: unset fields. A field of a user class that the class does not
+// set at construction (Sym::construction_set_fields) and that some checked
+// read (prim_period_checked whose raiser FA applied) reads is TRACKED: the
+// checked read tests whether it is set and calls the raiser when it is not.
+// How "unset" is represented, per field of each record type
+// (cg_unset_repr):
+//   CG_UNSET_NULL      a pointer whose type excludes None: NULL, the zero
+//                      every new object holds. No space, no store-side work.
+//   CG_UNSET_SENTINEL  a pointer whose type includes None, read only by
+//                      checked reads: a unique address (cg_unset_sentinel)
+//                      stamped into the object when it is made (P_prim_new;
+//                      instances are copies of the prototype).
+//   CG_UNSET_BIT       anything else: a bit in the object's `__pyc_set`
+//                      words, set by every store.
+// Planned once per program, before any type is laid out.
+enum { CG_UNSET_NONE = 0, CG_UNSET_BIT, CG_UNSET_NULL, CG_UNSET_SENTINEL };
+void cg_plan_unset_fields(FA *fa);
+// Is field `i` of record type `t` tracked?
+bool cg_unset_field(Sym *t, int i);
+// How field `i` of `t` represents "unset" (CG_UNSET_NONE: not tracked).
+int cg_unset_repr(Sym *t, int i);
+// The number of `__pyc_set` words `t` holds (0: none).
+int cg_unset_words(Sym *t);
+// The name of the sentinel's storage, in both backends' output.
+#define CG_UNSET_SENTINEL_NAME "_CG_unset_sentinel"
+// The raiser a checked read `n` calls, or null when FA proved every
+// receiver sets the field (the read is then a plain one).
+Fun *cg_unset_raiser(Fun *f, PNode *n);
+// CPython's message for reading `field` unset on an instance of `t`.
+cchar *cg_unset_message(Sym *t, cchar *field);
+// The classes a checked read `n` of `field` must test, each with the index
+// of `field` in it: the receiver's types whose field carries a set bit.
+// `*by_tag` is set when the receiver may also be another type, so each test
+// must first compare the object's class tag (cg_has_classtag holds for all
+// of them: they are user classes).
+void cg_unset_arms(PNode *n, cchar *field, Vec<Sym *> &classes, Vec<int> &index, bool *by_tag);
 // issues/218: the exc_check IF that cg_raiser_exc_reload's move feeds.
 // A checked subscript's out-of-range arm jumps straight to this IF's
 // propagate (false) arm, so it never rejoins the in-range path. Null

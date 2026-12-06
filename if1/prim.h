@@ -45,7 +45,7 @@ class RegisteredPrim : public gc {
 
 class Primitives : public gc {
  public:
-  Map<cchar *, Prim *> prim_map[3][2];
+  Map<cchar *, Prim *> prim_map[4][2];  // [operands - 1][operator position]; [3] since issues/219
   Vec<Prim *> prims;
   ChainHashMap<cchar *, StringHashFns, RegisteredPrim *> registered_prims;
 
@@ -110,6 +110,9 @@ RegisteredPrim *prim_get(cchar *name);
 // applied when the index is out of range.
 extern Prim *prim_index_object_checked;
 extern Prim *prim_set_index_object_checked;
+// issues/219: an attribute read whose trailing rval raises AttributeError
+// when the field is unset. Same `index` as the read (P_prim_period).
+extern Prim *prim_period_checked;
 
 // One past the last operand rval of `p` (the raiser, if any, follows).
 static inline int prim_operand_end(Prim *prim, int nrvals) { return prim && prim->raiser ? nrvals - 1 : nrvals; }

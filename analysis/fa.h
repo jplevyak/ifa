@@ -1029,6 +1029,10 @@ extern int analysis_pass;
 // at formal `p`, either by the frontend annotation or by demand?
 bool es_wants_constants(EntrySet *es, MPosition *p);
 bool es_wants_any_constants(EntrySet *es);
+// issues/219: may an instance of `cs` lack data field `name`: its class was
+// analysed (the frontend's construction_set_fields) and does not assign it
+// while it is constructed?
+bool cs_field_may_be_unset(CreationSet *cs, cchar *name);
 void pp(AVar *);
 void pp(AType *);
 void pp(CreationSet *);

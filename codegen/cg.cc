@@ -706,6 +706,9 @@ static int c_prim_make(FILE *fp, FA *fa, Fun *f, PNode *n) {
 }
 
 // The `period` hook (an attribute read). (ifa/issues/200 D2)
+static void c_unset_check(FILE *fp, FA *fa, Fun *f, PNode *n, Sym *obj, int i, cchar *field);
+static void c_unset_stamp(FILE *fp, Var *v);
+
 static int c_prim_period(FILE *fp, FA *fa, Fun *f, PNode *n) {
   switch (n->prim->index) {
     default:
@@ -750,6 +753,8 @@ static int c_prim_period(FILE *fp, FA *fa, Fun *f, PNode *n) {
         // (cg_plan_concrete_tags gave the clones that disagree their own),
         // and converts to the destination's type.
         cchar *rv = cg_get_string(n->rvals[1]);
+        c_unset_check(fp, fa, f, n, nullptr, -1, symbol);  // issues/219
+        fputs("  {\n", fp);
         for (int k = 0; k < arms.n; k++) {
           cchar *fct = c_type(arms[k]->has[arm_slots[k]]);
           if (cg_float_crossing(cg_repr(n->lvals[0]), cg_value_repr(arms[k]->has[arm_slots[k]]))) {
@@ -764,6 +769,7 @@ static int c_prim_period(FILE *fp, FA *fa, Fun *f, PNode *n) {
           fprintf(fp, "  %s = (%s)((%s)%s)->e%d; /* %s, ifa/206 */\n", cg_get_string(n->lvals[0]), t,
                   cg_get_string(arms[k]), rv, arm_slots[k], symbol);
         }
+        fputs("  }\n", fp);
       } else if (obj && obj->is_meta_type) {
         // issues/184: a read through a CLASS VALUE (`cls.attr` in a
         // @classmethod or a metamethod) reads the class's prototype, where
@@ -795,7 +801,13 @@ static int c_prim_period(FILE *fp, FA *fa, Fun *f, PNode *n) {
           // reads `wallTexture.data` on a {None, Texture} receiver, and
           // render()'s frame buffer is discarded, so the whole read chain
           // is dead.
-          if (symbol == obj->has[i]->name && !cg_field_live(obj, i) && !n->lvals[0]->live) goto Lgetter_found;
+          if (symbol == obj->has[i]->name && !cg_field_live(obj, i) && !n->lvals[0]->live) {
+            // issues/219: the value is not needed, but a checked read may
+            // still raise.
+            c_unset_check(fp, fa, f, n, obj, i, symbol);
+            if (cg_unset_raiser(f, n) && cg_unset_field(obj, i)) fputs(";\n", fp);
+            goto Lgetter_found;
+          }
           if (symbol == obj->has[i]->name && cg_field_live(obj, i)) {
             // issues/047: a DEAD destination has no name, and this
             // asserted rather than diagnosing -- pyc aborted (SIGABRT)
@@ -806,7 +818,11 @@ static int c_prim_period(FILE *fp, FA *fa, Fun *f, PNode *n) {
             // condition. Reached when FA leaves the destination contour
             // untyped -- two setter METHODS writing sibling fields of
             // one record, tests/method_setter_field_pair_compiler_abort.
-            if (!cg_get_string(n->lvals[0])) goto Lgetter_found;
+            if (!cg_get_string(n->lvals[0])) {
+              c_unset_check(fp, fa, f, n, obj, i, symbol);  // issues/219: may still raise
+              if (cg_unset_raiser(f, n) && cg_unset_field(obj, i)) fputs(";\n", fp);
+              goto Lgetter_found;
+            }
             // issues/048: mirror of the setter guard below. The field is
             // read at its DECLARED type and cast to the destination's, so
             // a `_CG_void` field feeding a `_CG_float64` destination is
@@ -823,10 +839,12 @@ static int c_prim_period(FILE *fp, FA *fa, Fun *f, PNode *n) {
             if (cg_float_crossing(cg_repr(n->lvals[0]), cg_value_repr(obj->has[i]))) {
               warn_no_representation_ct(n, "field", symbol, t, fct);
               codegen_fail(n, "field type mismatch reading a '%s' field into a '%s' (ifa/102)", fct, t);
-            } else
-              cg_note_field_access(f, n->rvals[1], obj, i), cg_note_slot_use(obj, i, 1),
+            } else {
+              cg_note_field_access(f, n->rvals[1], obj, i), cg_note_slot_use(obj, i, 1);
+              c_unset_check(fp, fa, f, n, obj, i, symbol);  // issues/219
               fprintf(fp, "  %s = (%s)((%s)%s)->e%d; /* %s */\n", cg_get_string(n->lvals[0]), t, cg_get_string(obj),
                       cg_get_string(n->rvals[1]), i, symbol);
+            }
             goto Lgetter_found;
           }
         }
@@ -895,6 +913,12 @@ static int c_prim_setter(FILE *fp, FA *fa, Fun *f, PNode *n) {
                       i, c_type(obj->has[i]),
                       c_rhs(n->rvals.v[4]));
           }
+          // issues/219: the field is set from now on -- even when its value
+          // is not stored (a constant, a field nothing reads): a checked
+          // read still tests the bit.
+          if (cg_unset_repr(obj, i) == CG_UNSET_BIT && n->rvals[1]->live && cg_get_string(n->rvals[1]))
+            fprintf(fp, "  ((%s)%s)->__pyc_set[%d] |= 1ull << %d;\n", cg_get_string(obj), cg_get_string(n->rvals[1]),
+                    i / 64, i % 64);
           // P_prim_setter's analyzer (fa.cc:1781) flows val
           // (rvals[4]) into the lvalue — the lvalue carries
           // val's type, matching Python's chained-assignment
@@ -966,16 +990,93 @@ static COobArm c_oob_begin(FILE *fp, FA *fa, Fun *f, PNode *n) {
   return o;
 }
 // The out-of-range arm's body: `{ raise(); <leave> }`.
-static void c_oob_arm(FILE *fp, Fun *f, const COobArm &o, cchar *raiser, Var *dest) {
-  fprintf(fp, "{ %s(); ", raiser);
+static void c_oob_arm(FILE *fp, Fun *f, const COobArm &o, cchar *raiser, Var *dest, cchar *args = "") {
+  fprintf(fp, "{ %s(%s); ", raiser, args);
   if (o.iff)
     fprintf(fp, "goto Lx%d; ", o.iff->code->label[1]->id);
   else if (o.ret) {
     cchar *rv = f->exit && f->exit->rvals.n >= 4 ? c_rhs(f->exit->rvals[3]) : nullptr;
     fprintf(fp, rv ? "return %s; " : "return; ", rv);
-  } else if (dest && dest->live)
+  } else if (dest && dest->live && cg_get_string(dest))
     fprintf(fp, "memset(&%s,0,sizeof(%s)); ", cg_get_string(dest), cg_get_string(dest));
   fputs("} else ", fp);
+}
+
+// issues/219: before a checked read of field `i` of `obj`, test its set bit;
+// clear, call the raiser with CPython's message and leave as a checked
+// subscript does. Emits `if (...) { ... } else ` for the read to follow, or
+// nothing when the read cannot find the field unset.
+// issues/219: a new object's None-able fields that its class may leave
+// unset start as the sentinel (CG_UNSET_SENTINEL).
+static void c_unset_stamp(FILE *fp, Var *v) {
+  Sym *t = v ? v->type : nullptr;
+  if (!t || t->type_kind != Type_RECORD || !cg_get_string(v)) return;
+  // A clone whose layout holds no such field (no type: the prototype's)
+  // has nothing to stamp; its instances are stamped when cloned.
+  for (int i = 0; i < t->has.n; i++)
+    if (t->has[i]->type && cg_unset_repr(t, i) == CG_UNSET_SENTINEL)
+      fprintf(fp, "  ((%s)%s)->e%d = (%s)(void *)" CG_UNSET_SENTINEL_NAME ";\n", cg_get_string(t), cg_get_string(v), i,
+              c_type(t->has[i]));
+}
+
+static void c_unset_check(FILE *fp, FA *fa, Fun *f, PNode *n, Sym *obj, int i, cchar *field) {
+  Fun *rf = cg_unset_raiser(f, n);
+  if (!rf) return;
+  // The receiver may be of several classes (a read through a union the
+  // layouts let one cast serve): test each class that may lack the field,
+  // by its tag, at its own bit.
+  Vec<Sym *> cls;
+  Vec<int> idx;
+  bool by_tag = false;
+  if (n->rvals[1]->type == obj) {
+    if (!cg_unset_field(obj, i)) return;
+    cls.add(obj), idx.add(i);
+  } else
+    cg_unset_arms(n, field, cls, idx, &by_tag);
+  if (!cls.n) return;
+  cchar *x = cg_get_string(n->rvals[1]);
+  std::string cond;
+  for (int k = 0; k < cls.n; k++) {
+    // The test for this class, by how its field represents "unset".
+    char t[512];
+    cchar *ct = cg_get_string(cls[k]);
+    switch (cg_unset_repr(cls[k], idx[k])) {
+      case CG_UNSET_NULL:
+        snprintf(t, sizeof(t), "(void *)((%s)(void *)%s)->e%d == NULL", ct, x, idx[k]);
+        break;
+      case CG_UNSET_SENTINEL:
+        snprintf(t, sizeof(t), "(void *)((%s)(void *)%s)->e%d == (void *)" CG_UNSET_SENTINEL_NAME, ct, x, idx[k]);
+        break;
+      default:
+        snprintf(t, sizeof(t), "!(((%s)(void *)%s)->__pyc_set[%d] & (1ull << %d))", ct, x, idx[k] / 64, idx[k] % 64);
+        break;
+    }
+    char b[1024];
+    if (by_tag)
+      snprintf(b, sizeof(b), "%s(*(_CG_TypeObject **)(void *)%s == &%s && %s)", k ? " || " : "", x, cg_tag_name(cls[k]), t);
+    else
+      snprintf(b, sizeof(b), "%s", t);
+    cond += b;
+  }
+  // The message names the receiver's class: chosen by its tag when there
+  // are several.
+  std::string args;
+  for (int k = 0; k < cls.n; k++) {
+    cchar *msg = cg_unset_message(cls[k], field);
+    char b[1024];
+    snprintf(b, sizeof(b), "_CG_String_n(%s,%d)", escape_string(msg, (int)strlen(msg)), (int)strlen(msg));
+    if (k + 1 < cls.n) {
+      char t[512];
+      snprintf(t, sizeof(t), "*(_CG_TypeObject **)(void *)%s == &%s ? ", x, cg_tag_name(cls[k]));
+      args += t;
+      args += b;
+      args += " : ";
+    } else
+      args += b;
+  }
+  COobArm oob = c_oob_begin(fp, fa, f, n);
+  fprintf(fp, "  if (__builtin_expect(%s, 0)) ", cond.c_str());
+  c_oob_arm(fp, f, oob, cg_get_string(rf), n->lvals[0], args.c_str());
 }
 
 static int c_prim_index_load(FILE *fp, FA *fa, Fun *f, PNode *n) {
@@ -1316,6 +1417,7 @@ static int c_prim_new(FILE *fp, FA *fa, Fun *f, PNode *n) {
         if (cg_has_classtag(t) && cg_get_string(n->lvals[0]))
           fprintf(fp, "  ((%s)%s)->__pyc_tag = &%s;\n", cg_get_string(t), cg_get_string(n->lvals[0]),
                   cg_tag_name(t));
+        c_unset_stamp(fp, n->lvals[0]);  // issues/219
       }
       break;
     }
@@ -1414,6 +1516,9 @@ static int c_prim_clone(FILE *fp, FA *fa, Fun *f, PNode *n) {
       if (n->prim->index == P_prim_clone && cg_get_string(n->lvals[0]) && cg_tag_is_concrete(n->lvals[0]->type))
         fprintf(fp, "  ((%s)%s)->__pyc_tag = &%s;  /* ifa/206 */\n", dst_t, cg_get_string(n->lvals[0]),
                 cg_tag_name(n->lvals[0]->type));
+      // issues/219: the clone copies only the prototype's own layout, which
+      // may not hold these fields at all.
+      if (n->prim->index == P_prim_clone) c_unset_stamp(fp, n->lvals[0]);
       // After cloning, populate any method pointer slots for polymorphic dispatch.
       if (n->prim->index == P_prim_clone && cg_get_string(n->lvals[0])) {
         Vec<PolymorphicSlot> *pslots = cg_new_to_val_map.get(f);
@@ -3463,6 +3568,7 @@ static inline bool homogeneous_tuple(Sym *s) {
 static void build_type_strings(FILE *fp, FA *fa, Vec<Var *> &globals) {
 // build builtin map
   cg_name_builtin_types(fa);
+  cg_plan_unset_fields(fa);  // issues/219: before any record is laid out
   // assign functions a C type string
   // Assign each live Fun a cg_string (with /*name*/ annotation, the
   // C-backend convention) and collect their sym->var into globals.
@@ -3565,6 +3671,10 @@ static void build_type_strings(FILE *fp, FA *fa, Vec<Var *> &globals) {
             if (s->has[i]->name) fprintf(fp, " /* %s */;", s->has[i]->name);
             fputs("\n", fp);
           }
+          // issues/219: one "set" bit per field that may be read unset;
+          // clear in the prototype (GC_MALLOC zeroes it), and copied with
+          // it into each instance. Last, so no field moves.
+          if (int w = cg_unset_words(s)) fprintf(fp, "  unsigned long long __pyc_set[%d];\n", w);
           if (s->is_vector) {
             fputs("  ", fp);
             fputs(c_type(s->element), fp);
@@ -3580,6 +3690,16 @@ static void build_type_strings(FILE *fp, FA *fa, Vec<Var *> &globals) {
   // or, for a family ifa/206 step 2 splits, one per concrete type.
   cg_plan_concrete_tags(fa);
   std::set<std::string> emitted_types;
+  // issues/219: the storage whose address marks a None-able field unset,
+  // when some field uses it.
+  {
+    bool any = false;
+    for (Sym *s : allsyms)
+      if (s->type_kind == Type_RECORD)
+        for (int i = 0; i < s->has.n && !any; i++)
+          if (cg_unset_repr(s, i) == CG_UNSET_SENTINEL) any = true;
+    if (any) fputs("static char " CG_UNSET_SENTINEL_NAME "[8] __attribute__((aligned(8)));\n", fp);
+  }
   // issues/219: the class objects first, so the tags can point at them.
   for (Sym *s : allsyms)
     if (s->type_kind == Type_RECORD && !s->is_system_type)

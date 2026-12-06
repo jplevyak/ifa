@@ -254,7 +254,10 @@ static void mark_live_pnodes(FA *fa) {
               break;
             case Code_SEND:
               // issues/218: a checked index can raise, whatever its result.
-              if (p->prim && p->prim->raiser) goto Live;
+              // issues/219: a checked attribute read whose raiser FA did
+              // not apply (every receiver's class sets the field when it is
+              // constructed) cannot, and is an ordinary read.
+              if (p->prim && p->prim->raiser && f->calls.get(p)) goto Live;
               if (p->prim) {
                 switch (p->prim->index) {  // handle side effects
                   default:
@@ -263,6 +266,18 @@ static void mark_live_pnodes(FA *fa) {
                     for (Var *v : f->rets) if (v->live) goto Live;
                     break;
                   case P_prim_setter: {
+                    // issues/219: a store to a field some receiver may lack
+                    // marks it set, which a checked read tests, whether or
+                    // not the value stored is ever read.
+                    if (p->rvals.n > 3 && p->rvals[3]->sym && p->rvals[1]->avars.n) {
+                      cchar *nm = p->rvals[3]->sym->name;
+                      form_AVarMapElem(x, p->rvals[1]->avars) {
+                        AVar *av = x->value;
+                        if (av && av->out)
+                          for (CreationSet *cs : av->out->sorted)
+                            if (cs_field_may_be_unset(cs, nm)) goto Live;
+                      }
+                    }
                     // tvals can be empty when FA never completed this
                     // send's analysis (programs with type violations
                     // proceed under fruntime_errors); an unanalyzed
