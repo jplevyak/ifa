@@ -266,6 +266,26 @@ AType *make_abstract_type(Sym *s) {
   return s->abstract_type = make_AType(cs);
 }
 
+// issues/220: a class VALUE (`k = D`, `type(o)`) is one object. The meta
+// sym's abstract CreationSet cannot stand for it: having no defs, it reads
+// as "this class or any subclass" (cs_is_concrete), so a union of the values
+// B and D(B) is absorbed into B, and a filter needs exactly that reading
+// (an inherited classmethod's `cls` admits D). The value is a second
+// CreationSet of the meta sym, concrete by cs_is_concrete's own rule, one
+// per class, with the same lifetime as `Sym::abstract_type`.
+static Map<Sym *, AType *> class_value_types;
+AType *make_class_value_type(Sym *s) {
+  s = unalias_type(s);
+  if (!s || !s->is_meta_type) return make_abstract_type(s);
+  if (AType *a = class_value_types.get(s)) return a;
+  make_abstract_type(s);  // the abstract CS is v[0]: the value is not it
+  CreationSet *cs = new CreationSet(s);
+  if (cur_split_stage >= 0 && cur_split_stage < FA::kNumFAPassStages) ++fa->dbg_stage_csmint[cur_split_stage];
+  AType *a = make_AType(cs);
+  class_value_types.put(s, a);
+  return a;
+}
+
 // Look the type up before allocating it: most calls name a type that is
 // already canonical, and the AType built to find that out was garbage. See
 // type_cannonical_find, which never allocates on the collected heap.
@@ -1768,7 +1788,7 @@ void add_var_constraint(AVar *av, Sym *s) {
                          // type
       update_gen(av, make_abstract_type(s));
     if (s->is_symbol || s->is_fun) update_gen(av, make_abstract_type(s));
-    if (s->type_kind != Type_NONE) update_gen(av, make_abstract_type(s->meta_type));
+    if (s->type_kind != Type_NONE) update_gen(av, make_class_value_type(s->meta_type));
   }
 }
 

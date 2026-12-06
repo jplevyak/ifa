@@ -936,6 +936,7 @@ int symbol_info(Var *v, Vec<Sym *> &symbols);
 AType *make_AType(CreationSet *cs);
 AType *make_AType(Vec<CreationSet *> &css);
 AType *make_abstract_type(Sym *s);
+AType *make_class_value_type(Sym *s);  // issues/220: a class value, exact (not "or a subclass")
 void fill_tvals(Fun *fn, PNode *p, int n);
 void update_gen(AVar *v, AType *t);
 void update_in(AVar *v, AType *t);

@@ -887,7 +887,7 @@ switch (p->prim->index) {
       case P_prim_typeof: {
         AVar *t = make_AVar(p->rvals[2], es);
         AType *rtype = fa->type_world.bottom_type;
-        for (CreationSet *cs : t->out->sorted) rtype = type_union(rtype, make_abstract_type(cs->sym->meta_type));
+        for (CreationSet *cs : t->out->sorted) rtype = type_union(rtype, make_class_value_type(cs->sym->meta_type));
         update_gen(result, rtype);
         flow_causality(p, es, t, result);  // issues/219: a demand on the class reaches x
         break;
