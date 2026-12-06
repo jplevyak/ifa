@@ -1,6 +1,6 @@
 ;; phase: codegen-c
 
-(summary fa_rc=0 clone_rc=0 funs=1 bytes=840)
+(summary fa_rc=0 clone_rc=0 funs=1 bytes=919)
 
 ;; c-output (#include line stripped):
 
@@ -30,7 +30,8 @@ struct _CG_s77 {
  Type Objects
 */
 
-_CG_TypeObject _CG_type_Point_77 = { PYC_TAG_OBJECT, "Point" };
+_CG_TypeObject _CG_class_Point_77 = { PYC_TAG_OBJECT, "Point", &_CG_class_Point_77 };
+_CG_TypeObject _CG_type_Point_77 = { PYC_TAG_OBJECT, "Point", &_CG_class_Point_77 };
 
 /*
  Builtin Functions
@@ -41,7 +42,6 @@ _CG_TypeObject _CG_type_Point_77 = { PYC_TAG_OBJECT, "Point" };
  Global Variables
 */
 
-_CG_ps77 /* Point 77 */ g0;
 
 /*
  Functions

@@ -214,6 +214,12 @@ class EntrySet : public gc {
   Vec<CreationSet *> creates;
   Vec<EntrySet *> display;
   Vec<AEdge *> out_edges;
+  // issues/175: this pass's walk of the contour (add_es_constraints). Once
+  // walked, a trigger resumes the walk at the node that asked -- an IF
+  // whose condition grew, a gated send released -- instead of walking the
+  // function again from its entry. Cleared with out_edges, every pass.
+  Vec<PNode *> walked;
+  Vec<PNode *> resume;
   Vec<AEdge *> backedges;
   Vec<AEdge *> es_cs_backedges;
   Vec<CreationSet *> cs_backedges;
@@ -1029,6 +1035,10 @@ extern int analysis_pass;
 // at formal `p`, either by the frontend annotation or by demand?
 bool es_wants_constants(EntrySet *es, MPosition *p);
 bool es_wants_any_constants(EntrySet *es);
+// issues/219: may an instance of `cs` lack data field `name`: its class was
+// analysed (the frontend's construction_set_fields) and does not assign it
+// while it is constructed?
+bool cs_field_may_be_unset(CreationSet *cs, cchar *name);
 void pp(AVar *);
 void pp(AType *);
 void pp(CreationSet *);

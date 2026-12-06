@@ -706,6 +706,9 @@ static int c_prim_make(FILE *fp, FA *fa, Fun *f, PNode *n) {
 }
 
 // The `period` hook (an attribute read). (ifa/issues/200 D2)
+static void c_unset_check(FILE *fp, FA *fa, Fun *f, PNode *n, Sym *obj, int i, cchar *field);
+static void c_unset_stamp(FILE *fp, Var *v);
+
 static int c_prim_period(FILE *fp, FA *fa, Fun *f, PNode *n) {
   switch (n->prim->index) {
     default:
@@ -750,6 +753,8 @@ static int c_prim_period(FILE *fp, FA *fa, Fun *f, PNode *n) {
         // (cg_plan_concrete_tags gave the clones that disagree their own),
         // and converts to the destination's type.
         cchar *rv = cg_get_string(n->rvals[1]);
+        c_unset_check(fp, fa, f, n, nullptr, -1, symbol);  // issues/219
+        fputs("  {\n", fp);
         for (int k = 0; k < arms.n; k++) {
           cchar *fct = c_type(arms[k]->has[arm_slots[k]]);
           if (cg_float_crossing(cg_repr(n->lvals[0]), cg_value_repr(arms[k]->has[arm_slots[k]]))) {
@@ -764,6 +769,7 @@ static int c_prim_period(FILE *fp, FA *fa, Fun *f, PNode *n) {
           fprintf(fp, "  %s = (%s)((%s)%s)->e%d; /* %s, ifa/206 */\n", cg_get_string(n->lvals[0]), t,
                   cg_get_string(arms[k]), rv, arm_slots[k], symbol);
         }
+        fputs("  }\n", fp);
       } else if (obj && obj->is_meta_type) {
         // issues/184: a read through a CLASS VALUE (`cls.attr` in a
         // @classmethod or a metamethod) reads the class's prototype, where
@@ -795,7 +801,13 @@ static int c_prim_period(FILE *fp, FA *fa, Fun *f, PNode *n) {
           // reads `wallTexture.data` on a {None, Texture} receiver, and
           // render()'s frame buffer is discarded, so the whole read chain
           // is dead.
-          if (symbol == obj->has[i]->name && !cg_field_live(obj, i) && !n->lvals[0]->live) goto Lgetter_found;
+          if (symbol == obj->has[i]->name && !cg_field_live(obj, i) && !n->lvals[0]->live) {
+            // issues/219: the value is not needed, but a checked read may
+            // still raise.
+            c_unset_check(fp, fa, f, n, obj, i, symbol);
+            if (cg_unset_raiser(f, n) && cg_unset_field(obj, i)) fputs(";\n", fp);
+            goto Lgetter_found;
+          }
           if (symbol == obj->has[i]->name && cg_field_live(obj, i)) {
             // issues/047: a DEAD destination has no name, and this
             // asserted rather than diagnosing -- pyc aborted (SIGABRT)
@@ -806,7 +818,11 @@ static int c_prim_period(FILE *fp, FA *fa, Fun *f, PNode *n) {
             // condition. Reached when FA leaves the destination contour
             // untyped -- two setter METHODS writing sibling fields of
             // one record, tests/method_setter_field_pair_compiler_abort.
-            if (!cg_get_string(n->lvals[0])) goto Lgetter_found;
+            if (!cg_get_string(n->lvals[0])) {
+              c_unset_check(fp, fa, f, n, obj, i, symbol);  // issues/219: may still raise
+              if (cg_unset_raiser(f, n) && cg_unset_field(obj, i)) fputs(";\n", fp);
+              goto Lgetter_found;
+            }
             // issues/048: mirror of the setter guard below. The field is
             // read at its DECLARED type and cast to the destination's, so
             // a `_CG_void` field feeding a `_CG_float64` destination is
@@ -823,10 +839,12 @@ static int c_prim_period(FILE *fp, FA *fa, Fun *f, PNode *n) {
             if (cg_float_crossing(cg_repr(n->lvals[0]), cg_value_repr(obj->has[i]))) {
               warn_no_representation_ct(n, "field", symbol, t, fct);
               codegen_fail(n, "field type mismatch reading a '%s' field into a '%s' (ifa/102)", fct, t);
-            } else
-              cg_note_field_access(f, n->rvals[1], obj, i), cg_note_slot_use(obj, i, 1),
+            } else {
+              cg_note_field_access(f, n->rvals[1], obj, i), cg_note_slot_use(obj, i, 1);
+              c_unset_check(fp, fa, f, n, obj, i, symbol);  // issues/219
               fprintf(fp, "  %s = (%s)((%s)%s)->e%d; /* %s */\n", cg_get_string(n->lvals[0]), t, cg_get_string(obj),
                       cg_get_string(n->rvals[1]), i, symbol);
+            }
             goto Lgetter_found;
           }
         }
@@ -895,6 +913,12 @@ static int c_prim_setter(FILE *fp, FA *fa, Fun *f, PNode *n) {
                       i, c_type(obj->has[i]),
                       c_rhs(n->rvals.v[4]));
           }
+          // issues/219: the field is set from now on -- even when its value
+          // is not stored (a constant, a field nothing reads): a checked
+          // read still tests the bit.
+          if (cg_unset_repr(obj, i) == CG_UNSET_BIT && n->rvals[1]->live && cg_get_string(n->rvals[1]))
+            fprintf(fp, "  ((%s)%s)->__pyc_set[%d] |= 1ull << %d;\n", cg_get_string(obj), cg_get_string(n->rvals[1]),
+                    i / 64, i % 64);
           // P_prim_setter's analyzer (fa.cc:1781) flows val
           // (rvals[4]) into the lvalue — the lvalue carries
           // val's type, matching Python's chained-assignment
@@ -917,12 +941,151 @@ static int c_prim_setter(FILE *fp, FA *fa, Fun *f, PNode *n) {
 }
 
 // The `index_load` hook (`index_object`). (ifa/issues/200 D2)
+// issues/218: the function a raiser primitive (index_object_checked, ...)
+// calls when its operation fails: the one target FA resolved for the send.
+static Fun *cg_prim_raiser_fun(Fun *f, PNode *n) {
+  if (!n->prim || !n->prim->raiser) return nullptr;
+  Vec<Fun *> *c = f->calls.get(n);
+  if (!c || c->n != 1 || !c->v[0]) {
+    codegen_fail(n, "a checked index whose raiser did not resolve to one function");
+    return nullptr;
+  }
+  return c->v[0];
+}
+
+// issues/218: where a checked subscript's out-of-range arm goes, after it
+// calls the raiser. It must not rejoin the in-range path: a call that may
+// write any memory, flowing back into the code after the subscript, makes
+// clang reload around every subscript (score4 and timsort each ran 11 %
+// slower for it).
+//
+// - DIRECT: the exception check that follows (cg_raiser_exc_check_if).
+//   The arm jumps to its propagate arm, labelled `Lx<label id>` by
+//   write_c_pnode. The in-range arm never reloads the pending-exception
+//   slot: the reload's destination is null before the test (the slot is
+//   clear when a subscript starts, since every earlier raise was routed by
+//   its own check), so clang folds the check away there. The reload move
+//   is skipped when write_c_pnode reaches it.
+// - RETURN: `f` has no exception check at all, so nothing in it can
+//   catch. Return at once, as a raising call with no check after it does
+//   (ifa/049); the caller's check sees the pending exception.
+// - otherwise (a check of some other shape, a generator): rejoin, with
+//   the destination zeroed.
+static Vec<PNode *> c_taken_exc_reloads;
+static Vec<PNode *> c_direct_exc_ifs;
+struct COobArm {
+  PNode *iff = nullptr;
+  bool ret = false;
+};
+static COobArm c_oob_begin(FILE *fp, FA *fa, Fun *f, PNode *n) {
+  COobArm o;
+  if (PNode *iff = cg_raiser_exc_check_if(fa, n)) {
+    PNode *m = cg_raiser_exc_reload(n);
+    fprintf(fp, "%s = 0; ", cg_get_string(m->lvals[0]));
+    c_taken_exc_reloads.set_add(m);
+    c_direct_exc_ifs.set_add(iff);
+    o.iff = iff;
+  } else if (!cg_raiser_exc_reload(n) && !cg_fun_has_exc_check(f) && !f->sym->is_async && !f->sym->is_generator)
+    o.ret = true;
+  return o;
+}
+// The out-of-range arm's body: `{ raise(); <leave> }`.
+static void c_oob_arm(FILE *fp, Fun *f, const COobArm &o, cchar *raiser, Var *dest, cchar *args = "") {
+  fprintf(fp, "{ %s(%s); ", raiser, args);
+  if (o.iff)
+    fprintf(fp, "goto Lx%d; ", o.iff->code->label[1]->id);
+  else if (o.ret) {
+    cchar *rv = f->exit && f->exit->rvals.n >= 4 ? c_rhs(f->exit->rvals[3]) : nullptr;
+    fprintf(fp, rv ? "return %s; " : "return; ", rv);
+  } else if (dest && dest->live && cg_get_string(dest))
+    fprintf(fp, "memset(&%s,0,sizeof(%s)); ", cg_get_string(dest), cg_get_string(dest));
+  fputs("} else ", fp);
+}
+
+// issues/219: before a checked read of field `i` of `obj`, test its set bit;
+// clear, call the raiser with CPython's message and leave as a checked
+// subscript does. Emits `if (...) { ... } else ` for the read to follow, or
+// nothing when the read cannot find the field unset.
+// issues/219: a new object's None-able fields that its class may leave
+// unset start as the sentinel (CG_UNSET_SENTINEL).
+static void c_unset_stamp(FILE *fp, Var *v) {
+  Sym *t = v ? v->type : nullptr;
+  if (!t || t->type_kind != Type_RECORD || !cg_get_string(v)) return;
+  // A clone whose layout holds no such field (no type: the prototype's)
+  // has nothing to stamp; its instances are stamped when cloned.
+  for (int i = 0; i < t->has.n; i++)
+    if (t->has[i]->type && cg_unset_repr(t, i) == CG_UNSET_SENTINEL)
+      fprintf(fp, "  ((%s)%s)->e%d = (%s)(void *)" CG_UNSET_SENTINEL_NAME ";\n", cg_get_string(t), cg_get_string(v), i,
+              c_type(t->has[i]));
+}
+
+static void c_unset_check(FILE *fp, FA *fa, Fun *f, PNode *n, Sym *obj, int i, cchar *field) {
+  Fun *rf = cg_unset_raiser(f, n);
+  if (!rf) return;
+  // The receiver may be of several classes (a read through a union the
+  // layouts let one cast serve): test each class that may lack the field,
+  // by its tag, at its own bit.
+  Vec<Sym *> cls;
+  Vec<int> idx;
+  bool by_tag = false;
+  if (n->rvals[1]->type == obj) {
+    if (!cg_unset_field(obj, i)) return;
+    cls.add(obj), idx.add(i);
+  } else
+    cg_unset_arms(n, field, cls, idx, &by_tag);
+  if (!cls.n) return;
+  cchar *x = cg_get_string(n->rvals[1]);
+  std::string cond;
+  for (int k = 0; k < cls.n; k++) {
+    // The test for this class, by how its field represents "unset".
+    char t[512];
+    cchar *ct = cg_get_string(cls[k]);
+    switch (cg_unset_repr(cls[k], idx[k])) {
+      case CG_UNSET_NULL:
+        snprintf(t, sizeof(t), "(void *)((%s)(void *)%s)->e%d == NULL", ct, x, idx[k]);
+        break;
+      case CG_UNSET_SENTINEL:
+        snprintf(t, sizeof(t), "(void *)((%s)(void *)%s)->e%d == (void *)" CG_UNSET_SENTINEL_NAME, ct, x, idx[k]);
+        break;
+      default:
+        snprintf(t, sizeof(t), "!(((%s)(void *)%s)->__pyc_set[%d] & (1ull << %d))", ct, x, idx[k] / 64, idx[k] % 64);
+        break;
+    }
+    char b[1024];
+    if (by_tag)
+      snprintf(b, sizeof(b), "%s(*(_CG_TypeObject **)(void *)%s == &%s && %s)", k ? " || " : "", x, cg_tag_name(cls[k]), t);
+    else
+      snprintf(b, sizeof(b), "%s", t);
+    cond += b;
+  }
+  // The message names the receiver's class: chosen by its tag when there
+  // are several.
+  std::string args;
+  for (int k = 0; k < cls.n; k++) {
+    cchar *msg = cg_unset_message(cls[k], field);
+    char b[1024];
+    snprintf(b, sizeof(b), "_CG_String_n(%s,%d)", escape_string(msg, (int)strlen(msg)), (int)strlen(msg));
+    if (k + 1 < cls.n) {
+      char t[512];
+      snprintf(t, sizeof(t), "*(_CG_TypeObject **)(void *)%s == &%s ? ", x, cg_tag_name(cls[k]));
+      args += t;
+      args += b;
+      args += " : ";
+    } else
+      args += b;
+  }
+  COobArm oob = c_oob_begin(fp, fa, f, n);
+  fprintf(fp, "  if (__builtin_expect(%s, 0)) ", cond.c_str());
+  c_oob_arm(fp, f, oob, cg_get_string(rf), n->lvals[0], args.c_str());
+}
+
 static int c_prim_index_load(FILE *fp, FA *fa, Fun *f, PNode *n) {
   int o = (n->rvals.v[0]->sym == sym_primitive) ? 2 : 1;
   switch (n->prim->index) {
     default:
       return 0;
     case P_prim_index_object: {
+      int ne = prim_operand_end(n->prim, n->rvals.n);  // issues/218: the raiser is not an index
       fputs("  ", fp);
       assert(n->lvals.n == 1);
       Sym *t = n->rvals[o]->type;
@@ -931,9 +1094,9 @@ static int c_prim_index_load(FILE *fp, FA *fa, Fun *f, PNode *n) {
         fprintf(fp, "%s = %s->v[%s%s];\n", cg_get_string(n->lvals[0]), cg_get_string(n->rvals[o]),
                 index_cast(n->rvals[o + 1]), cg_get_string(n->rvals[o + 1]));
       } else if (t->type_kind != Type_RECORD || !n->rvals[o + 1]->sym->constant) {
-        bool single_idx = n->rvals.n - (o + 1) == 1;
+        bool single_idx = ne - (o + 1) == 1;
         bool index_mismatch = false;
-        for (int i = o + 1; i < n->rvals.n; i++) {
+        for (int i = o + 1; i < ne; i++) {
           if (!cg_repr(n->rvals[i]).scalar()) { index_mismatch = true; break; }
         }
         // NOTE (issue 035, read side): this branch deliberately gets NO
@@ -958,6 +1121,24 @@ static int c_prim_index_load(FILE *fp, FA *fa, Fun *f, PNode *n) {
           // dropping the statement: the index computation can still
           // trap (_CG_norm_idx bounds-checks), so the expression has to
           // stay evaluated.
+          // issues/218: the checked read. Out of range, call the raiser
+          // (which leaves the IndexError pending; the exception check
+          // after the subscript routes it) and zero the destination
+          // instead of reading.
+          // A list literal of fixed length is a RECORD whose length is its
+          // field count.
+          if (Fun *rf = cg_prim_raiser_fun(f, n)) {
+            if (single_idx && !sym_string->specializers.set_in(t) && !sym_bytes->specializers.set_in(t)) {
+              char len[64];
+              if (t->type_kind == Type_RECORD)
+                snprintf(len, sizeof(len), "%d", t->has.n);
+              else
+                snprintf(len, sizeof(len), "_CG_prim_len(0,%s)", cg_get_string(n->rvals[o]));
+              COobArm oob = c_oob_begin(fp, fa, f, n);
+              fprintf(fp, "if (_CG_idx_oob_unlikely(%s,%s)) ", cg_get_string(n->rvals[o + 1]), len);
+              c_oob_arm(fp, f, oob, cg_get_string(rf), n->lvals[0]);
+            }
+          }
           if (n->lvals[0]->live)
             fprintf(fp, "%s = (%s)", cg_get_string(n->lvals[0]), c_type(n->lvals[0]));
           else
@@ -977,12 +1158,12 @@ static int c_prim_index_load(FILE *fp, FA *fa, Fun *f, PNode *n) {
         } else {
           cchar *ety = c_type(e);
           fprintf(fp, "((%s", ety);
-          for (int i = o + 1; i < n->rvals.n; i++) fprintf(fp, "*");
+          for (int i = o + 1; i < ne; i++) fprintf(fp, "*");
           if (t->type_kind == Type_RECORD)
             cg_emit_record_index_base(fp, t, cg_get_string(n->rvals[o]));
           else
             fprintf(fp, ")(_CG_list_ptr(%s)))", cg_get_string(n->rvals[o]));
-          for (int i = o + 1; i < n->rvals.n; i++) {
+          for (int i = o + 1; i < ne; i++) {
             if (i != o + 1) fputs(", ", fp);
             if (single_idx && t->type_kind != Type_RECORD)
               fprintf(fp, "[_CG_norm_idx(%s,(int32)_CG_prim_len(0,%s))-%d]", cg_get_string(n->rvals[i]),
@@ -1053,6 +1234,12 @@ static int c_prim_index_load(FILE *fp, FA *fa, Fun *f, PNode *n) {
           // not a compile error or a clean rejection.
           int fidx = atoi(n->rvals[o + 1]->sym->constant);
           if (fidx < 0) fidx += t->has.n;
+          // issues/218: a constant index past a list literal's end raises.
+          if (Fun *rf = cg_prim_raiser_fun(f, n))
+            if (fidx < 0 || fidx >= t->has.n) {
+              fprintf(fp, "%s();\n", cg_get_string(rf));
+              break;
+            }
           Sym *field_type = (fidx >= 0 && fidx < t->has.n && t->has[fidx]) ? t->has[fidx]->type : nullptr;
           if (resolve_uniform_size(field_type) && cg_get_string(n->lvals[0])) {
             // A dead/nameless destination (cg_get_string == null) would
@@ -1107,15 +1294,16 @@ static int c_prim_index_store(FILE *fp, FA *fa, Fun *f, PNode *n) {
     default:
       return 0;
     case P_prim_set_index_object: {
+      int ne = prim_operand_end(n->prim, n->rvals.n);  // issues/218: the raiser is not an operand
       fputs("  ", fp);
       Sym *t = n->rvals[o]->type;
       if (t->is_vector) {
         fprintf(fp, "%s->v[%s%s] = %s;\n", cg_get_string(n->rvals[o]), index_cast(n->rvals[o + 1]),
-                cg_get_string(n->rvals[o + 1]), cg_get_string(n->rvals[n->rvals.n - 1]));
+                cg_get_string(n->rvals[o + 1]), cg_get_string(n->rvals[ne - 1]));
       } else if (t->type_kind != Type_RECORD || !n->rvals[o + 1]->sym->constant) {
         // Mirrors P_prim_index_object's negative-index normalization
         // above (issues/025) -- same single-index-only scope.
-        bool single_idx = (n->rvals.n - 1) - (o + 1) == 1;
+        bool single_idx = (ne - 1) - (o + 1) == 1;
         Sym *e = t && t->element ? t->element->type : nullptr;
         cchar *ety = c_type(e);
         // issue 035 (056/077-class guard, this time on the VALUE
@@ -1132,10 +1320,10 @@ static int c_prim_index_store(FILE *fp, FA *fa, Fun *f, PNode *n) {
         // runtime-assert convention 056 already set for this same
         // call site's INDEX argument. Found via
         // shedskin_examples/tictactoe/tictactoe.py.
-        Var *val_v = n->rvals[n->rvals.n - 1];
+        Var *val_v = n->rvals[ne - 1];
         bool value_mismatch = e && val_v->type && cg_repr_mismatch(e, val_v->type);
         bool index_mismatch = false;
-        for (int i = o + 1; i < n->rvals.n - 1; i++) {
+        for (int i = o + 1; i < ne - 1; i++) {
           if (!cg_repr(n->rvals[i]).scalar()) { index_mismatch = true; break; }
         }
         if (value_mismatch) {
@@ -1144,13 +1332,26 @@ static int c_prim_index_store(FILE *fp, FA *fa, Fun *f, PNode *n) {
         } else if (index_mismatch) {
           codegen_fail(n, "list index is not an integer type (ifa/102)");
         } else {
+          // issues/218: the checked store; out of range, the raiser runs
+          // in place of the store.
+          if (Fun *rf = cg_prim_raiser_fun(f, n))
+            if (single_idx) {
+              char len[64];
+              if (t->type_kind == Type_RECORD)
+                snprintf(len, sizeof(len), "%d", t->has.n);
+              else
+                snprintf(len, sizeof(len), "_CG_prim_len(0,%s)", cg_get_string(n->rvals[o]));
+              COobArm oob = c_oob_begin(fp, fa, f, n);
+              fprintf(fp, "if (_CG_idx_oob_unlikely(%s,%s)) ", cg_get_string(n->rvals[o + 1]), len);
+              c_oob_arm(fp, f, oob, cg_get_string(rf), nullptr);
+            }
           fprintf(fp, "((%s", ety);
-          for (int i = o + 1; i < n->rvals.n - 1; i++) fprintf(fp, "*");
+          for (int i = o + 1; i < ne - 1; i++) fprintf(fp, "*");
           if (t->type_kind == Type_RECORD)
             cg_emit_record_index_base(fp, t, cg_get_string(n->rvals[o]));
           else
             fprintf(fp, ")(_CG_list_ptr(%s)))", cg_get_string(n->rvals[o]));
-          for (int i = o + 1; i < n->rvals.n - 1; i++) {
+          for (int i = o + 1; i < ne - 1; i++) {
             if (single_idx && t->type_kind != Type_RECORD)
               fprintf(fp, "[_CG_norm_idx(%s,(int32)_CG_prim_len(0,%s))-%d]", cg_get_string(n->rvals[i]),
                       cg_get_string(n->rvals[o]), fa->tuple_index_base);
@@ -1168,13 +1369,19 @@ static int c_prim_index_store(FILE *fp, FA *fa, Fun *f, PNode *n) {
         // invalid C field name `->e-1`).
         int fidx = atoi(n->rvals[o + 1]->sym->constant);
         if (fidx < 0) fidx += t->has.n;
+        // issues/218: a constant index past a list literal's end raises.
+        if (Fun *rf = cg_prim_raiser_fun(f, n))
+          if (fidx < 0 || fidx >= t->has.n) {
+            fprintf(fp, "%s();\n", cg_get_string(rf));
+            break;
+          }
         // issue 035 (same guard as the non-Type_RECORD branch above,
         // needed a second time -- a fixed-size tuple-list's constant-
         // index field can independently end up pointer-representable
         // while the assigned value resolved to a scalar, or vice
         // versa. Found via tests/list_element_type_mismatch_salvage.py
         // itself hitting this exact branch, not the one above.
-        Var *val_v2 = n->rvals[n->rvals.n - 1];
+        Var *val_v2 = n->rvals[ne - 1];
         Sym *field_ty = (fidx >= 0 && fidx < t->has.n && t->has[fidx]) ? t->has[fidx]->type : nullptr;
         bool field_mismatch = field_ty && val_v2->type && cg_repr_mismatch(field_ty, val_v2->type);
         if (field_mismatch) {
@@ -1210,6 +1417,7 @@ static int c_prim_new(FILE *fp, FA *fa, Fun *f, PNode *n) {
         if (cg_has_classtag(t) && cg_get_string(n->lvals[0]))
           fprintf(fp, "  ((%s)%s)->__pyc_tag = &%s;\n", cg_get_string(t), cg_get_string(n->lvals[0]),
                   cg_tag_name(t));
+        c_unset_stamp(fp, n->lvals[0]);  // issues/219
       }
       break;
     }
@@ -1308,6 +1516,9 @@ static int c_prim_clone(FILE *fp, FA *fa, Fun *f, PNode *n) {
       if (n->prim->index == P_prim_clone && cg_get_string(n->lvals[0]) && cg_tag_is_concrete(n->lvals[0]->type))
         fprintf(fp, "  ((%s)%s)->__pyc_tag = &%s;  /* ifa/206 */\n", dst_t, cg_get_string(n->lvals[0]),
                 cg_tag_name(n->lvals[0]->type));
+      // issues/219: the clone copies only the prototype's own layout, which
+      // may not hold these fields at all.
+      if (n->prim->index == P_prim_clone) c_unset_stamp(fp, n->lvals[0]);
       // After cloning, populate any method pointer slots for polymorphic dispatch.
       if (n->prim->index == P_prim_clone && cg_get_string(n->lvals[0])) {
         Vec<PolymorphicSlot> *pslots = cg_new_to_val_map.get(f);
@@ -1503,6 +1714,37 @@ static int c_prim_sizeof(FILE *fp, FA *fa, Fun *f, PNode *n) {
 }
 
 // The `primitive` hook (a registered primitive, by its name operand). (ifa/issues/200 D2)
+// issues/219: `type(x)` / `x.__class__`, the class object of x's class: a
+// constant when x is of one class, else read through x's tag.
+static int c_prim_typeof(FILE *fp, FA *fa, Fun *f, PNode *n) {
+  if (n->prim->index != P_prim_typeof && n->prim->index != P_prim_class_name) return 0;
+  int o = (n->rvals.v[0]->sym == sym_primitive) ? 2 : 1;
+  Var *x = n->rvals[o];
+  Var *r = n->lvals.n ? n->lvals[0] : nullptr;
+  if (!r || !r->live || !cg_get_string(r)) return 1;
+  bool by_tag;
+  cchar *why;
+  if (n->prim->index == P_prim_class_name) {
+    Sym *c = cg_class_name_plan(x, &by_tag, &why);
+    if (c) {
+      char *e = escape_string(c->name, (int)strlen(c->name));
+      fprintf(fp, "  %s = _CG_String_n(%s,%d);\n", cg_get_string(r), e, (int)strlen(c->name));
+    } else if (by_tag)
+      fprintf(fp, "  %s = _CG_String(((_CG_TypeObject *)(void *)%s)->name);\n", cg_get_string(r), cg_get_string(x));
+    else
+      codegen_fail(n, "__name__ cannot be compiled: %s (issues/219)", why);
+    return 1;
+  }
+  Sym *c = cg_typeof_plan(x->type, &by_tag, &why);
+  if (c)
+    fprintf(fp, "  %s = ((_CG_any)&%s);\n", cg_get_string(r), cg_class_object_name(c));
+  else if (by_tag)
+    fprintf(fp, "  %s = (_CG_any)((*(_CG_TypeObject **)(void *)%s)->cls);\n", cg_get_string(r), cg_get_string(x));
+  else
+    codegen_fail(n, "type(x) cannot be compiled: %s (issues/219)", why);
+  return 1;
+}
+
 static int c_prim_primitive(FILE *fp, FA *fa, Fun *f, PNode *n) {
   switch (n->prim->index) {
     default:
@@ -1675,7 +1917,8 @@ static Fun *get_target_fun(PNode *n, Fun *f) {
 
 static void simple_move(FILE *fp, Var *lhs, Var *rhs) {
   if (!lhs->live) return;
-  if (lhs->sym->type_kind || rhs->sym->type_kind) return;
+  // issues/219: a class used as a value moves like any other value.
+  if (lhs->sym->type_kind || (rhs->sym->type_kind && !cg_class_value_of(rhs->sym))) return;
   if (!cg_get_string(lhs) || !cg_get_string(rhs)) return;
   // A null ->type means FA never resolved a type for this Var at all
   // (e.g. the value lives only on a branch arm FA proved unreachable
@@ -1937,6 +2180,7 @@ class CBackendEmitter : public VirtualCGEmitter {
   bool emit_send_index_store(PNode *pn) override { return c_prim_index_store(fp, fa, f, pn) != 0; }
   bool emit_send_sizeof(PNode *pn) override { return c_prim_sizeof(fp, fa, f, pn) != 0; }
   bool emit_send_primitive(PNode *pn) override { return c_prim_primitive(fp, fa, f, pn) != 0; }
+  bool emit_send_typeof(PNode *pn) override { return c_prim_typeof(fp, fa, f, pn) != 0; }
 
   bool emit_send_is(PNode *pn) override {
     if (pn->prim->index == P_prim_is && pn->rvals.n >= 4) {
@@ -2993,6 +3237,7 @@ static void write_c_pnode(FILE *fp, FA *fa, Fun *f, PNode *n, Vec<PNode *> &done
         fprintf(fp, " L%d:;\n", n->code->label[0]->id);
         break;
       case Code_MOVE: {
+        if (c_taken_exc_reloads.set_in(n)) break;  // issues/218: the checked subscript did it
         CBackendEmitter emitter(fp, fa, f);
         emitter.emit_move(n);
         break;
@@ -3062,6 +3307,8 @@ static void write_c_pnode(FILE *fp, FA *fa, Fun *f, PNode *n, Vec<PNode *> &done
           else
             emit_goto_or_trap(fp, n, n->cfg_succ[0], n->code->label[0]->id);
           fprintf(fp, "  } else {\n");
+          // issues/218: a checked subscript's out-of-range arm lands here.
+          if (c_direct_exc_ifs.set_in(n)) fprintf(fp, " Lx%d:;\n", n->code->label[1]->id);
           do_phy_nodes(fp, n, 1);
           do_phi_nodes(fp, n, 1);
           if (dead1)
@@ -3321,6 +3568,7 @@ static inline bool homogeneous_tuple(Sym *s) {
 static void build_type_strings(FILE *fp, FA *fa, Vec<Var *> &globals) {
 // build builtin map
   cg_name_builtin_types(fa);
+  cg_plan_unset_fields(fa);  // issues/219: before any record is laid out
   // assign functions a C type string
   // Assign each live Fun a cg_string (with /*name*/ annotation, the
   // C-backend convention) and collect their sym->var into globals.
@@ -3423,6 +3671,10 @@ static void build_type_strings(FILE *fp, FA *fa, Vec<Var *> &globals) {
             if (s->has[i]->name) fprintf(fp, " /* %s */;", s->has[i]->name);
             fputs("\n", fp);
           }
+          // issues/219: one "set" bit per field that may be read unset;
+          // clear in the prototype (GC_MALLOC zeroes it), and copied with
+          // it into each instance. Last, so no field moves.
+          if (int w = cg_unset_words(s)) fprintf(fp, "  unsigned long long __pyc_set[%d];\n", w);
           if (s->is_vector) {
             fputs("  ", fp);
             fputs(c_type(s->element), fp);
@@ -3438,6 +3690,24 @@ static void build_type_strings(FILE *fp, FA *fa, Vec<Var *> &globals) {
   // or, for a family ifa/206 step 2 splits, one per concrete type.
   cg_plan_concrete_tags(fa);
   std::set<std::string> emitted_types;
+  // issues/219: the storage whose address marks a None-able field unset,
+  // when some field uses it.
+  {
+    bool any = false;
+    for (Sym *s : allsyms)
+      if (s->type_kind == Type_RECORD)
+        for (int i = 0; i < s->has.n && !any; i++)
+          if (cg_unset_repr(s, i) == CG_UNSET_SENTINEL) any = true;
+    if (any) fputs("static char " CG_UNSET_SENTINEL_NAME "[8] __attribute__((aligned(8)));\n", fp);
+  }
+  // issues/219: the class objects first, so the tags can point at them.
+  for (Sym *s : allsyms)
+    if (s->type_kind == Type_RECORD && !s->is_system_type)
+      if (Sym *c = cg_class_value_of(s)) {
+        std::string cn = cg_class_object_name(c);
+        if (emitted_types.insert(cn).second)
+          fprintf(fp, "_CG_TypeObject %s = { PYC_TAG_OBJECT, \"%s\", &%s };\n", cn.c_str(), c->name, cn.c_str());
+      }
   for (Sym *s : allsyms) {
     if (s->type_kind == Type_RECORD && !s->is_system_type) {
       Vec<Sym *> ms;
@@ -3445,7 +3715,12 @@ static void build_type_strings(FILE *fp, FA *fa, Vec<Var *> &globals) {
       for (Sym *m : ms) {
         std::string tn = cg_tag_name(m);
         if (emitted_types.find(tn) == emitted_types.end()) {
-          fprintf(fp, "_CG_TypeObject %s = { PYC_TAG_OBJECT, \"%s\" };\n", tn.c_str(), m->name);
+          Sym *c = cg_class_value_of(m);
+          if (c)
+            fprintf(fp, "_CG_TypeObject %s = { PYC_TAG_OBJECT, \"%s\", &%s };\n", tn.c_str(), m->name,
+                    cg_class_object_name(c));
+          else
+            fprintf(fp, "_CG_TypeObject %s = { PYC_TAG_OBJECT, \"%s\" };\n", tn.c_str(), m->name);
           emitted_types.insert(tn);
         }
       }
@@ -3484,6 +3759,17 @@ void c_codegen_print_c(FILE *fp, FA *fa, Fun *init) {
       cg_set_string(v, "NULL");
       continue;
     }
+    // issues/219: a class used as a value is its class object's address.
+    // It was the bare class name (undeclared in C), or for the class's own
+    // Var an instance-typed global nothing ever stored to, so every class
+    // value was NULL and `c is A` held for any two classes.
+    if (s->type_kind == Type_RECORD || s->is_meta_type)
+      if (Sym *c = cg_class_value_of(s)) {
+        char ss[300];
+        snprintf(ss, sizeof(ss), "((_CG_any)&%s)", cg_class_object_name(c));
+        cg_set_string(v, dupstr(ss));
+        continue;
+      }
     if (s->imm.const_kind != IF1_NUM_KIND_NONE && s->imm.const_kind != IF1_CONST_KIND_STRING &&
         s->imm.const_kind != IF1_CONST_KIND_BYTES) {
       char ss[100];

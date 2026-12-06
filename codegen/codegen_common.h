@@ -58,6 +58,26 @@ Sym *closure_fun_type(Var *v);
 // named `_CG_type_<name>_<family id>`.
 Sym *cg_tag_family(Sym *t);
 cchar *cg_tag_name(Sym *t);
+// issues/219: a class used as a VALUE (`c = A`, `type(x)`, `x.__class__`)
+// is, at run time, the address of its family's canonical descriptor,
+// `_CG_class_<name>_<family id>`. Every tag descriptor of the family points
+// at it (`_CG_TypeObject::cls`), so `type(x)` of an instance is one load and
+// two clones of one class give the same class value. cg_class_value_of
+// returns the class a meta Sym or class Sym denotes as a value, or null when
+// it is not a user class (builtin classes have no class object yet).
+Sym *cg_class_value_of(Sym *s);
+cchar *cg_class_object_name(Sym *cls);
+// issues/219: how `type(x)` (P_prim_typeof) reads at run time. Returns the
+// class when every member of x's type is one class (the value is that
+// class object); sets *by_tag and returns null when x is a union of tagged
+// user classes (the value is `x->__pyc_tag->cls`); returns null with
+// *by_tag false and a reason in *why when some member has no class object
+// (a builtin type, None), which the caller refuses.
+Sym *cg_typeof_plan(Sym *xtype, bool *by_tag, cchar **why);
+// issues/219: how `c.__name__` (P_prim_class_name) reads: the class when c
+// names a class, or is one class (its name is a constant), else *dynamic when c is a union of
+// user classes (read from the class object); null with a reason otherwise.
+Sym *cg_class_name_plan(Var *c, bool *dynamic, cchar **why);
 // ifa/206 step 2: a class whose clones must be told apart at run time.
 // Clones share their family's tag until a field READ through a union
 // receiver finds two of them disagreeing in layout or representation at the
@@ -514,6 +534,8 @@ class VirtualCGEmitter {
   virtual bool emit_send_index_store(PNode *pn) { return false; }
   virtual bool emit_send_sizeof(PNode *pn) { return false; }
   virtual bool emit_send_primitive(PNode *pn) { return false; }
+  // issues/219: `type(x)`, by cg_typeof_plan.
+  virtual bool emit_send_typeof(PNode *pn) { return false; }
   // ifa/issues/181: called when NO emitter above claimed the prim. Return
   // true only after deliberately handling it (a runtime trap, or a skip
   // whose reason is written down). Declining is a compile error: a prim
@@ -530,6 +552,61 @@ bool cg_unaryop_prim(int idx);
 // Returns true if the SEND operation's lvalue was fully constant-folded
 // by the IF1 optimizer, meaning we shouldn't emit the computation at runtime.
 bool virtual_cg_is_const_folded_send(PNode *pn);
+// issues/218: the exception check's reload of the pending-exception slot
+// (emit_exc_check's MOVE) when it directly follows the raiser primitive
+// `prim` and feeds only that check: the move, its `isinstance(t, None)`
+// and the exc_check IF, in sequence. When the out-of-range arm jumps
+// straight to that IF's propagate arm (cg_raiser_exc_check_if), the
+// in-range arm assigns the move's destination null, so it never loads the
+// slot, and the move is skipped.
+// Null if `prim` is not a raiser or the shape is not exactly that.
+PNode *cg_raiser_exc_reload(PNode *prim);
+// issues/219: unset fields. A field of a user class that the class does not
+// set at construction (Sym::construction_set_fields) and that some checked
+// read (prim_period_checked whose raiser FA applied) reads is TRACKED: the
+// checked read tests whether it is set and calls the raiser when it is not.
+// How "unset" is represented, per field of each record type
+// (cg_unset_repr):
+//   CG_UNSET_NULL      a pointer whose type excludes None: NULL, the zero
+//                      every new object holds. No space, no store-side work.
+//   CG_UNSET_SENTINEL  a pointer whose type includes None, read only by
+//                      checked reads: a unique address (cg_unset_sentinel)
+//                      stamped into the object when it is made (P_prim_new;
+//                      instances are copies of the prototype).
+//   CG_UNSET_BIT       anything else: a bit in the object's `__pyc_set`
+//                      words, set by every store.
+// Planned once per program, before any type is laid out.
+enum { CG_UNSET_NONE = 0, CG_UNSET_BIT, CG_UNSET_NULL, CG_UNSET_SENTINEL };
+void cg_plan_unset_fields(FA *fa);
+// Is field `i` of record type `t` tracked?
+bool cg_unset_field(Sym *t, int i);
+// How field `i` of `t` represents "unset" (CG_UNSET_NONE: not tracked).
+int cg_unset_repr(Sym *t, int i);
+// The number of `__pyc_set` words `t` holds (0: none).
+int cg_unset_words(Sym *t);
+// The name of the sentinel's storage, in both backends' output.
+#define CG_UNSET_SENTINEL_NAME "_CG_unset_sentinel"
+// The raiser a checked read `n` calls, or null when FA proved every
+// receiver sets the field (the read is then a plain one).
+Fun *cg_unset_raiser(Fun *f, PNode *n);
+// CPython's message for reading `field` unset on an instance of `t`.
+cchar *cg_unset_message(Sym *t, cchar *field);
+// The classes a checked read `n` of `field` must test, each with the index
+// of `field` in it: the receiver's types whose field carries a set bit.
+// `*by_tag` is set when the receiver may also be another type, so each test
+// must first compare the object's class tag (cg_has_classtag holds for all
+// of them: they are user classes).
+void cg_unset_arms(PNode *n, cchar *field, Vec<Sym *> &classes, Vec<int> &index, bool *by_tag);
+// issues/218: the exc_check IF that cg_raiser_exc_reload's move feeds.
+// A checked subscript's out-of-range arm jumps straight to this IF's
+// propagate (false) arm, so it never rejoins the in-range path. Null
+// unless the IF is emitted with both arms (not folded, neither arm dead),
+// so the jump has somewhere to land.
+PNode *cg_raiser_exc_check_if(FA *fa, PNode *prim);
+// issues/218: does `f` contain a live exception check at all? With none,
+// nothing in `f` can catch, and a checked subscript's out-of-range arm
+// returns at once (as a raising call with no check after it does, ifa/049).
+bool cg_fun_has_exc_check(Fun *f);
 
 // The unified primitive dispatch loop for SEND operations.
 // Maps `pn->prim->index` to the appropriate `emit_send_*` interface hook.

@@ -84,7 +84,10 @@ static void mark_live_avars(FA *fa) {
       // if a pnode is live, and it is not a function call, it's inputs (rvals)
       // must be live
       Vec<Fun *> *calls = f->calls.get(p);
-      if (p->live && !calls) {
+      // issues/218: a raiser primitive's call is to its raiser, applied with
+      // no arguments; its operands are read by the primitive itself.
+      bool raiser_prim = p->prim && p->prim->raiser;
+      if (p->live && (!calls || raiser_prim)) {
         // issues/022: a `P_prim_await` operand must stay live even
         // when FA has proven the awaited RESULT is a compile-time
         // constant (constant-propagated through the awaited
@@ -132,7 +135,8 @@ static void mark_live_avars(FA *fa) {
             }
           }
         };
-        for (Var *v : p->rvals) if (is_await || !v->constant) {
+        int rv_end = prim_operand_end(p->prim, p->rvals.n);
+        for (int rv_i = 0; rv_i < rv_end; rv_i++) if (Var *v = p->rvals[rv_i]; is_await || !v->constant) {
           form_AVarMapElem(x, v->avars) {
             AVar *av = x->value;
             if (!av->live) mark_live_avar(av);
@@ -249,6 +253,11 @@ static void mark_live_pnodes(FA *fa) {
                     if (x->live || x == f->exit) if (p->dom->is_dominated_by(x->dom)) goto Live;
               break;
             case Code_SEND:
+              // issues/218: a checked index can raise, whatever its result.
+              // issues/219: a checked attribute read whose raiser FA did
+              // not apply (every receiver's class sets the field when it is
+              // constructed) cannot, and is an ordinary read.
+              if (p->prim && p->prim->raiser && f->calls.get(p)) goto Live;
               if (p->prim) {
                 switch (p->prim->index) {  // handle side effects
                   default:
@@ -257,6 +266,18 @@ static void mark_live_pnodes(FA *fa) {
                     for (Var *v : f->rets) if (v->live) goto Live;
                     break;
                   case P_prim_setter: {
+                    // issues/219: a store to a field some receiver may lack
+                    // marks it set, which a checked read tests, whether or
+                    // not the value stored is ever read.
+                    if (p->rvals.n > 3 && p->rvals[3]->sym && p->rvals[1]->avars.n) {
+                      cchar *nm = p->rvals[3]->sym->name;
+                      form_AVarMapElem(x, p->rvals[1]->avars) {
+                        AVar *av = x->value;
+                        if (av && av->out)
+                          for (CreationSet *cs : av->out->sorted)
+                            if (cs_field_may_be_unset(cs, nm)) goto Live;
+                      }
+                    }
                     // tvals can be empty when FA never completed this
                     // send's analysis (programs with type violations
                     // proceed under fruntime_errors); an unanalyzed

@@ -154,4 +154,8 @@ extern Prim *prim_make_seq;
 // Every primitive's name (nullptr-terminated), for a front end that
 // must not reuse one.
 extern const char *const prim_names[];
+// issues/219: the name of a class value. Hand-added at the end, as
+// make_seq was, so no index moves.
+extern Prim *prim_class_name;
+#define P_prim_class_name 62
 #endif

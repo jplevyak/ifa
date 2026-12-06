@@ -131,7 +131,15 @@ class IFACallbacks : public gc {
   virtual Fun *promotion_wrapper(Fun *, Map<MPosition *, Sym *> &substitutions) { return 0; }
   virtual Sym *coerce(Sym *actual, Sym *formal) { return NULL; }
   virtual Fun *coercion_wrapper(Fun *, Map<MPosition *, Sym *> &substitutions) { return 0; }
-  virtual Fun *default_wrapper(Fun *, Vec<MPosition *> &defaults) { return 0; }
+  // `call_site` is null unless has_call_site_default(f): then it is the AST
+  // of the one call this wrapper is built for.
+  virtual Fun *default_wrapper(Fun *, Vec<MPosition *> &defaults, IFAAST *call_site = nullptr) { return 0; }
+  // A default whose value is the CALL SITE's, not the definition's: C++'s
+  // `std::source_location::current()` as a default argument. When this is
+  // true for f, the matcher builds f's default_wrapper / signature_wrapper
+  // once per call site, passing that site's AST, instead of once per call
+  // shape. The values are constants of one type, so this makes no contour.
+  virtual bool has_call_site_default(Fun *) { return false; }
   // A call of a function with a rest formal (`*args`, Fun::rest_pos) or a
   // keyword-dict formal (`**kw`, Fun::kw_pos), made with `npositional`
   // top-level positional actuals (the callee is the first) followed by one
@@ -142,13 +150,20 @@ class IFACallbacks : public gc {
   // actual per formal. The tuple's and the dict's syms are marked
   // Sym::is_rest: the matcher binds such a call directly, so the wrapper's
   // own call does not wrap again. Returns 0 when the call does not bind.
-  virtual Fun *signature_wrapper(Fun *, int npositional, Vec<cchar *> &keywords) { return 0; }
+  virtual Fun *signature_wrapper(Fun *, int npositional, Vec<cchar *> &keywords, IFAAST *call_site = nullptr) {
+    return 0;
+  }
   // issues/189: a call of `f` whose actual at top-level position `star_at`
   // (1-based; the callee is position 1) is a tuple of `arity` elements to
   // be bound like that many positionals. `names` holds each actual's
   // keyword name, or null. Returns a wrapper taking exactly those actuals
   // which calls again with the tuple's elements in its place, or 0.
-  virtual Fun *unpack_wrapper(Fun *, int star_at, int arity, Vec<cchar *> &names) { return 0; }
+  // `call_site` as for default_wrapper: when has_call_site_default(f), the
+  // wrapper is per call site and its forwarding call must carry that site,
+  // or the call it makes would see the wrapper's own location.
+  virtual Fun *unpack_wrapper(Fun *, int star_at, int arity, Vec<cchar *> &names, IFAAST *call_site = nullptr) {
+    return 0;
+  }
   virtual Fun *instantiate_generic(Fun *, Map<Sym *, Sym *> &substitutions) { return 0; }
   virtual bool reanalyze(Vec<ATypeViolation *> &type_violations) { return false; }
   // issues/128 step 2: take back frontend decisions that the CONVERGED
@@ -176,6 +191,13 @@ class IFACallbacks : public gc {
   // Must be conservative: an unrecognized pattern or unresolved call
   // info returns nullptr, never a forced (and possibly wrong) type.
   virtual AType *provably_constant_isinstance(AVar *operand_av, EntrySet *es, PNode *send_pnode) { return nullptr; }
+  // issues/175: does `f` resume a generator body (run it to its next
+  // yield) by a means FA has no edge for -- a runtime call? An exception a
+  // generator body raises leaves through whatever resumed it, not through
+  // the call that created it, so EntrySet::can_raise (compute_es_can_raise)
+  // gives every contour of such an `f` the bit when any generator body can
+  // raise. The default (false) is a frontend with no generators.
+  virtual bool resumes_generator(Fun *f) { return false; }
   // ifa/issues/050 (3b, stage 1): `move_pnode` is a MOVE whose SOURCE is
   // a mutable global cell -- a memory slot whose AVar is shared across
   // the whole program, so FA's own type for it is the flow-insensitive

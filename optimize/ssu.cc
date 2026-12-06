@@ -556,6 +556,27 @@ static int place_phy(Vec<Var *> vrs) {
       PNode *n = w.pop();
       for (Dom *d : n->rdom->front) {
         PNode *y = (PNode *)d->node;
+        // issues/175: a pending-exception check (`exc_check`) splits the
+        // flow only to leave: its exceptional arm skips every later use, so
+        // each one puts the check in its reverse dominance frontier, and a
+        // phy there renamed every live variable at every check -- live
+        // variables x operators (hq2x: twice the nodes, 3x the time of a
+        // pass). A variable DEAD on the exceptional arm (cfg_succ[1], the
+        // false branch emit_exc_check builds) needs no rename there: the
+        // test is on the exception slot, so nothing narrows, and no use on
+        // that arm can read the wrong version. One live there (a handler in
+        // the same function reads it) keeps its phy -- the renamer needs it,
+        // or the arm reads the version the normal arm defines. The check
+        // still counts as a use either way, so a narrowing IF around it
+        // keeps its own phy.
+        if (y->code && y->code->kind == Code_IF && y->code->exc_check && y->cfg_succ.n == 2 &&
+            !maybe_live(y->cfg_succ[1], v)) {
+          if (maybe_live(y, v) && !v->ssu->uses.in(y)) {
+            v->ssu->uses.add(y);
+            w.add(y);
+          }
+          continue;
+        }
         if (!v->ssu->phys.in(y) && maybe_live(y, v)) {
           changed = 1;
           y->phy.add(new_phiphy(y, v, 1));

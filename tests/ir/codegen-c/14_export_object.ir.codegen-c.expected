@@ -1,6 +1,6 @@
 ;; phase: codegen-c
 
-(summary fa_rc=0 clone_rc=0 funs=2 bytes=1255)
+(summary fa_rc=0 clone_rc=0 funs=2 bytes=1328)
 
 ;; c-output (#include line stripped):
 
@@ -31,7 +31,8 @@ struct _CG_s77 {
  Type Objects
 */
 
-_CG_TypeObject _CG_type_Box_77 = { PYC_TAG_OBJECT, "Box" };
+_CG_TypeObject _CG_class_Box_77 = { PYC_TAG_OBJECT, "Box", &_CG_class_Box_77 };
+_CG_TypeObject _CG_type_Box_77 = { PYC_TAG_OBJECT, "Box", &_CG_class_Box_77 };
 
 /*
  Builtin Functions
@@ -43,7 +44,6 @@ _CG_TypeObject _CG_type_Box_77 = { PYC_TAG_OBJECT, "Box" };
 */
 
 _CG_continuation /* gcont 82 */ g0;
-_CG_ps77 /* Box 77 */ g1;
 
 /*
  Functions

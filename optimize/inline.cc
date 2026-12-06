@@ -194,6 +194,16 @@ static Var *first_var(Var *v) {  // does not move through PHI/PHY
   return v;
 }
 
+// issues/218: the raiser operand of a raiser primitive -- its last rval, a
+// function named directly (`__pyc_list_index_error__`). It is not read at
+// run time (codegen calls the send's resolved target), so it moves to the
+// call site unchanged, like a constant.
+static bool is_raiser_rval(PNode *s, Var *v) {
+  if (!s->prim || !s->prim->raiser || !s->rvals.n || s->rvals[s->rvals.n - 1] != v) return false;
+  Sym *fs = first_var(v)->sym;
+  return fs && fs->is_fun;
+}
+
 static Var *new_live_Var(Sym *s) {
   Var *v = new Var(s);
   v->type = s->type;
@@ -340,7 +350,7 @@ static void inline_single_pnode(Fun *f, PNode *p, Fun *fn, PNode *s) {
   // method.  Skipping the inline keeps the call as a real
   // dispatch — slightly slower but correct.
   for (Var *v : s->rvals) {
-    if (inline_rval_constant(v)) continue;
+    if (inline_rval_constant(v) || is_raiser_rval(s, v)) continue;
     Sym *fs = first_var(v)->sym;
     int i = fn->sym->has.index(fs);
     if (i < 0) return;  // not a formal: nothing at the call site to substitute
@@ -365,6 +375,10 @@ static void inline_single_pnode(Fun *f, PNode *p, Fun *fn, PNode *s) {
   for (Var *v : s->rvals) {
     if (Sym *c = inline_rval_constant(v)) {
       p->rvals.add(new_live_Var(c));
+      continue;
+    }
+    if (is_raiser_rval(s, v)) {
+      p->rvals.add(first_var(v));
       continue;
     }
     Sym *fs = first_var(v)->sym;
@@ -657,9 +671,12 @@ static int inline_single_sends(FA *fa) {
       }
       continue;
     }
-    if (p == f->exit || p->code->kind != Code_SEND || !p->prim || f->calls.get(p)) continue;
+    // issues/218: a raiser primitive's call is its raiser, which moves with
+    // the send (inline_single_pnode copies the callee's `calls` entry).
+    if (p == f->exit || p->code->kind != Code_SEND || !p->prim || (f->calls.get(p) && !p->prim->raiser)) continue;
     for (Var *v : p->rvals) {
       Sym *fs = first_var(v)->sym;
+      if (is_raiser_rval(p, v)) continue;
       if (!((fs && (f->sym->has.index(fs) >= 0)) || v->sym->is_constant || v->sym->is_symbol)) goto Lskip;
     }
     // ifa/issues/049: a function that can only raise is not "a function

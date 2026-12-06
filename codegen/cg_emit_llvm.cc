@@ -38,6 +38,7 @@
 #include <string>
 #include <vector>
 
+#include "llvm/IR/MDBuilder.h"
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DerivedTypes.h"
@@ -125,6 +126,9 @@ llvm::StructType *sym_to_llvm_struct(Sym *s) {
       }
       fields.push_back(ft);
     }
+    // issues/219: the "set" words, last (the C backend's `__pyc_set`), at
+    // slot llvm_fld(s, s->has.n).
+    if (int w = cg_unset_words(s)) fields.push_back(llvm::ArrayType::get(llvm::Type::getInt64Ty(*TheContext), w));
     st->setBody(fields, /*isPacked=*/false);
   }
   return st;
@@ -142,13 +146,41 @@ static inline bool llvm_member_exists(Sym *s, int i) { return cg_member_width(s,
 // matters (identity comparison at dispatch sites), so an internal
 // i64 global per class FAMILY suffices (ifa/130 A3: cg_tag_name, one per
 // class and its clones, not one per name); named as the C backend names it.
+//
+// issues/219: a descriptor is `{ i32 tag, ptr name, ptr cls }`, the C
+// backend's _CG_TypeObject, because a class used as a value is the address
+// of its family's class object (cg_class_object_name) and `type(x)` reads
+// `cls` through the instance's tag.
+static llvm::StructType *type_object_struct() {
+  // Looked up in the current context, never cached: one process can build
+  // several modules, each in its own context (ifa-test).
+  if (llvm::StructType *t = llvm::StructType::getTypeByName(*TheContext, "_CG_TypeObject")) return t;
+  llvm::Type *ptr = llvm::PointerType::getUnqual(*TheContext);
+  return llvm::StructType::create(*TheContext, {llvm::Type::getInt32Ty(*TheContext), ptr, ptr}, "_CG_TypeObject");
+}
+
+llvm::Value *materialize_pyc_string(cchar *raw, int len);
+
+static llvm::GlobalVariable *type_object_global(cchar *name, cchar *pyname, llvm::GlobalVariable *cls) {
+  if (llvm::GlobalVariable *gv = TheModule->getNamedGlobal(name)) return gv;
+  llvm::StructType *st = type_object_struct();
+  llvm::GlobalVariable *gv = new llvm::GlobalVariable(*TheModule, st, /*isConstant=*/false,
+                                                      llvm::GlobalValue::InternalLinkage, nullptr, name);
+  // The name as a pyc string, so `__name__` of a class value is one load.
+  llvm::Constant *nm = llvm::cast<llvm::Constant>(materialize_pyc_string(pyname ? pyname : "?", -1));
+  gv->setInitializer(llvm::ConstantStruct::get(
+      st, {llvm::ConstantInt::get(llvm::Type::getInt32Ty(*TheContext), 0), nm, cls ? (llvm::Constant *)cls : gv}));
+  return gv;
+}
+
+static llvm::GlobalVariable *get_class_object_global(Sym *cls) {
+  return type_object_global(cg_class_object_name(cls), cls->name, nullptr);
+}
+
 static llvm::GlobalVariable *get_classtag_global(Sym *cls) {
-  char buf[300];
-  snprintf(buf, sizeof(buf), "%s", cg_tag_name(cls));
-  if (llvm::GlobalVariable *gv = TheModule->getNamedGlobal(buf)) return gv;
-  llvm::Type *i64 = llvm::Type::getInt64Ty(*TheContext);
-  return new llvm::GlobalVariable(*TheModule, i64, /*isConstant=*/false, llvm::GlobalValue::InternalLinkage,
-                                  llvm::ConstantInt::get(i64, 0), buf);
+  Sym *c = cg_class_value_of(cls);
+  return type_object_global(cg_tag_name(cls), cls && cls->name ? cls->name : "?",
+                            c ? get_class_object_global(c) : nullptr);
 }
 
 llvm::Type *sym_to_llvm_type(Sym *s) {
@@ -474,13 +506,18 @@ void declare_globals(FA *fa) {
     llvm::Type *t = sym_to_llvm_type(v->type);
     if (!t) continue;
     cchar *name = cg_get_string(v);
-    std::string final_name;
+    // A program variable's name is not a C identifier's: `g.` keeps it out
+    // of the namespace the runtime and libm externs live in. A global named
+    // `sqrt` (`from math import sqrt`) used to take `@sqrt`, and LLVM then
+    // renamed the libm extern declared after it to `@sqrt.4`, which does not
+    // link; getOrInsertFunction("abort") would have returned the variable.
+    std::string final_name = "g.";
     if (name && name[0]) {
-      final_name = name;
+      final_name += name;
     } else if (s->name && s->name[0] && strchr(s->name, ' ') == nullptr) {
-      final_name = s->name;
+      final_name += s->name;
     } else {
-      final_name = "g" + std::to_string(v->id);
+      final_name += std::to_string(v->id);
     }
     // The same global Sym reached through another Var: same slot.
     auto existing = sym_global.find(s);
@@ -573,6 +610,22 @@ static Sym *fun_sym_for_var(Var *v);
 
 llvm::Value *value_for_var(EmitCtx &ctx, Var *v) {
   if (!v) return nullptr;
+  // A Var typed by ONE function holds that function (see the ifa/210 rule
+  // below), whatever slot it has. Asked first, because a phi target's slot
+  // is filled by the moves into it, and a move from a formal typed by a
+  // function -- left out of the signature -- stored nothing: after
+  // list.__setitem__'s bounds check (issues/179) renamed `value`, the list
+  // stored null for `d = {"a": f}`, and the call through it trapped.
+  if (v->type && v->type->is_fun)
+    if (Sym *fs = fun_sym_for_var(v))
+      if (fs->fun) return fun_identity_token(fs);
+  // issues/219: a class used as a value is its class object's address,
+  // whether the Var names the class or FA folded it to one.
+  if (v->sym && (v->sym->type_kind == Type_RECORD || v->sym->is_meta_type))
+    if (Sym *c = cg_class_value_of(v->sym)) return get_class_object_global(c);
+  if (Sym *k = get_constant(v))
+    if (k->is_meta_type)
+      if (Sym *c = cg_class_value_of(k)) return get_class_object_global(c);
   // Phi-target Var: load from its alloca slot every time
   // (each read sees the current store, which lets loops
   // re-read updated state).
@@ -839,6 +892,10 @@ void ensure_coro_suspend_destroy_bbs(EmitCtx &ctx) {
 }
 
 // -------------------------------------------------------------
+// issues/219 (defined below, with the checked subscript's guard).
+static llvm::Value *llvm_unset_word(llvm::StructType *st, Sym *s, llvm::Value *obj, int i);
+static void emit_unset_guard(EmitCtx &ctx, PNode *pn, llvm::Value *obj, cchar *field);
+
 // P_prim_period: struct field getter and closure construction.
 //
 // Two sub-shapes:
@@ -926,6 +983,7 @@ bool emit_send_period(EmitCtx &ctx, PNode *pn) {
       llvm::Value *obj = value_for_var(ctx, pn->rvals.v[1]);
       llvm::Type *dst_ty = sym_to_llvm_type(dst_var->type);
       if (!obj || !dst_ty || dst_ty->isVoidTy()) return false;
+      emit_unset_guard(ctx, pn, obj, symbol);  // issues/219
       llvm::Type *ptr_ty = llvm::PointerType::getUnqual(*TheContext);
       llvm::Function *cur_fn = Builder->GetInsertBlock()->getParent();
       llvm::BasicBlock *merge_bb = llvm::BasicBlock::Create(*TheContext, "uread.merge", cur_fn);
@@ -1024,6 +1082,7 @@ bool emit_send_period(EmitCtx &ctx, PNode *pn) {
   if (!obj) {
     return false;
   }
+  emit_unset_guard(ctx, pn, obj, symbol);  // issues/219
   llvm::Value *gep =
       Builder->CreateStructGEP(obj_struct, obj, slot_idx);
   llvm::Type *field_ty = obj_struct->getElementType(slot_idx);
@@ -1088,7 +1147,10 @@ bool emit_send_setter(EmitCtx &ctx, PNode *pn) {
   bool obj_live = pn->rvals.v[1] && pn->rvals.v[1]->live;
   bool field_live = obj_live && cg_field_live(obj_sym, field_idx);
   bool res_live = pn->lvals.n > 0 && pn->lvals.v[0] && pn->lvals.v[0]->live;
-  if (!field_live && !res_live) return true;
+  // issues/219: the set bit is written even when the value is not (a
+  // constant, a field nothing reads): a checked read still tests it.
+  bool set_bit = obj_live && cg_unset_repr(obj_sym, field_idx) == CG_UNSET_BIT;
+  if (!field_live && !res_live && !set_bit) return true;
 
   cg_note_field_access(ctx.fn, pn->rvals.v[1], obj_sym, field_idx);  // ifa/200 A1, as at the read
 
@@ -1097,10 +1159,11 @@ bool emit_send_setter(EmitCtx &ctx, PNode *pn) {
   if (field_live && (!obj_struct || slot_idx >= (int)obj_struct->getNumElements()))
     return false;
 
-  llvm::Value *obj = field_live ? value_for_var(ctx, pn->rvals.v[1]) : nullptr;
+  if (set_bit && (!obj_struct || llvm_fld(obj_sym, obj_sym->has.n) >= (int)obj_struct->getNumElements())) return false;
+  llvm::Value *obj = field_live || set_bit ? value_for_var(ctx, pn->rvals.v[1]) : nullptr;
   llvm::Value *val = value_for_var(ctx, pn->rvals.v[4]);
-  if (field_live && (!obj || !val)) return false;
-  if (!field_live && !val) return false;
+  if ((field_live || set_bit) && !obj) return false;
+  if (!val && (field_live || res_live)) return false;
 
   if (field_live) {
     llvm::Value *gep =
@@ -1116,6 +1179,13 @@ bool emit_send_setter(EmitCtx &ctx, PNode *pn) {
       }
     }
     Builder->CreateStore(val, gep);
+  }
+  // issues/219: the field is set from now on.
+  if (set_bit) {
+    llvm::Value *wp = llvm_unset_word(obj_struct, obj_sym, obj, field_idx);
+    llvm::Type *i64 = llvm::Type::getInt64Ty(*TheContext);
+    llvm::Value *w = Builder->CreateLoad(i64, wp, "set_word");
+    Builder->CreateStore(Builder->CreateOr(w, llvm::ConstantInt::get(i64, 1ull << (field_idx % 64))), wp);
   }
   // Chained-assignment forward into lvals[0].
   if (res_live) {
@@ -1686,6 +1756,213 @@ static llvm::Value *vector_data_ptr(Sym *t, llvm::Value *obj) {
   uint64_t sz = TheModule->getDataLayout().getTypeAllocSize(st);
   return Builder->CreateConstGEP1_64(llvm::Type::getInt8Ty(*TheContext), obj, sz, "vdata");
 }
+// issues/218: a checked list index (index_object_checked /
+// set_index_object_checked). Branches on `idx` outside [-len, len): the
+// out-of-range arm calls the raiser FA resolved for the send (leaving the
+// IndexError pending for the exception check after the subscript) and
+// jumps to `*join`; the in-range arm is left as the insert point. Returns
+// false, emitting nothing, for an unchecked send.
+// Where the out-of-range arm goes after the raiser, as cg.cc's
+// c_oob_begin: never back into the in-range path (a call that may write
+// any memory, rejoining it, cost score4 and timsort 11 % each).
+// - DIRECT: the exception check that follows (cg_raiser_exc_check_if).
+//   The arm branches to that IF's false edge block, which the guard
+//   creates and emit_block_terminator then uses; the in-range arm gives
+//   the reload's destination null, and the reload move is skipped by
+//   emit_pnode's Code_MOVE.
+// - RETURN: the function has no exception check, so nothing in it can
+//   catch: return at once (ifa/049).
+// - otherwise: branch to `*join`, where the caller merges a zero.
+static Vec<PNode *> llvm_taken_exc_reloads;
+static Map<PNode *, llvm::BasicBlock *> llvm_direct_exc_edge;
+
+static bool emit_list_bounds_guard(EmitCtx &ctx, PNode *pn, llvm::Value *obj, llvm::Value *idx64,
+                                   llvm::BasicBlock **oob_bb, llvm::BasicBlock **join, int64_t static_len = -1) {
+  if (!pn->prim || !pn->prim->raiser) return false;
+  Vec<Fun *> *c = ctx.fn ? ctx.fn->calls.get(pn) : nullptr;
+  llvm::Function *rf = (c && c->n == 1 && c->v[0] && c->v[0]->cg_string)
+                           ? TheModule->getFunction(c->v[0]->cg_string) : nullptr;
+  if (!rf || rf->arg_size() != 0) {
+    codegen_fail(pn, "a checked index whose raiser did not resolve to one function");
+    return false;
+  }
+  llvm::Type *i8 = llvm::Type::getInt8Ty(*TheContext);
+  llvm::Type *i32 = llvm::Type::getInt32Ty(*TheContext);
+  llvm::Type *i64 = llvm::Type::getInt64Ty(*TheContext);
+  llvm::Value *len;
+  if (static_len >= 0)  // a fixed-length list literal (a RECORD): its field count
+    len = llvm::ConstantInt::get(i64, static_len);
+  else {
+    llvm::Value *len_addr = Builder->CreateGEP(i8, obj, llvm::ConstantInt::get(i64, -12), "len_addr");
+    len = Builder->CreateZExt(Builder->CreateLoad(i32, len_addr, "len32"), i64, "list_len");
+  }
+  llvm::Value *is_neg = Builder->CreateICmpSLT(idx64, llvm::ConstantInt::get(i64, 0), "idx_neg");
+  llvm::Value *normed = Builder->CreateSelect(is_neg, Builder->CreateAdd(idx64, len), idx64, "idx_chk");
+  llvm::Value *oob = Builder->CreateICmpUGE(normed, len, "idx_oob");
+  llvm::Function *fn = Builder->GetInsertBlock()->getParent();
+  *oob_bb = llvm::BasicBlock::Create(*TheContext, "idx.oob", fn);
+  llvm::BasicBlock *ok_bb = llvm::BasicBlock::Create(*TheContext, "idx.ok", fn);
+  *join = llvm::BasicBlock::Create(*TheContext, "idx.join", fn);
+  llvm::MDBuilder mdb(*TheContext);
+  Builder->CreateCondBr(oob, *oob_bb, ok_bb, mdb.createBranchWeights(1, 1 << 20));
+  Builder->SetInsertPoint(*oob_bb);
+  Builder->CreateCall(rf, {});
+  if (PNode *iff = cg_raiser_exc_check_if(ctx.fa, pn)) {
+    PNode *m = cg_raiser_exc_reload(pn);
+    llvm::BasicBlock *edge = llvm_direct_exc_edge.get(iff);
+    if (!edge) {
+      edge = llvm::BasicBlock::Create(*TheContext, "f_edge.exc", fn);
+      llvm_direct_exc_edge.put(iff, edge);
+    }
+    Builder->CreateBr(edge);
+    (*join)->eraseFromParent();
+    *join = nullptr;
+    *oob_bb = nullptr;
+    llvm_taken_exc_reloads.set_add(m);
+    Builder->SetInsertPoint(ok_bb);
+    llvm::Type *ty = sym_to_llvm_type(m->rvals[0]->type);
+    if (!ty) ty = llvm::PointerType::getUnqual(*TheContext);
+    put_result(ctx, m->lvals[0], llvm::Constant::getNullValue(ty));
+    return true;
+  }
+  if (!cg_raiser_exc_reload(pn) && ctx.fn && !cg_fun_has_exc_check(ctx.fn) && !ctx.fn->sym->is_async &&
+      !ctx.fn->sym->is_generator) {
+    llvm::Type *ret_ty = ctx.llvm_fn->getReturnType();
+    if (ret_ty->isVoidTy())
+      Builder->CreateRetVoid();
+    else
+      Builder->CreateRet(llvm::Constant::getNullValue(ret_ty));
+    (*join)->eraseFromParent();
+    *join = nullptr;
+    *oob_bb = nullptr;
+    Builder->SetInsertPoint(ok_bb);
+    return true;
+  }
+  *oob_bb = Builder->GetInsertBlock();
+  Builder->CreateBr(*join);
+  Builder->SetInsertPoint(ok_bb);
+  return true;
+}
+
+// issues/219: the storage whose address marks a None-able field unset
+// (CG_UNSET_SENTINEL), one per module.
+static llvm::Constant *llvm_unset_sentinel() {
+  if (llvm::GlobalVariable *g = TheModule->getGlobalVariable(CG_UNSET_SENTINEL_NAME, true)) return g;
+  llvm::Type *ty = llvm::ArrayType::get(llvm::Type::getInt8Ty(*TheContext), 8);
+  auto *g = new llvm::GlobalVariable(*TheModule, ty, false, llvm::GlobalValue::InternalLinkage,
+                                     llvm::Constant::getNullValue(ty), CG_UNSET_SENTINEL_NAME);
+  g->setAlignment(llvm::Align(8));
+  return g;
+}
+
+// issues/219: a new object's None-able fields that its class may leave
+// unset start as the sentinel (CG_UNSET_SENTINEL).
+static void llvm_unset_stamp(Sym *t, llvm::StructType *st, llvm::Value *obj) {
+  if (!t || !st || t->type_kind != Type_RECORD) return;
+  for (int i = 0; i < t->has.n; i++)
+    if (t->has[i]->type && cg_unset_repr(t, i) == CG_UNSET_SENTINEL)  // a field with no type has no storage
+      Builder->CreateStore(llvm_unset_sentinel(), Builder->CreateStructGEP(st, obj, llvm_fld(t, i)));
+}
+
+// issues/219: the address of the `__pyc_set` word holding field `i`'s bit.
+static llvm::Value *llvm_unset_word(llvm::StructType *st, Sym *s, llvm::Value *obj, int i) {
+  llvm::Value *words = Builder->CreateStructGEP(st, obj, llvm_fld(s, s->has.n), "set_words");
+  llvm::Type *wty = st->getElementType(llvm_fld(s, s->has.n));
+  return Builder->CreateConstInBoundsGEP2_32(wty, words, 0, i / 64, "set_word_addr");
+}
+
+// issues/219: before a checked read of `field`, test the field's set bit in
+// each class of the receiver that may lack it (by the class tag when the
+// receiver may be of several). Clear, the arm calls the raiser with
+// CPython's message and leaves as a checked subscript's out-of-range arm
+// does (emit_list_bounds_guard): to the exception check that follows, or by
+// returning when the function has none; otherwise it rejoins, reading the
+// zero the field holds. Emits nothing when the read cannot find it unset.
+static void emit_unset_guard(EmitCtx &ctx, PNode *pn, llvm::Value *obj, cchar *field) {
+  Fun *rfun = ctx.fn ? cg_unset_raiser(ctx.fn, pn) : nullptr;
+  if (!rfun) return;
+  Vec<Sym *> cls;
+  Vec<int> idx;
+  bool by_tag = false;
+  cg_unset_arms(pn, field, cls, idx, &by_tag);
+  if (!cls.n) return;
+  llvm::Function *rf = rfun->cg_string ? TheModule->getFunction(rfun->cg_string) : nullptr;
+  if (!rf || rf->arg_size() != 1) {
+    codegen_fail(pn, "a checked attribute read whose raiser did not resolve to one function (issues/219)");
+    return;
+  }
+  llvm::Type *i64 = llvm::Type::getInt64Ty(*TheContext);
+  llvm::Type *ptr_ty = llvm::PointerType::getUnqual(*TheContext);
+  llvm::Function *fn = Builder->GetInsertBlock()->getParent();
+  llvm::BasicBlock *unset_bb = llvm::BasicBlock::Create(*TheContext, "attr.unset", fn);
+  llvm::BasicBlock *ok_bb = llvm::BasicBlock::Create(*TheContext, "attr.set", fn);
+  llvm::MDBuilder mdb(*TheContext);
+  llvm::Value *tag = by_tag ? Builder->CreateLoad(ptr_ty, obj, "classtag") : nullptr;
+  std::vector<std::pair<llvm::Value *, llvm::BasicBlock *>> msgs;
+  for (int k = 0; k < cls.n; k++) {
+    llvm::BasicBlock *next_bb = k + 1 < cls.n ? llvm::BasicBlock::Create(*TheContext, "attr.next", fn) : ok_bb;
+    if (by_tag) {
+      llvm::BasicBlock *hit_bb = llvm::BasicBlock::Create(*TheContext, "attr.class", fn);
+      Builder->CreateCondBr(Builder->CreateICmpEQ(tag, get_classtag_global(cls[k]), "tagcmp"), hit_bb, next_bb);
+      Builder->SetInsertPoint(hit_bb);
+    }
+    llvm::StructType *st = sym_to_llvm_struct(cls[k]);
+    llvm::Value *unset = nullptr;
+    int repr = cg_unset_repr(cls[k], idx[k]);
+    if (repr == CG_UNSET_NULL || repr == CG_UNSET_SENTINEL) {
+      int si = llvm_fld(cls[k], idx[k]);
+      llvm::Value *fv = Builder->CreateLoad(ptr_ty, Builder->CreateStructGEP(st, obj, si), "field");
+      llvm::Value *mark = repr == CG_UNSET_NULL ? (llvm::Value *)llvm::ConstantPointerNull::get(llvm::PointerType::getUnqual(*TheContext))
+                                                : llvm_unset_sentinel();
+      unset = Builder->CreateICmpEQ(fv, mark, "unset");
+    } else {
+      llvm::Value *w = Builder->CreateLoad(i64, llvm_unset_word(st, cls[k], obj, idx[k]), "set_word");
+      llvm::Value *bit = Builder->CreateAnd(w, llvm::ConstantInt::get(i64, 1ull << (idx[k] % 64)));
+      unset = Builder->CreateICmpEQ(bit, llvm::ConstantInt::get(i64, 0), "unset");
+    }
+    msgs.push_back({materialize_pyc_string(cg_unset_message(cls[k], field), -1), Builder->GetInsertBlock()});
+    Builder->CreateCondBr(unset, unset_bb, by_tag ? next_bb : ok_bb, mdb.createBranchWeights(1, 1 << 20));
+    if (k + 1 < cls.n) Builder->SetInsertPoint(next_bb);
+    if (!by_tag) break;
+  }
+  Builder->SetInsertPoint(unset_bb);
+  llvm::PHINode *msg = Builder->CreatePHI(ptr_ty, (unsigned)msgs.size(), "attr_msg");
+  for (auto &m : msgs) msg->addIncoming(m.first, m.second);
+  Builder->CreateCall(rf, {msg});
+  if (PNode *iff = cg_raiser_exc_check_if(ctx.fa, pn)) {
+    PNode *m = cg_raiser_exc_reload(pn);
+    llvm::BasicBlock *edge = llvm_direct_exc_edge.get(iff);
+    if (!edge) {
+      edge = llvm::BasicBlock::Create(*TheContext, "f_edge.exc", fn);
+      llvm_direct_exc_edge.put(iff, edge);
+    }
+    Builder->CreateBr(edge);
+    llvm_taken_exc_reloads.set_add(m);
+    Builder->SetInsertPoint(ok_bb);
+    llvm::Type *ty = sym_to_llvm_type(m->rvals[0]->type);
+    if (!ty) ty = ptr_ty;
+    put_result(ctx, m->lvals[0], llvm::Constant::getNullValue(ty));
+    return;
+  }
+  if (!cg_raiser_exc_reload(pn) && !cg_fun_has_exc_check(ctx.fn) && !ctx.fn->sym->is_async &&
+      !ctx.fn->sym->is_generator) {
+    llvm::Type *ret_ty = ctx.llvm_fn->getReturnType();
+    if (ret_ty->isVoidTy())
+      Builder->CreateRetVoid();
+    else
+      Builder->CreateRet(llvm::Constant::getNullValue(ret_ty));
+  } else
+    Builder->CreateBr(ok_bb);
+  Builder->SetInsertPoint(ok_bb);
+}
+
+// Ends the in-range arm at `join`, if the out-of-range arm rejoins.
+static void bounds_guard_join(llvm::BasicBlock *join) {
+  if (!join) return;
+  Builder->CreateBr(join);
+  Builder->SetInsertPoint(join);
+}
+
 bool emit_send_index_load(EmitCtx &ctx, PNode *pn) {
   if (!pn || !pn->prim || pn->prim->index != P_prim_index_object)
     return false;
@@ -1796,6 +2073,8 @@ bool emit_send_index_load(EmitCtx &ctx, PNode *pn) {
 
   // List (not vector, not RECORD): GEP through _CG_list_ptr(obj)
   if (t && !t->is_vector && t->type_kind != Type_RECORD) {
+    llvm::BasicBlock *oob_bb = nullptr, *join = nullptr;
+    bool checked = emit_list_bounds_guard(ctx, pn, obj, idx, &oob_bb, &join);
     llvm::Value *data = load_list_data_ptr(obj);
     llvm::Value *idx_normed = emit_norm_idx(obj, idx, /*is_string=*/false);
     // ifa/200 A6: the element's storage type is the LIST's element type
@@ -1806,7 +2085,17 @@ bool emit_send_index_load(EmitCtx &ctx, PNode *pn) {
     llvm::Value *gep = Builder->CreateGEP(store_ty, data, idx_normed);
     llvm::Value *loaded = Builder->CreateLoad(
         store_ty, gep, cg_get_string(dst_v) ? cg_get_string(dst_v) : "");
-    put_result(ctx, dst_v, slot_store_cast(loaded, elem_ty));
+    llvm::Value *res = slot_store_cast(loaded, elem_ty);
+    if (checked && join) {
+      // Out of range, the destination is the element type's zero.
+      llvm::BasicBlock *ok_end = Builder->GetInsertBlock();
+      bounds_guard_join(join);
+      llvm::PHINode *phi = Builder->CreatePHI(res->getType(), 2, "idx.val");
+      phi->addIncoming(llvm::Constant::getNullValue(res->getType()), oob_bb);
+      phi->addIncoming(res, ok_end);
+      res = phi;
+    }
+    put_result(ctx, dst_v, res);
     return true;
   }
 
@@ -1818,11 +2107,26 @@ bool emit_send_index_load(EmitCtx &ctx, PNode *pn) {
   // field (`self.length`), not generically discoverable here, so
   // it's excluded (still-open gap, issues/025).
   llvm::Value *idx_use = idx;
+  // issues/218: a checked read of a fixed-length list literal.
+  llvm::BasicBlock *rec_oob = nullptr, *rec_join = nullptr;
+  bool rec_checked = t && !t->is_vector && t->type_kind == Type_RECORD &&
+                     emit_list_bounds_guard(ctx, pn, obj, idx, &rec_oob, &rec_join, t->has.n);
+  auto rec_result = [&](llvm::Value *res) {
+    if (rec_checked && rec_join) {
+      llvm::BasicBlock *ok_end = Builder->GetInsertBlock();
+      bounds_guard_join(rec_join);
+      llvm::PHINode *phi = Builder->CreatePHI(res->getType(), 2, "idx.val");
+      phi->addIncoming(llvm::Constant::getNullValue(res->getType()), rec_oob);
+      phi->addIncoming(res, ok_end);
+      res = phi;
+    }
+    put_result(ctx, dst_v, res);
+  };
   if (t && !t->is_vector) idx_use = emit_norm_idx_const_len(idx, t->has.n);
   llvm::Type *field_ty = nullptr;
   if (llvm::Value *fgep = record_field_gep(t, obj, idx_use, &field_ty)) {
     llvm::Value *loaded = coerce_slot_value(Builder->CreateLoad(field_ty, fgep), elem_ty);
-    put_result(ctx, dst_v, loaded);
+    rec_result(loaded);
     return true;
   }
   if (t && t->is_vector) {
@@ -1835,7 +2139,7 @@ bool emit_send_index_load(EmitCtx &ctx, PNode *pn) {
   llvm::Value *gep = Builder->CreateGEP(elem_ty, obj, idx_use);
   llvm::Value *loaded = Builder->CreateLoad(
       elem_ty, gep, cg_get_string(dst_v) ? cg_get_string(dst_v) : "");
-  put_result(ctx, dst_v, loaded);
+  rec_result(loaded);
   return true;
 }
 
@@ -1890,7 +2194,7 @@ bool emit_send_index_store(EmitCtx &ctx, PNode *pn) {
   llvm::Value *obj = value_for_var(ctx, pn->rvals.v[o]);
   llvm::Value *idx = value_for_var(ctx, pn->rvals.v[o + 1]);
   llvm::Value *val =
-      value_for_var(ctx, pn->rvals.v[pn->rvals.n - 1]);
+      value_for_var(ctx, pn->rvals.v[prim_operand_end(pn->prim, pn->rvals.n) - 1]);  // issues/218
   if (!obj || !idx || !val) return false;
   llvm::Type *elem_ty = val->getType();
   llvm::Type *i64 = llvm::Type::getInt64Ty(*TheContext);
@@ -1905,6 +2209,8 @@ bool emit_send_index_store(EmitCtx &ctx, PNode *pn) {
   // List: GEP through _CG_list_ptr(obj)
   if (t && !t->is_vector && t->type_kind != Type_RECORD &&
       !(sym_string && sym_string->specializers.set_in(t))) {
+    llvm::BasicBlock *oob_bb = nullptr, *join = nullptr;
+    bool checked = emit_list_bounds_guard(ctx, pn, obj, idx, &oob_bb, &join);
     llvm::Value *data = load_list_data_ptr(obj);
     llvm::Value *idx_normed = emit_norm_idx(obj, idx, /*is_string=*/false);
     // ifa/200 A6: store at the LIST's element type, converting the value
@@ -1914,16 +2220,26 @@ bool emit_send_index_store(EmitCtx &ctx, PNode *pn) {
     llvm::Type *store_ty = list_elem_llvm_type(t, elem_ty);
     llvm::Value *gep = Builder->CreateGEP(store_ty, data, idx_normed);
     Builder->CreateStore(slot_store_cast(val, store_ty), gep);
+    if (checked) bounds_guard_join(join);
     return true;
   }
 
   // Vector / RECORD: same normalization (and the same @vector
   // exclusion) as emit_send_index_load's fallback above.
   llvm::Value *idx_use = idx;
+  // issues/218: a checked store into a fixed-length list literal.
+  llvm::BasicBlock *rec_oob = nullptr, *rec_join = nullptr;
+  bool rec_checked = t && !t->is_vector && t->type_kind == Type_RECORD &&
+                     emit_list_bounds_guard(ctx, pn, obj, idx, &rec_oob, &rec_join, t->has.n);
+  auto rec_done = [&]() {
+    if (!rec_checked) return;
+    bounds_guard_join(rec_join);
+  };
   if (t && !t->is_vector) idx_use = emit_norm_idx_const_len(idx, t->has.n);
   llvm::Type *field_ty = nullptr;
   if (llvm::Value *fgep = record_field_gep(t, obj, idx_use, &field_ty)) {
     Builder->CreateStore(coerce_slot_value(val, field_ty), fgep);
+    rec_done();
     return true;
   }
   if (t && t->is_vector) {
@@ -1934,6 +2250,7 @@ bool emit_send_index_store(EmitCtx &ctx, PNode *pn) {
   }
   llvm::Value *gep = Builder->CreateGEP(elem_ty, obj, idx_use);
   Builder->CreateStore(val, gep);
+  rec_done();
   return true;
 }
 
@@ -2180,6 +2497,44 @@ static bool emit_send_strcat(EmitCtx &ctx, PNode *pn) {
 //   - String: i64 at (s - 8)  (_CG_string layout: {i64 len, char data[]})
 //   - List:   i32 at (l - 12) (_CG_list_struct: {u32 total @-16,
 //             u32 len @-12, void* ptr @-8, char data[] @0})
+// issues/219: `type(x)` / `x.__class__` (see cg.cc's c_prim_typeof).
+static bool emit_send_typeof(EmitCtx &ctx, PNode *pn) {
+  if (!pn->prim || (pn->prim->index != P_prim_typeof && pn->prim->index != P_prim_class_name)) return false;
+  int o = (pn->rvals.v[0]->sym == sym_primitive) ? 2 : 1;
+  Var *x = pn->rvals[o];
+  Var *r = pn->lvals.n ? pn->lvals[0] : nullptr;
+  if (!r || !r->live) return true;
+  bool by_tag;
+  cchar *why;
+  if (pn->prim->index == P_prim_class_name) {
+    Sym *c = cg_class_name_plan(x, &by_tag, &why);
+    if (c)
+      put_result(ctx, r, materialize_pyc_string(c->name));
+    else if (by_tag) {
+      llvm::Value *cls = value_for_var(ctx, x);
+      if (!cls) return true;
+      llvm::Type *ptr = llvm::PointerType::getUnqual(*TheContext);
+      llvm::Value *np = Builder->CreateStructGEP(type_object_struct(), cls, 1, "namep");
+      put_result(ctx, r, Builder->CreateLoad(ptr, np, "name"));
+    } else
+      codegen_fail(pn, "__name__ cannot be compiled: %s (issues/219)", why);
+    return true;
+  }
+  Sym *c = cg_typeof_plan(x->type, &by_tag, &why);
+  if (c) {
+    put_result(ctx, r, get_class_object_global(c));
+  } else if (by_tag) {
+    llvm::Value *obj = value_for_var(ctx, x);
+    if (!obj) return true;
+    llvm::Type *ptr = llvm::PointerType::getUnqual(*TheContext);
+    llvm::Value *tag = Builder->CreateLoad(ptr, obj, "classtag");
+    llvm::Value *clsp = Builder->CreateStructGEP(type_object_struct(), tag, 2, "clsp");
+    put_result(ctx, r, Builder->CreateLoad(ptr, clsp, "cls"));
+  } else
+    codegen_fail(pn, "type(x) cannot be compiled: %s (issues/219)", why);
+  return true;
+}
+
 static bool emit_send_len(EmitCtx &ctx, PNode *pn) {
   if (!pn || !pn->prim || pn->prim->index != P_prim_len) return false;
   if (pn->lvals.n < 1) return false;
@@ -2342,6 +2697,9 @@ static bool emit_send_clone(EmitCtx &ctx, PNode *pn) {
     // carried the source's.
     if (cg_tag_is_concrete(dst_var->type))
       Builder->CreateStore(get_classtag_global(dst_var->type), Builder->CreateStructGEP(dst_struct, new_p, 0));
+    // issues/219: the clone copies only the prototype's own layout, which
+    // may not hold these fields at all (cg.cc's c_unset_stamp).
+    if (pn->prim->index == P_prim_clone) llvm_unset_stamp(dst_var->type, dst_struct, new_p);
     // ifa/issues/029/030: populate method-pointer slots for
     // polymorphic dispatch (mirrors cg.cc's P_prim_clone
     // polymorphic method-pointer installation logic).
@@ -2425,6 +2783,7 @@ static bool emit_send_new(EmitCtx &ctx, PNode *pn) {
     llvm::Value *tag_gep = Builder->CreateStructGEP(struct_ty, result, 0);
     Builder->CreateStore(get_classtag_global(t_sym), tag_gep);
   }
+  llvm_unset_stamp(t_sym, struct_ty, result);  // issues/219
   put_result(ctx, dst_var, result);
   return true;
 }
@@ -3345,6 +3704,7 @@ class LLVMEmitter : public VirtualCGEmitter {
   bool emit_send_new(PNode *pn) override { return ::emit_send_new(ctx, pn); }
   bool emit_send_clone(PNode *pn) override { return ::emit_send_clone(ctx, pn); }
   bool emit_send_len(PNode *pn) override { return ::emit_send_len(ctx, pn); }
+  bool emit_send_typeof(PNode *pn) override { return ::emit_send_typeof(ctx, pn); }
   bool emit_send_strcat(PNode *pn) override { return ::emit_send_strcat(ctx, pn); }
   bool emit_send_is(PNode *pn) override { return ::emit_send_is(ctx, pn); }
   bool emit_send_coerce(PNode *pn) override { return ::emit_send_coerce(ctx, pn); }
@@ -4684,7 +5044,24 @@ static llvm::BasicBlock *exc_dead_arm_block(EmitCtx &ctx) {
   return bb;
 }
 
+static void emit_block_terminator_core(EmitCtx &ctx, PNode *closer);
 void emit_block_terminator(EmitCtx &ctx, PNode *closer) {
+  emit_block_terminator_core(ctx, closer);
+  // issues/218: a false edge block a checked subscript branched to, which
+  // the IF did not end up using, must still end. cg_raiser_exc_check_if
+  // only names an IF emitted with both arms, so this should not happen.
+  if (closer && closer->code && closer->code->kind == Code_IF)
+    if (llvm::BasicBlock *bb = llvm_direct_exc_edge.get(closer))
+      if (!bb->getTerminator()) {
+        llvm::IRBuilderBase::InsertPointGuard g(*Builder);
+        Builder->SetInsertPoint(bb);
+        cg_trap_census("llvm", "jump_to_unreachable_block", ctx.fn);
+        Builder->CreateCall(get_intrinsic_decl(llvm::Intrinsic::trap));
+        Builder->CreateUnreachable();
+      }
+}
+
+static void emit_block_terminator_core(EmitCtx &ctx, PNode *closer) {
 
   if (!closer || !closer->code) {
     { cg_trap_census("llvm", "unreachable_terminator", ctx.fn); Builder->CreateUnreachable(); }
@@ -4757,7 +5134,10 @@ void emit_block_terminator(EmitCtx &ctx, PNode *closer) {
       if (t_bb && f_bb) {
         if (cond) {
           llvm::BasicBlock *t_edge = llvm::BasicBlock::Create(*TheContext, "t_edge", ctx.llvm_fn);
-          llvm::BasicBlock *f_edge = llvm::BasicBlock::Create(*TheContext, "f_edge", ctx.llvm_fn);
+          // issues/218: a checked subscript's out-of-range arm already
+          // branches to this IF's false edge block.
+          llvm::BasicBlock *f_edge = llvm_direct_exc_edge.get(closer);
+          if (!f_edge) f_edge = llvm::BasicBlock::Create(*TheContext, "f_edge", ctx.llvm_fn);
           Builder->CreateCondBr(cond, t_edge, f_edge);
           Builder->SetInsertPoint(t_edge);
           emit_phy_moves(ctx, closer, 0);
@@ -5216,6 +5596,7 @@ void emit_pnode(EmitCtx &ctx, PNode *pn, Vec<PNode *> &done) {
       case Code_LABEL:
         break;  // boundary only
       case Code_MOVE:
+        if (llvm_taken_exc_reloads.set_in(pn)) break;  // issues/218: the checked subscript did it
         emit_move(ctx, pn);
         break;
       case Code_SEND:
@@ -5621,6 +6002,7 @@ void emit_fun(EmitCtx &ctx, Fun *f) {
 bool cg_emit_llvm(FA *fa, Fun *main_fun) {
   if (!fa || !TheModule) return false;
   reset_state();
+  cg_plan_unset_fields(fa);  // issues/219: before any record is laid out
 
   // ifa/issues/029/030: creator-Fun -> method-slot registrations,
   // consumed by emit_send_clone (slot stores) and emit_send_call

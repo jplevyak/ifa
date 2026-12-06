@@ -47,6 +47,42 @@
 #include "prim.h"
 #include "var.h"
 
+// issues/218: a raiser variant (prim_index_object_checked, ...) applies its
+// last rval, with no arguments, when the index is out of range. The call is
+// a real edge from this send, so the callee's contour exists, its exception
+// CreationSet exists, and this contour can raise (compute_es_can_raise).
+// The raiser never returns, so nothing it returns joins the result.
+static void apply_prim_raiser(PNode *p, EntrySet *es) {
+  if (!p->prim || !p->prim->raiser) return;
+  Vec<AVar *> args;
+  Vec<cchar *> names;
+  names.add(0);
+  // issues/219: a checked attribute read passes a message: a `str`, never
+  // the operand's constant, which would be folded into the raiser's body.
+  // Codegen passes the real message, which names the receiver's class.
+  if (p->prim->index == P_prim_period && p->rvals.n >= 6) {
+    fill_tvals(es->fun, p, 4);
+    AVar *msg = make_AVar(p->tvals[3], es);
+    update_gen(msg, fa->type_world.string_type);
+    args.add(msg);
+    names.add(0);
+  }
+  AVar *r = make_AVar(p->rvals[p->rvals.n - 1], es);
+  all_applications(p, es, r, args, names, 0, Partial_NEVER);
+}
+
+// issues/219: may an instance in `cs` be read with field `name` unset? The
+// frontend records on a class's prototype which fields every instance holds
+// once construction returns (Sym::construction_set_fields); a class it did
+// not analyse (a library class) has every field set.
+bool cs_field_may_be_unset(CreationSet *cs, cchar *name) {
+  Sym *cls = cs ? cs->sym : nullptr;
+  if (!cls || cls->type_kind != Type_RECORD || !name) return false;
+  Sym *proto = cls->self;
+  if (!proto || proto == cls || !proto->unset_analyzed) return false;
+  return !proto->construction_set_fields.set_in((char *)if1_cannonicalize_string(if1, name));
+}
+
 // `o`: the index of the first real operand -- 2 when the send carries the
 // `primitive` marker symbol, 1 otherwise. Computed by the caller, which
 // already had to know it.
@@ -123,6 +159,7 @@ switch (p->prim->index) {
         prim_make_vector_constraints(p, es);
         break;
       case P_prim_index_object: {
+        apply_prim_raiser(p, es);
         AVar *vec = make_AVar(p->rvals[o], es);
         AVar *index = make_AVar(p->rvals[o + 1], es);
         set_container(result, vec);
@@ -151,6 +188,7 @@ switch (p->prim->index) {
         break;
       }
       case P_prim_set_index_object: {
+        apply_prim_raiser(p, es);
         AVar *vec = make_AVar(p->rvals[o], es);
         AVar *index = make_AVar(p->rvals[o + 1], es);
         AVar *val = make_AVar(p->rvals[o + 2], es);
@@ -195,6 +233,7 @@ switch (p->prim->index) {
         AVar *obj = make_AVar(p->rvals[1], es);
         AVar *selector = make_AVar(p->rvals[3], es);
         Vec<AVar *> methods;
+        bool may_unset = false;  // issues/219: some receiver may lack the field
         set_container(result, obj);
         bool partial = p->code->partial != Partial_NEVER;
         // issues/184: a receiver that is a CLASS VALUE (`cls` in a
@@ -270,6 +309,7 @@ switch (p->prim->index) {
             }
             CreationSet *cs = ocs;
             AVar *iv = cs->var_map.get(symbol);
+            if (p->prim->raiser && !may_unset && cs_field_may_be_unset(cs, symbol)) may_unset = true;
             if (iv) {
               iv->arg_of_send.add(result);
               if (partial) {
@@ -383,6 +423,7 @@ switch (p->prim->index) {
               make_period_closure(result, selector, args);
           }
         }
+        if (may_unset) apply_prim_raiser(p, es);  // issues/219: AttributeError
         break;
       }
       case P_prim_setter: {
@@ -763,6 +804,17 @@ switch (p->prim->index) {
         AType *rtype = fa->type_world.bottom_type;
         for (CreationSet *cs : t->out->sorted) rtype = type_union(rtype, make_abstract_type(cs->sym->meta_type));
         update_gen(result, rtype);
+        break;
+      }
+      // issues/219: the name of a class value. An instance (or anything
+      // else that is not a class) has no `__name__`: CPython's
+      // AttributeError, here a compile-time violation.
+      case P_prim_class_name: {
+        AVar *t = make_AVar(p->rvals[2], es);
+        for (CreationSet *cs : t->out->sorted)
+          if (cs && cs->sym && !cs->sym->is_meta_type)
+            type_violation(ATypeViolation_kind::PRIMITIVE_ARGUMENT, t, make_abstract_type(cs->sym), result);
+        update_gen(result, make_abstract_type(sym_string));
         break;
       }
       case P_prim_typeof_element: {

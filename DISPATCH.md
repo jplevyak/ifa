@@ -433,7 +433,8 @@ language-specific knowledge:
 | `promotion_wrapper(f, subs)` | `Matcher::build` | Wrap a Fun to promote its args. |
 | `coerce(actual, formal)` | `coercion_uses` | Explicit coercion (cast). |
 | `coercion_wrapper(f, subs)` | `Matcher::build` | Wrap a Fun to coerce its args. |
-| `default_wrapper(f, defaults)` | `Matcher::build` | Wrap a Fun to supply default args. |
+| `default_wrapper(f, defaults, call_site)` | `Matcher::build` | Wrap a Fun to supply default args. `call_site` is non-null only when `has_call_site_default(f)`. |
+| `has_call_site_default(f)` | `Matcher::build` | True when a default of `f` takes its value from the CALL SITE (C++'s `std::source_location::current()`; pyc's `__pyc_call_site__`, issues/217). The default and signature wrappers of `f` are then built and cached per call site, with that site's AST, not per call shape. The values are constants of one type, so no contour follows from it. |
 | `instantiate_generic(f, subs)` | `Matcher::build` | Clone a generic Fun with type substitutions. |
 
 The pyc frontend implements `default_wrapper` (in
