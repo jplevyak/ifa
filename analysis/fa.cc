@@ -4002,13 +4002,18 @@ static bool extract_pnode_loc(PNode *p, cchar **out_filename, int *out_line, int
   return false;
 }
 
-static bool extract_contour_user_loc(EntrySet *es, cchar **out_filename, int *out_line, int *out_col, int depth = 0) {
-  if (!es || depth > 10) return false;
+// Depth-first up the callers. Each contour is visited once: without the
+// `seen` set a contour reached along several caller paths was re-walked
+// along each, (callers)^depth, and one diagnostic took minutes (a dict
+// subclass whose read only raises; issues/221).
+static bool extract_contour_user_loc_rec(EntrySet *es, cchar **out_filename, int *out_line, int *out_col, int depth,
+                                         Vec<EntrySet *> &seen) {
+  if (!es || depth > 10 || !seen.set_add(es)) return false;
 
   for (AEdge *e : es->edges) {
     if (!e) continue;
     if (e->pnode && extract_pnode_loc(e->pnode, out_filename, out_line, out_col, depth + 1)) return true;
-    if (e->from && extract_contour_user_loc(e->from, out_filename, out_line, out_col, depth + 1)) return true;
+    if (e->from && extract_contour_user_loc_rec(e->from, out_filename, out_line, out_col, depth + 1, seen)) return true;
   }
 
   if (es->fun) {
@@ -4017,6 +4022,11 @@ static bool extract_contour_user_loc(EntrySet *es, cchar **out_filename, int *ou
   }
 
   return false;
+}
+
+static bool extract_contour_user_loc(EntrySet *es, cchar **out_filename, int *out_line, int *out_col) {
+  Vec<EntrySet *> seen;
+  return extract_contour_user_loc_rec(es, out_filename, out_line, out_col, 0, seen);
 }
 
 // The AVar half of find_violation_user_loc, for a diagnostic that has no

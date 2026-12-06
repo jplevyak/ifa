@@ -30,6 +30,8 @@
 // PolymorphicSlot / cg_new_to_val_map / cg_build_new_to_val_map
 // moved to codegen_common.{h,cc} (shared with the LLVM backend).
 
+cchar *cg_builtin_class_value(Var *v);
+
 static void write_c_fun_proto(FILE *fp, Fun *f, int type = 0) {
   assert(f->rets.n == 1);
   if (f->sym->is_async)
@@ -2235,8 +2237,10 @@ class CBackendEmitter : public VirtualCGEmitter {
     if (pn->prim->index == P_prim_is && pn->rvals.n >= 4) {
       if (pn->lvals.n && cg_get_string(pn->lvals[0])) {
         cchar *lhs = cg_get_string(pn->rvals[2]);
+        if (!lhs) lhs = cg_builtin_class_value(pn->rvals[2]);
         if (!lhs) lhs = cg_get_string(pn->rvals[2]->sym);
         cchar *rhs = cg_get_string(pn->rvals[3]);
+        if (!rhs) rhs = cg_builtin_class_value(pn->rvals[3]);
         if (!rhs) rhs = cg_get_string(pn->rvals[3]->sym);
         // A numeric operand (bool/int/float) is a value, not a pointer:
         // compare it as one. Casting a `_CG_bool` or `_CG_int64` to
@@ -3797,6 +3801,29 @@ static void build_type_strings(FILE *fp, FA *fa, Vec<Var *> &globals) {
       fprintf(fp, "_CG_TUPLE_TO_LIST_FUN(%d, %d);\n", s->id, s->has.n);
   }
 }
+// A builtin class used as a value (`x = list`, `list` folded into a call
+// by FA, an operand of `is`) has no class object (cg_class_value_of), and
+// was printed as its bare name, undeclared in C. Its value is an odd
+// integer per class: never null (a class is truthy), never an object's
+// address, equal only to itself, and writable at any use without a
+// declaration. The Var is the class's meta sym, or the class sym itself
+// (`list` written directly), typed by the meta or by the class.
+cchar *cg_builtin_class_value(Var *v) {
+  Sym *s = unalias_type(v->sym);
+  if (!s || cg_class_value_of(s)) return nullptr;
+  // A numeric type's bare name is also its C typedef, which coercion
+  // writes as a type (`_CG_prim_coerce(int64, x)`); those stay names.
+  Sym *base = s->is_meta_type && s->meta_type ? s->meta_type : s;
+  if (base->num_kind) return nullptr;
+  if (!(s->is_meta_type ||
+        (s->type_kind != Type_NONE && s->meta_type && v->type && (v->type->is_meta_type || v->type == s))))
+    return nullptr;
+  Sym *k = s->is_meta_type && s->meta_type ? s->meta_type : s;
+  char ss[100];
+  snprintf(ss, sizeof(ss), "((_CG_any)(intptr_t)%d)", 2 * k->id + 1);
+  return dupstr(ss);
+}
+
 
 void c_codegen_print_c(FILE *fp, FA *fa, Fun *init) {
   cg_register_print_cgfns();
@@ -3817,6 +3844,10 @@ void c_codegen_print_c(FILE *fp, FA *fa, Fun *init) {
   for (Var *v : globals) if (v->sym->is_fun) cg_set_string(v, cg_get_string(v->sym->fun));
   for (Var *v : globals) {
     Sym *s = unalias_type(v->sym);
+    if (cchar *bc = cg_builtin_class_value(v)) {
+      cg_set_string(v, bc);
+      continue;
+    }
     if (!v->live) continue;
     if (v->sym == sym_nil || v->type == sym_nil_type) {
       cg_set_string(v, "NULL");
