@@ -12963,7 +12963,11 @@ static void remove_unused_closures(Var *v) {
       for (CreationSet *cs : av->out->sorted) if (cs->sym == sym_closure && !cs->closure_used) {
         Vec<CreationSet *> css;
         for (CreationSet *cs : av->out->sorted) {
-          if (cs->sym == sym_closure && !cs->closure_used) continue;
+          if (cs->sym == sym_closure && !cs->closure_used) {
+            if (!av->unused_closures) av->unused_closures = new Vec<CreationSet *>;
+            av->unused_closures->add(cs);  // `sorted`: one each, in order
+            continue;
+          }
           css.add(cs);
         }
         av->out = make_AType(css);

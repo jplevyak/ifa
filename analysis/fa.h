@@ -351,6 +351,10 @@ class AVar : public gc {
   AType *gen;
   AType *in;
   AType *out;
+  // The closures remove_unused_closures() took out of `out` (made, never
+  // applied): gone from the program, kept for a frontend's account of
+  // what the value was (langwb's analysis queries).
+  Vec<CreationSet *> *unused_closures = nullptr;
   AType *restrict;
   AVarRestrictPred restrict_pred;
   Sym *restrict_pred_cls;
