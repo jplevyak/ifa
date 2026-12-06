@@ -1030,10 +1030,11 @@ bool emit_send_period(EmitCtx &ctx, PNode *pn) {
   // find field index by name, GEP + Load.
   Sym *obj_sym = pn->rvals.v[1]->type;
   Var *obj_var = pn->rvals.v[1];
-  if (obj_sym && obj_sym->is_meta_type) {
+  if (obj_sym && (obj_sym->is_meta_type || cg_tuple_instance_proto_var(obj_sym))) {
     // issues/184: a read through a CLASS VALUE reads the class's prototype
-    // global (one class per contour; mirrors cg.cc).
-    Var *pv = cg_meta_proto_var(obj_sym);
+    // global (one class per contour; mirrors cg.cc). issues/220: and so
+    // does one through a NamedTuple instance.
+    Var *pv = obj_sym->is_meta_type ? cg_meta_proto_var(obj_sym) : cg_tuple_instance_proto_var(obj_sym);
     if (!pv || !pv->type) {
       if (!dst_var->live) return true;
       codegen_fail(pn, "the class attribute '%s' has no prototype to read (issues/184)", symbol);
@@ -2835,7 +2836,7 @@ bool emit_send_make(EmitCtx &ctx, PNode *pn) {
   Var *dst_var = pn->lvals.v[0];
   if (!dst_var || !dst_var->type) return false;
 
-  Sym *target = pn->rvals.v[2]->sym;
+  Sym *target = cg_make_kind(pn);  // issues/220: or the class `cls` names
   bool is_tuple = sym_tuple && sym_tuple->specializers.set_in(target);
   bool is_list_or_vec =
       (sym_list && sym_list->specializers.set_in(target)) ||

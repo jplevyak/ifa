@@ -959,6 +959,7 @@ int fa_split_numeric_confluences();  // ifa/issues/156
 void flow_var_permit_pred(AVar *v, AVarRestrictPred pred, Sym *cls = nullptr);
 CreationSet *creation_point(AVar *v, Sym *s, int arity = -1);
 void prim_make_constraints(PNode *p, EntrySet *es);
+bool make_kind_is_value(PNode *p);  // issues/220: `make(cls, ...)` with cls a class value
 void type_violation(ATypeViolation_kind akind, AVar *av, AType *type, AVar *send, Vec<Fun *> *funs = nullptr);
 // Live count of unique (kind, av, send) violation triples currently
 // recorded. Use this — not `type_violations.n`, which is the

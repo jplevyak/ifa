@@ -582,7 +582,7 @@ static int c_prim_make(FILE *fp, FA *fa, Fun *f, PNode *n) {
       // `->eN` stores into something that is no longer a record.
       Sym *lt = n->lvals.v[0]->type;
       Sym *le = lt && lt->element ? lt->element->type : nullptr;
-      if (sym_tuple->specializers.set_in(n->rvals[2]->sym)) {
+      if (sym_tuple->specializers.set_in(cg_make_kind(n))) {
         if (lt && lt->type_kind != Type_RECORD && lt->element) goto Llist;
       Ltuple:
         fputs("  ", fp);
@@ -672,9 +672,9 @@ static int c_prim_make(FILE *fp, FA *fa, Fun *f, PNode *n) {
         }
         // ifa/185: a fixed-arity tuple says so in its header, for the arity
         // dispatch. Not a list that came out record-shaped (`goto Ltuple`).
-        if (sym_tuple->specializers.set_in(n->rvals[2]->sym) && cg_tuple_type_fixed_arity(n->lvals[0]->type))
+        if (sym_tuple->specializers.set_in(cg_make_kind(n)) && cg_tuple_type_fixed_arity(n->lvals[0]->type))
           fprintf(fp, "  _CG_tuple_set_fixed(%s);\n", cg_get_string(n->lvals[0]));
-      } else if (sym_list->specializers.set_in(n->rvals[2]->sym) || n->rvals[2]->sym->is_vector) {
+      } else if (sym_list->specializers.set_in(cg_make_kind(n)) || cg_make_kind(n)->is_vector) {
         if (lt && lt->type_kind == Type_RECORD) goto Ltuple;
         goto Llist;
       } else
@@ -696,7 +696,7 @@ static int c_prim_make(FILE *fp, FA *fa, Fun *f, PNode *n) {
           fprintf(fp, ";\n");
         }
         // ifa/185: a list-layout tuple can still have a static arity.
-        if (sym_tuple->specializers.set_in(n->rvals[2]->sym) && cg_tuple_type_fixed_arity(n->lvals[0]->type))
+        if (sym_tuple->specializers.set_in(cg_make_kind(n)) && cg_tuple_type_fixed_arity(n->lvals[0]->type))
           fprintf(fp, "  _CG_tuple_set_fixed(%s);\n", cg_get_string(n->lvals[0]));
       }
       break;
@@ -770,13 +770,15 @@ static int c_prim_period(FILE *fp, FA *fa, Fun *f, PNode *n) {
                   cg_get_string(arms[k]), rv, arm_slots[k], symbol);
         }
         fputs("  }\n", fp);
-      } else if (obj && obj->is_meta_type) {
+      } else if (obj && (obj->is_meta_type || cg_tuple_instance_proto_var(obj))) {
         // issues/184: a read through a CLASS VALUE (`cls.attr` in a
         // @classmethod or a metamethod) reads the class's prototype, where
         // its attributes live (FA's P_prim_period reads it the same way).
         // Inside a contour the class value is one class -- FA splits a
         // contour per receiver class -- so this is the prototype global.
-        Var *pv = cg_meta_proto_var(obj);
+        // issues/220: so does one through a NamedTuple instance, which
+        // holds only its elements.
+        Var *pv = obj->is_meta_type ? cg_meta_proto_var(obj) : cg_tuple_instance_proto_var(obj);
         Sym *pt = pv ? pv->type : nullptr;
         int slot = -1;
         if (pt)
@@ -785,7 +787,8 @@ static int c_prim_period(FILE *fp, FA *fa, Fun *f, PNode *n) {
         if (slot < 0) {
           if (!cg_get_string(n->lvals[0]) || !n->lvals[0]->live) goto Lgetter_found;
           codegen_fail(n, "the class attribute '%s' is not a field of class '%s' (issues/184)", symbol,
-                       obj->meta_type && obj->meta_type->name ? obj->meta_type->name : "?");
+                       obj->is_meta_type ? (obj->meta_type && obj->meta_type->name ? obj->meta_type->name : "?")
+                                         : (obj->name ? obj->name : "?"));
         }
         if (cg_get_string(n->lvals[0]) && cg_field_live(pt, slot)) {
           cg_note_slot_use(pt, slot, 1);
@@ -3009,7 +3012,14 @@ class CBackendEmitter : public VirtualCGEmitter {
             // keeps the classtag dereferences below null-safe.
             fprintf(fp, "  if (!%s) {\n", recv_str);
             fputs("    ", fp);
-            emit_lhs();
+            // issues/220: the None method may return a pointer (it only
+            // raises: a property read on None) where lhs is scalar (a bool
+            // field of the other arm, a NamedTuple's). C refuses a pointer
+            // cast straight to a narrower scalar: detour through intptr_t.
+            if (lhs && ret_scalar && nil_fn->rets.n && nil_fn->rets[0] && !cg_repr(nil_fn->rets[0]).scalar())
+              fprintf(fp, "%s = (%s)(intptr_t)", lhs, ret_type_str);
+            else
+              emit_lhs();
             fprintf(fp, "%s(", cg_get_string(nil_fn));
             int wrote_one = 0;
             for (MPosition *p : nil_fn->positional_arg_positions) {

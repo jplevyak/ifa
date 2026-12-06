@@ -1918,13 +1918,34 @@ static void make_kind(PNode *p, EntrySet *es, Sym *kind, AVar *container, Vec<Va
 
 
 
+// issues/220: is `make`'s kind a class VALUE (a constructor's `cls`, which
+// a subclass inherits) rather than a type named in place? The value's
+// classes are known only as it flows, so its transfer is re-run with it
+// (add_prim_send_constraints), where a type kind is set up once here.
+bool make_kind_is_value(PNode *p) { return p->rvals.n > 2 && p->rvals[2]->sym->type_kind == Type_NONE; }
+
 void prim_make_constraints(PNode *p, EntrySet *es) {
   AVar *container = make_AVar(p->lvals[0], es);
   Sym *kind = p->rvals[2]->sym;
   int start = 3;
   int l = p->rvals.n - start;
   fill_tvals(es->fun, p, l);
-  make_kind(p, es, kind, container, &p->rvals, 0, start, 0, l);
+  if (!make_kind_is_value(p)) {
+    if (kind->is_meta_type && kind->meta_type) kind = kind->meta_type;  // a class value as a constant
+    make_kind(p, es, kind, container, &p->rvals, 0, start, 0, l);
+    return;
+  }
+  // One instance per class the value may be: a class value is exact (the
+  // meta sym's value CreationSet, make_class_value_type), so `cls` in
+  // X's inherited constructor called as Y(...) makes a Y, as in CPython.
+  AVar *k = make_AVar(p->rvals[2], es);
+  for (CreationSet *cs : k->out->sorted) {
+    Sym *cls = cs->sym->is_meta_type ? cs->sym->meta_type : nullptr;
+    if (cls && cls->type_kind != Type_NONE)
+      make_kind(p, es, cls, container, &p->rvals, 0, start, 0, l);
+    else
+      type_violation(ATypeViolation_kind::PRIMITIVE_ARGUMENT, k, make_AType(cs), container);
+  }
 }
 
 void vector_elems(int rank, PNode *p, AVar *ae, AVar *elem, AVar *container, int n) {

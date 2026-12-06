@@ -66,6 +66,10 @@ cchar *cg_tag_name(Sym *t);
 // returns the class a meta Sym or class Sym denotes as a value, or null when
 // it is not a user class (builtin classes have no class object yet).
 Sym *cg_class_value_of(Sym *s);
+// issues/220: the kind a `make` builds. A type named in place, or, when the
+// operand is a class value (a constructor's `cls`), that class: each
+// contour sees one class, the analysis having split it per argument type.
+Sym *cg_make_kind(PNode *n);
 cchar *cg_class_object_name(Sym *cls);
 // issues/219: how `type(x)` (P_prim_typeof) reads at run time. Returns the
 // class when every member of x's type is one class (the value is that
@@ -133,6 +137,7 @@ Sym *resolve_union_receiver(Sym *obj, cchar *symbol);
 // issues/184: the prototype global of the class a class value (a receiver
 // typed by a META type) names -- where `cls.attr` is read -- or null.
 Var *cg_meta_proto_var(Sym *meta);
+Var *cg_tuple_instance_proto_var(Sym *obj);  // issues/220: a NamedTuple instance's class
 void cg_note_slot_use(Sym *t, int i, int is_read);
 
 // ifa/200 A3: how a Code_IF is emitted, decided once for both backends.

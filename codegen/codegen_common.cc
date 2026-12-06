@@ -252,6 +252,20 @@ Sym *cg_class_value_of(Sym *s) {
   return f;
 }
 
+Sym *cg_make_kind(PNode *n) {
+  Sym *k = n->rvals[2]->sym;
+  if (k->is_meta_type && k->meta_type) return k->meta_type;  // the value, propagated as a constant
+  if (k->type_kind != Type_NONE) return k;
+  Sym *t = n->rvals[2]->type;
+  if (t && t->type_kind == Type_SUM)
+    for (Sym *m : t->has)
+      if (m && m->is_meta_type) {
+        t = m;
+        break;
+      }
+  return t && t->is_meta_type && t->meta_type ? t->meta_type : k;
+}
+
 cchar *cg_class_object_name(Sym *cls) {
   Sym *f = cg_tag_family(cls);
   char buf[256];
@@ -3545,6 +3559,16 @@ Var *cg_meta_proto_var(Sym *meta) {
   if (!meta || !meta->is_meta_type) return nullptr;
   Sym *cls = meta->meta_type;
   if (!cls || cls == meta || !cls->self || cls->self == cls) return nullptr;
+  return cls->self->var;
+}
+
+// issues/220: a tuple instance of a class (a NamedTuple) holds only its
+// elements; a class attribute read through it (`p._fields`) reads the
+// class's prototype, as FA's P_prim_period does.
+Var *cg_tuple_instance_proto_var(Sym *obj) {
+  if (!obj || obj->is_meta_type || !obj->creators.n || !is_tuple_instance_cs(obj->creators[0])) return nullptr;
+  Sym *cls = obj->creators[0]->sym;
+  if (!cls || cls == sym_tuple || !cls->self || cls->self == cls) return nullptr;
   return cls->self->var;
 }
 

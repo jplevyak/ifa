@@ -220,6 +220,10 @@ switch (p->prim->index) {
       case P_prim_vector:
         prim_make_vector_constraints(p, es);
         break;
+      case P_prim_make:
+        // issues/220: a kind that is a class value is re-run as it grows.
+        if (make_kind_is_value(p)) prim_make_constraints(p, es);
+        break;
       case P_prim_index_object: {
         apply_prim_raiser(p, es);
         AVar *vec = make_AVar(p->rvals[o], es);
