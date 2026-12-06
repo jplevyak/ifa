@@ -115,6 +115,39 @@ bool cs_field_may_be_unset(CreationSet *cs, cchar *name) {
 // `o`: the index of the first real operand -- 2 when the send carries the
 // `primitive` marker symbol, 1 otherwise. Computed by the caller, which
 // already had to know it.
+// issues/219: connect `from` to `result` through a temporary that passes no
+// values (as the numeric operators do, fa.cc), so a split can attribute a
+// demand on the result to the operand that decided it.
+static void flow_causality(PNode *p, EntrySet *es, AVar *from, AVar *result) {
+  if (!result) return;
+  fill_tvals(es->fun, p, 1);
+  AVar *t = make_AVar(p->tvals[0], es);
+  flow_var_type_permit(t, fa->type_world.bottom_type);
+  flow_vars(from, t);
+  flow_vars(t, result);
+}
+
+// issues/219: the constant string `s` (length `n`).
+static AType *string_constant_type(cchar *s, int n) {
+  Sym *c = if1_const(if1, sym_string, s, nullptr, nullptr, n);
+  build_type_hierarchy();
+  return make_abstract_type(c);
+}
+
+static bool is_string_constant_cs(CreationSet *cs) {
+  return cs && cs->sym && cs->sym->is_constant && cs->sym->imm.const_kind == IF1_CONST_KIND_STRING;
+}
+
+// issues/219: the member name a selector value names: a symbol (`o.f`), or
+// a constant string (`getattr(o, name)` where the analysis knows `name`).
+// Null for a string the analysis does not know.
+cchar *selector_cs_name(CreationSet *sel) {
+  if (!sel || !sel->sym) return nullptr;
+  if (sel->sym->is_symbol) return sel->sym->name;
+  if (is_string_constant_cs(sel)) return if1_cannonicalize_string(if1, sel->sym->imm.v_string);
+  return nullptr;
+}
+
 void add_prim_send_constraints(PNode *p, EntrySet *es, AVar *result, int o) {
 switch (p->prim->index) {
       default:
@@ -833,6 +866,54 @@ switch (p->prim->index) {
         AType *rtype = fa->type_world.bottom_type;
         for (CreationSet *cs : t->out->sorted) rtype = type_union(rtype, make_abstract_type(cs->sym->meta_type));
         update_gen(result, rtype);
+        flow_causality(p, es, t, result);  // issues/219: a demand on the class reaches x
+        break;
+      }
+      // issues/219: the member symbol a computed attribute name names
+      // (`getattr(o, name)`): one symbol per constant string. A string the
+      // analysis does not know cannot be resolved: a demand, which splits
+      // until each contour knows it.
+      case P_prim_to_symbol: {
+        AVar *s = make_AVar(p->rvals[2], es);
+        flow_causality(p, es, s, result);
+        for (CreationSet *cs : s->out->sorted) {
+          if (is_string_constant_cs(cs)) {
+            Sym *y = if1_make_symbol(if1, cs->sym->imm.v_string, cs->sym->imm.v_string + cs->sym->imm.v_len);
+            if (!y->type) {
+              y->type = sym_symbol;
+              build_type_hierarchy();
+            }
+            update_gen(result, make_abstract_type(y));
+          } else if (cs && cs->sym && cs->sym->is_symbol)
+            update_gen(result, make_abstract_type(cs->sym));
+          else
+            type_violation(ATypeViolation_kind::PRIMITIVE_ARGUMENT, s, make_abstract_type(cs->sym), result);
+        }
+        break;
+      }
+      // issues/219: `a + b` on strings: a constant when both are one
+      // constant (as the numeric operators fold), else str. A union of
+      // constants is not folded pairwise: in a loop that grows the string
+      // the set would never stop growing. A demand for a constant (a
+      // computed attribute name) splits until each operand is one.
+      case P_prim_strcat: {
+        Vec<AVar *> ops;
+        for (int i = 1; i < p->rvals.n; i++)
+          if (i - 1 != p->prim->pos) ops.add(make_AVar(p->rvals[i], es));
+        if (ops.n != 2 || !result) break;
+        for (AVar *a : ops) flow_causality(p, es, a, result);
+        if (!ops[0]->out->sorted.n || !ops[1]->out->sorted.n) break;
+        CreationSet *a = ops[0]->out->sorted.n == 1 ? ops[0]->out->sorted[0] : nullptr;
+        CreationSet *b = ops[1]->out->sorted.n == 1 ? ops[1]->out->sorted[0] : nullptr;
+        if (is_string_constant_cs(a) && is_string_constant_cs(b)) {
+          int na = a->sym->imm.v_len, nb = b->sym->imm.v_len;
+          char *s = (char *)GC_malloc(na + nb + 1);
+          memcpy(s, a->sym->imm.v_string, na);
+          memcpy(s + na, b->sym->imm.v_string, nb);
+          s[na + nb] = 0;
+          update_gen(result, string_constant_type(s, na + nb));
+        } else
+          update_gen(result, fa->type_world.string_type);
         break;
       }
       // issues/219: the name of a class value. An instance (or anything
@@ -843,7 +924,13 @@ switch (p->prim->index) {
         for (CreationSet *cs : t->out->sorted)
           if (cs && cs->sym && !cs->sym->is_meta_type)
             type_violation(ATypeViolation_kind::PRIMITIVE_ARGUMENT, t, make_abstract_type(cs->sym), result);
-        update_gen(result, make_abstract_type(sym_string));
+          else if (cs && cs->sym && cs->sym->meta_type && cs->sym->meta_type->name) {
+            // One constant per class: a class's name is known.
+            cchar *nm = cs->sym->meta_type->name;
+            update_gen(result, string_constant_type(nm, (int)strlen(nm)));
+          } else
+            update_gen(result, fa->type_world.string_type);
+        flow_causality(p, es, t, result);
         break;
       }
       // issues/219: `hasattr(o, "f")`: True or False per receiver class,
@@ -851,13 +938,16 @@ switch (p->prim->index) {
       case P_prim_has_attr: {
         AVar *obj = make_AVar(p->rvals[2], es);
         obj->arg_of_send.add(result);
-        Sym *sel = p->rvals[3]->sym;
-        cchar *name = sel ? (sel->name ? sel->name : sel->constant) : nullptr;
-        for (CreationSet *cs : obj->out->sorted) {
-          int m = cs_has_member(cs, name);
-
-          if (m != CS_MEMBER_NO) update_gen(result, fa->type_world.true_type);
-          if (m != CS_MEMBER_YES) update_gen(result, fa->type_world.false_type);
+        AVar *selector = make_AVar(p->rvals[3], es);
+        selector->arg_of_send.add(result);
+        for (CreationSet *sel : selector->out->sorted) {
+          cchar *name = selector_cs_name(sel);
+          if (!name) continue;  // to_symbol reported it
+          for (CreationSet *cs : obj->out->sorted) {
+            int m = cs_has_member(cs, name);
+            if (m != CS_MEMBER_NO) update_gen(result, fa->type_world.true_type);
+            if (m != CS_MEMBER_YES) update_gen(result, fa->type_world.false_type);
+          }
         }
         break;
       }

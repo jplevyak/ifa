@@ -2435,6 +2435,7 @@ static bool emit_send_strcat(EmitCtx &ctx, PNode *pn) {
 // issues/219: `type(x)` / `x.__class__` (see cg.cc's c_prim_typeof).
 static bool emit_send_typeof(EmitCtx &ctx, PNode *pn) {
   if (pn->prim && pn->prim->index == P_prim_has_attr) return emit_has_attr(ctx, pn);  // issues/219
+  if (pn->prim && pn->prim->index == P_prim_to_symbol) return true;  // a symbol: compile time only
   if (!pn->prim || (pn->prim->index != P_prim_typeof && pn->prim->index != P_prim_class_name)) return false;
   int o = (pn->rvals.v[0]->sym == sym_primitive) ? 2 : 1;
   Var *x = pn->rvals[o];
@@ -4013,7 +4014,18 @@ static void emit_send_call_impl(EmitCtx &ctx, PNode *pn) {
         }
         Builder->CreateCondBr(Builder->CreateIsNull(op), next_bb, nn_bb);
         Builder->SetInsertPoint(nn_bb);
-        if (int m = layout_mask(t.arity)) {
+        if (t.arity == ARITY_CLASSTAG) {  // issues/219: the operand's class tag
+          llvm::Type *ptr_ty = llvm::PointerType::getUnqual(*TheContext);
+          llvm::Value *tag = Builder->CreateLoad(ptr_ty, op, "argtag");
+          llvm::Value *ok = nullptr;
+          for (Sym *cls : *t.tags) {
+            llvm::Value *eq = Builder->CreateICmpEQ(tag, get_classtag_global(cls), "argtagcmp");
+            ok = ok ? Builder->CreateOr(ok, eq) : eq;
+          }
+          llvm::BasicBlock *tag_bb = llvm::BasicBlock::Create(*TheContext, "argtag.ok", cur_fn);
+          Builder->CreateCondBr(ok, tag_bb, next_bb);
+          Builder->SetInsertPoint(tag_bb);
+        } else if (int m = layout_mask(t.arity)) {
           // ifa/102: the header names one of the kinds in the mask
           llvm::BasicBlock *bit_bb = llvm::BasicBlock::Create(*TheContext, "layout.bit", cur_fn);
           llvm::Value *ok = nullptr;

@@ -345,8 +345,12 @@ void poly_dispatch_refuse_unclaimed(PNode *pn, cchar *selector, Vec<Sym *> &uncl
 struct ArityDispatchTest {
   int ridx;   // call-site rval index of the tested operand
   int arity;  // >= 0: fixed arity, that length; -1: non-null; -2: no fixed arity; -3: null (None);
+              // ARITY_CLASSTAG: the operand's class tag is one of `tags`;
               // <= -16: a layout test, see layout_mask
+  Vec<Sym *> *tags = nullptr;  // ARITY_CLASSTAG: the classes whose tags it accepts (one per tag)
 };
+// issues/219: an argument's class chooses the clone (poly_dispatch_class_plan).
+enum { ARITY_CLASSTAG = -4 };
 // ifa/102: the header kinds of the layout plan, as a mask, and its
 // encoding in ArityDispatchTest::arity.
 enum { LAYOUT_FIXED_TUPLE = 1, LAYOUT_DYNAMIC_TUPLE = 2, LAYOUT_LIST = 4 };

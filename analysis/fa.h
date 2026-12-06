@@ -1046,6 +1046,9 @@ int cs_has_member(CreationSet *cs, cchar *name);
 // function dispatched on that selector whose receiver formal `t` matches?
 // How a builtin type (list, str) has its methods: they are not members.
 bool type_has_method(Sym *t, cchar *name);
+// issues/219: the member name selector value `sel` names (a symbol, or a
+// constant string), or null when the analysis does not know it.
+cchar *selector_cs_name(CreationSet *sel);
 void pp(AVar *);
 void pp(AType *);
 void pp(CreationSet *);

@@ -3132,10 +3132,15 @@ static void add_pnode_constraints(PNode *p, EntrySet *es, Vec<PNode *> &done) {
       bool is_not_none_check = false;
       Sym *has_attr_sel = nullptr;  // issues/219: `has_attr(x, sel)`
       if (iso_def) {
-        if (iso_def->prim && iso_def->prim->index == P_prim_has_attr && iso_def->rvals.n >= 4 &&
-            iso_def->rvals[3]->sym) {
-          operand_var = iso_def->rvals[2];
-          has_attr_sel = iso_def->rvals[3]->sym;
+        if (iso_def->prim && iso_def->prim->index == P_prim_has_attr && iso_def->rvals.n >= 4) {
+          // The selector, when it names one member in this contour (a
+          // literal, or a computed name the analysis knows); else no
+          // narrowing, as isinstance with an unknown class.
+          AVar *sav = make_AVar(iso_def->rvals[3], es);
+          if (sav->out && sav->out->sorted.n == 1 && selector_cs_name(sav->out->sorted[0])) {
+            operand_var = iso_def->rvals[2];
+            has_attr_sel = sav->out->sorted[0]->sym;
+          }
         } else if (iso_def->prim &&
             iso_def->prim->index == P_prim_isinstance) {
           int n = iso_def->rvals.n;
@@ -3212,7 +3217,7 @@ static void add_pnode_constraints(PNode *p, EntrySet *es, Vec<PNode *> &done) {
           narrow_pred_cls = has_attr_sel;
           narrow_true_pred = RP_MayHaveMember;
           narrow_false_pred = RP_MayLackMember;
-          cchar *nm = has_attr_sel->name ? has_attr_sel->name : has_attr_sel->constant;
+          cchar *nm = has_attr_sel->name;
           for (CreationSet *cs1 : operand_av->out->sorted) {
             int m = cs_has_member(cs1, nm);
             if (m != CS_MEMBER_NO) tt = type_union(tt, make_AType(cs1));
@@ -10752,6 +10757,61 @@ static void collect_violation_imprecisions(Vec<ATypeViolation *> &violations, Ve
     // no program and broke fysphun (sweeps
     // check__PYC_ESRECV_{1,2}__e254f017+dcb2b1b0); deleted.
 
+    // issues/219: A DEMAND FOR A CONSTANT NAME. `getattr(o, name)` needs
+    // `name` to be one string in each contour (to_symbol). It is a str the
+    // analysis does not know when it is derived from a value that is a
+    // union in this contour -- shedskin's visitor builds it from
+    // `node.__class__.__name__`, with `node` any AST class. The derivation
+    // (class_name, strcat, typeof) connects each operand to its result
+    // through a temporary that carries no values, so walk back along every
+    // flow in the contour and hand each FORMAL that holds a union to the
+    // type splitter: splitting by it makes every derivation one constant.
+    // The demand alone decides whether to split; the walk only names which
+    // formals.
+    if (v->send && v->send->var && v->send->var->def && v->send->var->def->prim &&
+        v->send->var->def->prim->index == P_prim_to_symbol && v->av->contour_is_entry_set) {
+      // The walk follows the derivation into a callee (`"visit_" + n` is
+      // computed in str.__add__'s contour) and back out only to the call
+      // site it came from: from a formal it steps only into contours already
+      // on its path, never to the callee's other callers. A formal holding a
+      // union is a confluence: collected, and not walked past.
+      const bool dbg = getenv("IFA_DBG_NAMEBT") != nullptr;
+      Vec<void *> path;
+      Vec<AVar *> seen, work;
+      path.set_add(v->av->contour);
+      seen.set_add(v->av);
+      work.add(v->av);
+      for (int i = 0; i < work.n && i < 4000; i++) {
+        AVar *a = work.v[i];
+        bool formal = a->var && a->var->is_formal;
+        if (formal && a->out && a->out->n > 1) {
+          imprecisions.set_add(a);
+          if (dbg)
+            fprintf(stderr, "[namebt] av=%d -> formal av=%d %s (%d types) in es=%d\n", v->av->id, a->id,
+                    a->var->sym->name ? a->var->sym->name : "?", a->out->n, ((EntrySet *)a->contour)->id);
+          continue;
+        }
+        if (dbg && getenv("IFA_DBG_NAMEBT")[0] == '2') {
+          fprintf(stderr, "   walk %d av=%d var=%s formal=%d n=%d es=%d fun=%s back:", v->av->id, a->id,
+                  a->var && a->var->sym && a->var->sym->name ? a->var->sym->name : "-", formal, a->out ? a->out->n : -1,
+                  a->contour_is_entry_set ? ((EntrySet *)a->contour)->id : -1,
+                  a->contour_is_entry_set && ((EntrySet *)a->contour)->fun ? ((EntrySet *)a->contour)->fun->sym->name : "-");
+          for (AVar *b : a->backward) if (b) fprintf(stderr, " %d%s", b->id, path.set_in(b->contour) ? "" : "x");
+          fprintf(stderr, "\n");
+        }
+        for (AVar *b : a->backward) {
+          if (!b || seen.set_in(b)) continue;
+          if (!path.set_in(b->contour)) {
+            // Only a CALL RESULT leads into a new contour (the callee's); any
+            // other flow out of the path is to another caller.
+            if (formal || !is_call_result(a) || !b->contour_is_entry_set || b->contour == GLOBAL_CONTOUR) continue;
+            path.set_add(b->contour);
+          }
+          seen.set_add(b);
+          work.add(b);
+        }
+      }
+    }
     if (is_call_result(v->av)) {
       Vec<AVar *> dispatched;
       PNode *p = v->av->var->def;

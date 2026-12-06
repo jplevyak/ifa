@@ -1869,6 +1869,103 @@ static bool poly_dispatch_layout_plan(PNode *pn, Vec<Fun *> *fns, Vec<ArityDispa
   return true;
 }
 
+// issues/219: the classes a formal may hold (the members of a sum), or
+// false if one of them carries no class tag.
+static bool formal_tagged_classes(Var *av, Vec<Sym *> &out) {
+  if (!av || !av->type) return false;
+  if (av->type->type_kind == Type_SUM) {
+    for (Sym *m : av->type->has) out.add(m);
+  } else
+    out.add(av->type);
+  for (Sym *m : out)
+    if (!cg_has_classtag(m)) return false;
+  return out.n > 0;
+}
+
+// issues/219: clones of ONE function, chosen by the class of an ARGUMENT
+// (`self.visit(node)` with `node` a union of node classes, where the
+// analysis split `visit` by node class so each knows its node's
+// attributes). The receiver is the same object for all of them, so its tag
+// and slot cannot choose (ifa/121's ambiguous arm); the argument's tag can,
+// when the clones' formals there hold disjoint tagged classes that together
+// cover what the call passes. Each case tests that tag and calls its clone
+// directly. Refuses anything else, so receiver polymorphism keeps its own
+// dispatch.
+static bool poly_dispatch_class_plan(PNode *pn, Vec<Fun *> *fns, Vec<ArityDispatchCase *> &cases) {
+  const bool dbg = getenv("PYC_DBG_ARITYDISPATCH") != nullptr;
+  auto refuse = [&](cchar *why) {
+    if (dbg) fprintf(stderr, "ARITYDISPATCH class refuse pn=%d: %s\n", pn->id, why);
+    return false;
+  };
+  Fun *f0 = (*fns)[0];
+  for (Fun *f : *fns)
+    if (!f || f->sym != f0->sym) return refuse("candidates are not clones of one function");
+  // The call-site operands each candidate's formals read, in position order.
+  int receiver = -1;
+  for (MPosition *p : f0->positional_arg_positions) {
+    if (p->pos.n != 1) continue;
+    int i = (int)Position2int(p->pos[0]) - 1;
+    if (i < 0 || i >= pn->rvals.n || !pn->rvals[i] || pn->rvals[i]->sym->is_symbol) continue;
+    if (receiver < 0) receiver = i;
+    // Does the argument at i choose the clone?
+    Vec<Vec<Sym *> *> tags;
+    Vec<cchar *> all;
+    bool ok = true;
+    for (Fun *f : *fns) {
+      Vec<Sym *> cls;
+      if (!formal_tagged_classes(f->args.get(p), cls)) {
+        ok = false;
+        break;
+      }
+      Vec<Sym *> *ts = new Vec<Sym *>;
+      Vec<cchar *> mine;
+      for (Sym *m : cls) {
+        cchar *t = if1_cannonicalize_string(if1, cg_tag_name(m));
+        if (mine.set_in((char *)t)) continue;  // clones sharing a tag: one test
+        mine.set_add((char *)t);
+        if (all.set_in((char *)t)) ok = false;  // two clones take one class
+        else all.set_add((char *)t);
+        ts->add(m);
+      }
+      tags.add(ts);
+    }
+    if (!ok) continue;
+    // Everything the call passes there must reach one of them.
+    Sym *at = pn->rvals[i]->type;
+    if (!at) continue;
+    Vec<Sym *> passed;
+    if (at->type_kind == Type_SUM) for (Sym *m : at->has) passed.add(m);
+    else passed.add(at);
+    for (Sym *m : passed)
+      if (m == sym_nil_type || !cg_has_classtag(m) || !all.set_in((char *)if1_cannonicalize_string(if1, cg_tag_name(m))))
+        ok = false;
+    if (!ok) {
+      if (dbg) {
+        fprintf(stderr, "ARITYDISPATCH class pn=%d: operand %d passes a class no clone takes; passed:", pn->id, i);
+        for (Sym *m : passed) fprintf(stderr, " %s#%d(%s)", m->name ? m->name : "?", m->id, cg_has_classtag(m) ? cg_tag_name(m) : "untagged");
+        fprintf(stderr, " | clones:");
+        for (cchar *t : all) if (t) fprintf(stderr, " %s", t);
+        fprintf(stderr, "\n");
+      }
+      continue;
+    }
+    if (i == receiver) return refuse("the receiver chooses: receiver dispatch");
+    for (int k = 0; k < fns->n; k++) {
+      ArityDispatchCase *c = new ArityDispatchCase;
+      c->fun = (*fns)[k];
+      ArityDispatchTest t;
+      t.ridx = i;
+      t.arity = ARITY_CLASSTAG;
+      t.tags = tags[k];
+      c->tests.add(t);
+      cases.add(c);
+    }
+    if (dbg) fprintf(stderr, "ARITYDISPATCH class plan pn=%d operand=%d cases=%d\n", pn->id, i, cases.n);
+    return true;
+  }
+  return refuse("no argument's class separates the clones");
+}
+
 // See codegen_common.h.
 bool poly_dispatch_arity_plan(PNode *pn, Vec<Fun *> *fns, Vec<ArityDispatchCase *> &cases) {
   if (!pn || !fns || fns->n < 2) return false;
@@ -1892,7 +1989,7 @@ bool poly_dispatch_arity_plan(PNode *pn, Vec<Fun *> *fns, Vec<ArityDispatchCase 
     }
     fprintf(stderr, "\n");
   }
-  if (!any) return poly_dispatch_layout_plan(pn, fns, cases);
+  if (!any) return poly_dispatch_layout_plan(pn, fns, cases) || poly_dispatch_class_plan(pn, fns, cases);
   Vec<int> nlen, ndyn;
   for (Fun *f : *fns) {
     ArityDispatchCase *c = new ArityDispatchCase;
@@ -3189,6 +3286,45 @@ static void cg_reads_fields_demand(Sym *t, Vec<Sym *> &visited, Vec<Sym *> &spli
       if (h) cg_reads_fields_demand(h->type, visited, split, dbg);
 }
 
+// issues/219: the demand of a call whose candidates are clones of one
+// function chosen by an argument's class (poly_dispatch_class_plan): two
+// types of one family that the call passes there and that different clones
+// take share a tag, which cannot tell them apart.
+static void cg_arg_dispatch_demand(Fun *f, PNode *n, Vec<Sym *> &split, bool dbg) {
+  Vec<Fun *> *fns = f->calls.get(n);
+  if (!fns || fns->n < 2 || !(*fns)[0]) return;
+  for (Fun *g : *fns)
+    if (!g || g->sym != (*fns)[0]->sym) return;
+  for (MPosition *p : (*fns)[0]->positional_arg_positions) {
+    if (p->pos.n != 1) continue;
+    int i = (int)Position2int(p->pos[0]) - 1;
+    if (i < 0 || i >= n->rvals.n || !n->rvals[i] || !n->rvals[i]->type || n->rvals[i]->sym->is_symbol) continue;
+    Sym *at = n->rvals[i]->type;
+    if (at->type_kind != Type_SUM) continue;
+    // Which clone takes each type the call passes here.
+    Map<Sym *, int> owner;
+    for (int k = 0; k < fns->n; k++) {
+      Var *av = (*fns)[k]->args.get(p);
+      if (!av || !av->type) continue;
+      if (av->type->type_kind == Type_SUM) {
+        for (Sym *m : av->type->has) owner.put(m, k + 1);
+      } else
+        owner.put(av->type, k + 1);
+    }
+    for (int a = 0; a < at->has.n; a++)
+      for (int b = a + 1; b < at->has.n; b++) {
+        Sym *x = at->has[a], *y = at->has[b];
+        if (!cg_has_classtag(x) || !cg_has_classtag(y) || cg_tag_family(x) != cg_tag_family(y)) continue;
+        int ox = owner.get(x), oy = owner.get(y);
+        if (!ox || !oy || ox == oy) continue;
+        Sym *fam = cg_tag_family(x);
+        if (split.set_add(fam) && dbg)
+          fprintf(stderr, "LAYOUT concrete tags for '%s' (family %d): an argument's class chooses the clone (%s:%d)\n",
+                  fam->name ? fam->name : "?", fam->id, n->code ? n->code->pathname() : "?", n->code ? n->code->line() : 0);
+      }
+  }
+}
+
 void cg_plan_concrete_tags(FA *fa) {
   cg_split_tag_families.clear();
   bool dbg = getenv("IFA_DBG_LAYOUT") != nullptr;
@@ -3198,6 +3334,7 @@ void cg_plan_concrete_tags(FA *fa) {
   for (Fun *f : fa->funs) {
     if (!f || !f->live) continue;
     for (PNode *n : f->fa_all_PNodes) {
+      if (n && !n->prim && n->live && n->code && n->code->kind == Code_SEND) cg_arg_dispatch_demand(f, n, split, dbg);
       if (!n || !n->prim) continue;
       if (n->prim->index == P_prim_new || n->prim->index == P_prim_clone || n->prim->index == P_prim_copy) {
         if (n->lvals.n == 1 && n->lvals[0]->type && cg_has_classtag(n->lvals[0]->type))

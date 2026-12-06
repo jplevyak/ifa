@@ -1762,6 +1762,7 @@ static int c_prim_sizeof(FILE *fp, FA *fa, Fun *f, PNode *n) {
 // constant when x is of one class, else read through x's tag.
 static int c_prim_typeof(FILE *fp, FA *fa, Fun *f, PNode *n) {
   if (n->prim->index == P_prim_has_attr) return c_prim_has_attr(fp, f, n);
+  if (n->prim->index == P_prim_to_symbol) return 1;  // a symbol: compile time only (issues/219)
   if (n->prim->index != P_prim_typeof && n->prim->index != P_prim_class_name) return 0;
   int o = (n->rvals.v[0]->sym == sym_primitive) ? 2 : 1;
   Var *x = n->rvals[o];
@@ -2616,6 +2617,13 @@ class CBackendEmitter : public VirtualCGEmitter {
                 fprintf(fp, "((void*)%s && !_CG_tuple_is_fixed(%s))", op, op);
               else if (c->tests[ti].arity == -3)
                 fprintf(fp, "!(void*)%s", op);
+              else if (c->tests[ti].arity == ARITY_CLASSTAG) {  // issues/219
+                fprintf(fp, "((void*)%s && (", op);
+                for (int k = 0; k < c->tests[ti].tags->n; k++)
+                  fprintf(fp, "%s*(_CG_TypeObject **)(void *)%s == &%s", k ? " || " : "", op,
+                          cg_tag_name(c->tests[ti].tags->v[k]));
+                fputs("))", fp);
+              }
               else if (int m = layout_mask(c->tests[ti].arity)) {
                 fprintf(fp, "((void*)%s && (", op);
                 cchar *sep = "";
