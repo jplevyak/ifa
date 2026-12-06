@@ -2272,15 +2272,43 @@ Fun *cg_unset_raiser(Fun *f, PNode *n) {
   return c->v[0];
 }
 
+// issues/219: the answer of `has_attr` for one receiver type, and the
+// field's index when it is the field's set state.
+static int cg_has_attr_answer(Sym *m, cchar *name, int *index) {
+  *index = -1;
+  if (!m || m == sym_nil_type || !name) return CG_HAS_NO;
+  if (m->is_meta_type) {  // a class value: its class's attributes (cs_has_member)
+    Sym *cls = m->meta_type, *proto = cls ? cls->self : nullptr;
+    if (proto && proto != cls && proto->unset_analyzed)
+      return proto->class_attrs.set_in((char *)name) ? CG_HAS_YES : CG_HAS_NO;
+    if (cls)
+      for (Sym *x : cls->has)
+        if (x && x->name == name) return CG_HAS_YES;
+    return CG_HAS_NO;
+  }
+  int fi = -1;
+  for (int i = 0; i < m->has.n && fi < 0; i++)
+    if (m->has[i] && m->has[i]->name == name) fi = i;
+  if (fi < 0) return type_has_method(m, name) ? CG_HAS_YES : CG_HAS_NO;  // cs_has_member
+  if (m->type_kind != Type_RECORD || !cg_family_may_lack(cg_tag_family(m), name)) return CG_HAS_YES;
+  // A field this clone never holds (no type) is never set in it.
+  if (!m->has[fi]->type) return CG_HAS_NO;
+  *index = fi;
+  return CG_HAS_TEST;
+}
+
 void cg_plan_unset_fields(FA *fa) {
   if (cg_unset_planned) return;
   cg_unset_planned = true;
   for (Fun *f : fa->funs)
     for (PNode *p : f->fa_all_PNodes) {
-      if (!p->live || !p->fa_live || !p->prim || !p->prim->raiser || p->prim->index != P_prim_period) continue;
-      if (!f->calls.get(p)) continue;
+      if (!p->live || !p->fa_live || !p->prim) continue;
+      // issues/219: `has_attr` tests a field's set state as a checked read
+      // does, so the field is tracked for it too.
+      bool has_attr = p->prim->index == P_prim_has_attr;
+      if (!has_attr && (!p->prim->raiser || p->prim->index != P_prim_period || !f->calls.get(p))) continue;
       cchar *name = cg_selector_name(p);
-      Sym *rt = p->rvals[1]->type;
+      Sym *rt = p->rvals[has_attr ? 2 : 1]->type;
       if (!name || !rt) continue;
       name = if1_cannonicalize_string(if1, name);
       Vec<Sym *> ms;
@@ -2446,6 +2474,52 @@ void cg_unset_arms(PNode *n, cchar *field, Vec<Sym *> &classes, Vec<int> &index,
       others++;
   }
   *by_tag = others > 0 || classes.n > 1;
+}
+
+bool cg_has_attr_plan(PNode *n, Vec<Sym *> &types, Vec<int> &answer, Vec<int> &index, bool *nil, bool *by_tag,
+                      cchar **why) {
+  *nil = *by_tag = false;
+  *why = nullptr;
+  Sym *rt = n->rvals.n > 3 ? n->rvals[2]->type : nullptr;
+  cchar *name = cg_selector_name(n);
+  if (!rt || !name) {
+    *why = "the receiver has no type";
+    return false;
+  }
+  name = if1_cannonicalize_string(if1, name);
+  Vec<Sym *> ms;
+  if (rt->type_kind == Type_SUM)
+    for (Sym *m : rt->has) ms.add(m);
+  else
+    ms.add(rt);
+  for (Sym *m : ms) {
+    if (m == sym_nil_type) {
+      *nil = true;
+      continue;
+    }
+    int fi, a = cg_has_attr_answer(m, name, &fi);
+    // Clones that share a tag are one arm (their answers must agree).
+    bool dup = false;
+    for (int k = 0; k < types.n; k++)
+      if (cg_has_classtag(types[k]) && cg_has_classtag(m) && !strcmp(cg_tag_name(types[k]), cg_tag_name(m))) {
+        if (answer[k] != a || index[k] != fi) {
+          *why = "two clones of one class answer differently and share a class tag";
+          return false;
+        }
+        dup = true;
+      }
+    if (dup) continue;
+    types.add(m), answer.add(a), index.add(fi);
+  }
+  for (int k = 1; k < types.n; k++)
+    if (answer[k] != answer[0] || answer[k] == CG_HAS_TEST) *by_tag = true;
+  if (*by_tag)
+    for (Sym *m : types)
+      if (!cg_has_classtag(m)) {
+        *why = "the receiver's types answer differently and one of them has no class tag";
+        return false;
+      }
+  return true;
 }
 
 cchar *cg_unset_message(Sym *t, cchar *field) {

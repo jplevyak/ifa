@@ -342,6 +342,9 @@ enum AVarRestrictPred {
   RP_IsNotNilType,   // keep cs if cs->sym->type != sym_nil_type
   RP_IsInstanceOf,   // keep cs if restrict_pred_cls->meta_type->implementors.in(cs->sym->type)
   RP_NotInstanceOf,  // keep cs if !restrict_pred_cls->meta_type->implementors.in(cs->sym->type)
+  // issues/219: `has_attr(x, sel)`, restrict_pred_cls the selector symbol.
+  RP_MayHaveMember,  // keep cs if cs_has_member(cs, sel) != CS_MEMBER_NO
+  RP_MayLackMember,  // keep cs if cs_has_member(cs, sel) != CS_MEMBER_YES
 };
 
 class AVar : public gc {
@@ -1033,6 +1036,16 @@ bool es_wants_any_constants(EntrySet *es);
 // analysed (the frontend's construction_set_fields) and does not assign it
 // while it is constructed?
 bool cs_field_may_be_unset(CreationSet *cs, cchar *name);
+// issues/219: does an instance of `cs` have the attribute `name` (a field,
+// a method, a class attribute)? CS_MEMBER_NO, CS_MEMBER_YES, or
+// CS_MEMBER_MAYBE when it is a field the class may leave unset. A class
+// value answers for its class's attributes (its prototype's members).
+enum { CS_MEMBER_NO = 0, CS_MEMBER_YES = 1, CS_MEMBER_MAYBE = 2 };
+int cs_has_member(CreationSet *cs, cchar *name);
+// issues/219: is there a method `name` for receivers of type `t` -- a
+// function dispatched on that selector whose receiver formal `t` matches?
+// How a builtin type (list, str) has its methods: they are not members.
+bool type_has_method(Sym *t, cchar *name);
 void pp(AVar *);
 void pp(AType *);
 void pp(CreationSet *);

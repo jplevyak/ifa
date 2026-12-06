@@ -1019,6 +1019,62 @@ static void c_unset_stamp(FILE *fp, Var *v) {
               c_type(t->has[i]));
 }
 
+// issues/219: true when field `i` of `x`, an object of class `t`, is unset,
+// by how the field represents "unset" (cg_unset_repr).
+static std::string c_unset_cond(Sym *t, int i, cchar *x) {
+  char b[512];
+  cchar *ct = cg_get_string(t);
+  switch (cg_unset_repr(t, i)) {
+    case CG_UNSET_NULL:
+      snprintf(b, sizeof(b), "(void *)((%s)(void *)%s)->e%d == NULL", ct, x, i);
+      break;
+    case CG_UNSET_SENTINEL:
+      snprintf(b, sizeof(b), "(void *)((%s)(void *)%s)->e%d == (void *)" CG_UNSET_SENTINEL_NAME, ct, x, i);
+      break;
+    default:
+      snprintf(b, sizeof(b), "!(((%s)(void *)%s)->__pyc_set[%d] & (1ull << %d))", ct, x, i / 64, i % 64);
+      break;
+  }
+  return b;
+}
+
+// issues/219: `hasattr(x, "f")`, by cg_has_attr_plan: a constant when every
+// type x may hold answers alike, else the answer of x's class, chosen by its
+// tag; a field the class may leave unset answers by its set state.
+static int c_prim_has_attr(FILE *fp, Fun *f, PNode *n) {
+  Var *x = n->rvals[2], *r = n->lvals.n ? n->lvals[0] : nullptr;
+  if (!r || !r->live || !cg_get_string(r)) return 1;
+  Vec<Sym *> types;
+  Vec<int> answer, index;
+  bool nil, by_tag;
+  cchar *why;
+  if (!cg_has_attr_plan(n, types, answer, index, &nil, &by_tag, &why)) {
+    codegen_fail(n, "hasattr cannot be compiled: %s (issues/219)", why);
+    return 1;
+  }
+  cchar *xs = cg_get_string(x);
+  auto arm = [&](int k) -> std::string {
+    if (answer[k] == CG_HAS_TEST) return "!(" + c_unset_cond(types[k], index[k], xs) + ")";
+    return answer[k] == CG_HAS_YES ? "1" : "0";
+  };
+  std::string e;
+  if (!types.n)
+    e = "0";
+  else if (!by_tag)
+    e = arm(0);
+  else {
+    for (int k = 0; k + 1 < types.n; k++) {
+      char b[512];
+      snprintf(b, sizeof(b), "*(_CG_TypeObject **)(void *)%s == &%s ? (", xs, cg_tag_name(types[k]));
+      e += b + arm(k) + ") : ";
+    }
+    e += "(" + arm(types.n - 1) + ")";
+  }
+  if (nil && types.n && e != "0") e = "((void *)" + std::string(xs) + " != NULL && (" + e + "))";
+  fprintf(fp, "  %s = (_CG_bool)(%s);\n", cg_get_string(r), e.c_str());
+  return 1;
+}
+
 static void c_unset_check(FILE *fp, FA *fa, Fun *f, PNode *n, Sym *obj, int i, cchar *field) {
   Fun *rf = cg_unset_raiser(f, n);
   if (!rf) return;
@@ -1037,25 +1093,13 @@ static void c_unset_check(FILE *fp, FA *fa, Fun *f, PNode *n, Sym *obj, int i, c
   cchar *x = cg_get_string(n->rvals[1]);
   std::string cond;
   for (int k = 0; k < cls.n; k++) {
-    // The test for this class, by how its field represents "unset".
-    char t[512];
-    cchar *ct = cg_get_string(cls[k]);
-    switch (cg_unset_repr(cls[k], idx[k])) {
-      case CG_UNSET_NULL:
-        snprintf(t, sizeof(t), "(void *)((%s)(void *)%s)->e%d == NULL", ct, x, idx[k]);
-        break;
-      case CG_UNSET_SENTINEL:
-        snprintf(t, sizeof(t), "(void *)((%s)(void *)%s)->e%d == (void *)" CG_UNSET_SENTINEL_NAME, ct, x, idx[k]);
-        break;
-      default:
-        snprintf(t, sizeof(t), "!(((%s)(void *)%s)->__pyc_set[%d] & (1ull << %d))", ct, x, idx[k] / 64, idx[k] % 64);
-        break;
-    }
+    std::string t = c_unset_cond(cls[k], idx[k], x);
     char b[1024];
     if (by_tag)
-      snprintf(b, sizeof(b), "%s(*(_CG_TypeObject **)(void *)%s == &%s && %s)", k ? " || " : "", x, cg_tag_name(cls[k]), t);
+      snprintf(b, sizeof(b), "%s(*(_CG_TypeObject **)(void *)%s == &%s && %s)", k ? " || " : "", x, cg_tag_name(cls[k]),
+               t.c_str());
     else
-      snprintf(b, sizeof(b), "%s", t);
+      snprintf(b, sizeof(b), "%s", t.c_str());
     cond += b;
   }
   // The message names the receiver's class: chosen by its tag when there
@@ -1717,6 +1761,7 @@ static int c_prim_sizeof(FILE *fp, FA *fa, Fun *f, PNode *n) {
 // issues/219: `type(x)` / `x.__class__`, the class object of x's class: a
 // constant when x is of one class, else read through x's tag.
 static int c_prim_typeof(FILE *fp, FA *fa, Fun *f, PNode *n) {
+  if (n->prim->index == P_prim_has_attr) return c_prim_has_attr(fp, f, n);
   if (n->prim->index != P_prim_typeof && n->prim->index != P_prim_class_name) return 0;
   int o = (n->rvals.v[0]->sym == sym_primitive) ? 2 : 1;
   Var *x = n->rvals[o];

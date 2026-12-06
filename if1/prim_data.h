@@ -155,4 +155,8 @@ extern Prim *prim_make_seq;
 // make_seq was, so no index moves.
 extern Prim *prim_class_name;
 #define P_prim_class_name 62
+// issues/219: does an object have the attribute a selector names. Appended
+// the same way.
+extern Prim *prim_has_attr;
+#define P_prim_has_attr 63
 #endif

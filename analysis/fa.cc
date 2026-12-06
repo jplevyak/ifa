@@ -292,6 +292,10 @@ static inline bool restrict_pred_keeps(AVar *v, CreationSet *cs) {
     case RP_NotInstanceOf:
       return cs && cs->sym && v->restrict_pred_cls && v->restrict_pred_cls->meta_type &&
              !v->restrict_pred_cls->meta_type->implementors.in(cs->sym->type);
+    case RP_MayHaveMember:
+      return cs && v->restrict_pred_cls && cs_has_member(cs, v->restrict_pred_cls->name) != CS_MEMBER_NO;
+    case RP_MayLackMember:
+      return cs && v->restrict_pred_cls && cs_has_member(cs, v->restrict_pred_cls->name) != CS_MEMBER_YES;
     default:
       return true;
   }
@@ -3126,8 +3130,13 @@ static void add_pnode_constraints(PNode *p, EntrySet *es, Vec<PNode *> &done) {
       Var *type_var = nullptr;
       bool is_none_check = false;   // narrowing target: nil_type
       bool is_not_none_check = false;
+      Sym *has_attr_sel = nullptr;  // issues/219: `has_attr(x, sel)`
       if (iso_def) {
-        if (iso_def->prim &&
+        if (iso_def->prim && iso_def->prim->index == P_prim_has_attr && iso_def->rvals.n >= 4 &&
+            iso_def->rvals[3]->sym) {
+          operand_var = iso_def->rvals[2];
+          has_attr_sel = iso_def->rvals[3]->sym;
+        } else if (iso_def->prim &&
             iso_def->prim->index == P_prim_isinstance) {
           int n = iso_def->rvals.n;
           if (n >= 2) {
@@ -3196,7 +3205,20 @@ static void add_pnode_constraints(PNode *p, EntrySet *es, Vec<PNode *> &done) {
         AVar *operand_av = make_AVar(operand_var, es);
         AType *tt = fa->type_world.bottom_type;
         AType *ft = fa->type_world.bottom_type;
-        if (type_var) {
+        if (has_attr_sel) {
+          // issues/219: the true branch keeps the receivers that may have
+          // the attribute, the false branch those that may lack it (a
+          // field the class may leave unset is in both).
+          narrow_pred_cls = has_attr_sel;
+          narrow_true_pred = RP_MayHaveMember;
+          narrow_false_pred = RP_MayLackMember;
+          cchar *nm = has_attr_sel->name ? has_attr_sel->name : has_attr_sel->constant;
+          for (CreationSet *cs1 : operand_av->out->sorted) {
+            int m = cs_has_member(cs1, nm);
+            if (m != CS_MEMBER_NO) tt = type_union(tt, make_AType(cs1));
+            if (m != CS_MEMBER_YES) ft = type_union(ft, make_AType(cs1));
+          }
+        } else if (type_var) {
           // isinstance path: True if operand's type implements
           // type_var's instance-class.
           AVar *type_av = make_AVar(type_var, es);

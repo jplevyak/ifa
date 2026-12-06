@@ -1796,6 +1796,89 @@ static llvm::Value *llvm_unset_word(llvm::StructType *st, Sym *s, llvm::Value *o
 // does (emit_list_bounds_guard): to the exception check that follows, or by
 // returning when the function has none; otherwise it rejoins, reading the
 // zero the field holds. Emits nothing when the read cannot find it unset.
+// issues/219: i1, true when field `i` of `obj`, an object of class `t`, is
+// unset, by how the field represents "unset" (cg_unset_repr).
+static llvm::Value *llvm_unset_cond(Sym *t, int i, llvm::Value *obj) {
+  llvm::Type *i64 = llvm::Type::getInt64Ty(*TheContext);
+  llvm::Type *ptr_ty = llvm::PointerType::getUnqual(*TheContext);
+  llvm::StructType *st = sym_to_llvm_struct(t);
+  int repr = cg_unset_repr(t, i);
+  if (repr == CG_UNSET_NULL || repr == CG_UNSET_SENTINEL) {
+    llvm::Value *fv = Builder->CreateLoad(ptr_ty, Builder->CreateStructGEP(st, obj, llvm_fld(t, i)), "field");
+    llvm::Value *mark = repr == CG_UNSET_NULL ? (llvm::Value *)llvm::ConstantPointerNull::get(llvm::PointerType::getUnqual(*TheContext))
+                                              : llvm_unset_sentinel();
+    return Builder->CreateICmpEQ(fv, mark, "unset");
+  }
+  llvm::Value *w = Builder->CreateLoad(i64, llvm_unset_word(st, t, obj, i), "set_word");
+  llvm::Value *bit = Builder->CreateAnd(w, llvm::ConstantInt::get(i64, 1ull << (i % 64)));
+  return Builder->CreateICmpEQ(bit, llvm::ConstantInt::get(i64, 0), "unset");
+}
+
+// issues/219: `hasattr(x, "f")`, by cg_has_attr_plan (as cg.cc's
+// c_prim_has_attr): None answers no, then the class's tag chooses the arm,
+// so no arm reads through another class's layout.
+static bool emit_has_attr(EmitCtx &ctx, PNode *pn) {
+  Var *x = pn->rvals[2], *r = pn->lvals.n ? pn->lvals[0] : nullptr;
+  if (!r || !r->live) return true;
+  Vec<Sym *> types;
+  Vec<int> answer, index;
+  bool nil, by_tag;
+  cchar *why;
+  if (!cg_has_attr_plan(pn, types, answer, index, &nil, &by_tag, &why)) {
+    codegen_fail(pn, "hasattr cannot be compiled: %s (issues/219)", why);
+    return true;
+  }
+  llvm::Type *i1 = llvm::Type::getInt1Ty(*TheContext);
+  llvm::Type *ptr_ty = llvm::PointerType::getUnqual(*TheContext);
+  llvm::Type *rty = sym_to_llvm_type(r->type);
+  auto as_result = [&](llvm::Value *b) -> llvm::Value * {
+    if (rty && rty->isIntegerTy() && rty != i1) return Builder->CreateZExt(b, rty);
+    return b;
+  };
+  bool all_static = !by_tag && (!types.n || answer[0] != CG_HAS_TEST);
+  if (all_static && (!nil || !types.n || answer[0] == CG_HAS_NO)) {
+    put_result(ctx, r, as_result(llvm::ConstantInt::get(i1, types.n && answer[0] == CG_HAS_YES)));
+    return true;
+  }
+  llvm::Value *obj = value_for_var(ctx, x);
+  if (!obj) return false;
+  llvm::Function *fn = Builder->GetInsertBlock()->getParent();
+  llvm::BasicBlock *done = llvm::BasicBlock::Create(*TheContext, "hasattr.done", fn);
+  std::vector<std::pair<llvm::Value *, llvm::BasicBlock *>> in;
+  if (nil) {
+    llvm::BasicBlock *some = llvm::BasicBlock::Create(*TheContext, "hasattr.obj", fn);
+    in.push_back({llvm::ConstantInt::getFalse(*TheContext), Builder->GetInsertBlock()});
+    Builder->CreateCondBr(Builder->CreateICmpEQ(obj, llvm::ConstantPointerNull::get(llvm::PointerType::getUnqual(*TheContext))),
+                          done, some);
+    Builder->SetInsertPoint(some);
+  }
+  llvm::Value *tag = by_tag ? Builder->CreateLoad(ptr_ty, obj, "classtag") : nullptr;
+  for (int k = 0; k < types.n; k++) {
+    llvm::BasicBlock *next = nullptr;
+    if (by_tag && k + 1 < types.n) {
+      llvm::BasicBlock *hit = llvm::BasicBlock::Create(*TheContext, "hasattr.class", fn);
+      next = llvm::BasicBlock::Create(*TheContext, "hasattr.next", fn);
+      Builder->CreateCondBr(Builder->CreateICmpEQ(tag, get_classtag_global(types[k]), "tagcmp"), hit, next);
+      Builder->SetInsertPoint(hit);
+    }
+    llvm::Value *v = answer[k] == CG_HAS_TEST ? Builder->CreateNot(llvm_unset_cond(types[k], index[k], obj))
+                                              : (llvm::Value *)llvm::ConstantInt::get(i1, answer[k] == CG_HAS_YES);
+    in.push_back({v, Builder->GetInsertBlock()});
+    Builder->CreateBr(done);
+    if (!by_tag) break;
+    if (next) Builder->SetInsertPoint(next);
+  }
+  if (!types.n) {
+    in.push_back({llvm::ConstantInt::getFalse(*TheContext), Builder->GetInsertBlock()});
+    Builder->CreateBr(done);
+  }
+  Builder->SetInsertPoint(done);
+  llvm::PHINode *phi = Builder->CreatePHI(i1, (unsigned)in.size(), "hasattr");
+  for (auto &p : in) phi->addIncoming(p.first, p.second);
+  put_result(ctx, r, as_result(phi));
+  return true;
+}
+
 static void emit_unset_guard(EmitCtx &ctx, PNode *pn, llvm::Value *obj, cchar *field) {
   Fun *rfun = ctx.fn ? cg_unset_raiser(ctx.fn, pn) : nullptr;
   if (!rfun) return;
@@ -1809,7 +1892,6 @@ static void emit_unset_guard(EmitCtx &ctx, PNode *pn, llvm::Value *obj, cchar *f
     codegen_fail(pn, "a checked attribute read whose raiser did not resolve to one function (issues/219)");
     return;
   }
-  llvm::Type *i64 = llvm::Type::getInt64Ty(*TheContext);
   llvm::Type *ptr_ty = llvm::PointerType::getUnqual(*TheContext);
   llvm::Function *fn = Builder->GetInsertBlock()->getParent();
   llvm::BasicBlock *unset_bb = llvm::BasicBlock::Create(*TheContext, "attr.unset", fn);
@@ -1824,20 +1906,7 @@ static void emit_unset_guard(EmitCtx &ctx, PNode *pn, llvm::Value *obj, cchar *f
       Builder->CreateCondBr(Builder->CreateICmpEQ(tag, get_classtag_global(cls[k]), "tagcmp"), hit_bb, next_bb);
       Builder->SetInsertPoint(hit_bb);
     }
-    llvm::StructType *st = sym_to_llvm_struct(cls[k]);
-    llvm::Value *unset = nullptr;
-    int repr = cg_unset_repr(cls[k], idx[k]);
-    if (repr == CG_UNSET_NULL || repr == CG_UNSET_SENTINEL) {
-      int si = llvm_fld(cls[k], idx[k]);
-      llvm::Value *fv = Builder->CreateLoad(ptr_ty, Builder->CreateStructGEP(st, obj, si), "field");
-      llvm::Value *mark = repr == CG_UNSET_NULL ? (llvm::Value *)llvm::ConstantPointerNull::get(llvm::PointerType::getUnqual(*TheContext))
-                                                : llvm_unset_sentinel();
-      unset = Builder->CreateICmpEQ(fv, mark, "unset");
-    } else {
-      llvm::Value *w = Builder->CreateLoad(i64, llvm_unset_word(st, cls[k], obj, idx[k]), "set_word");
-      llvm::Value *bit = Builder->CreateAnd(w, llvm::ConstantInt::get(i64, 1ull << (idx[k] % 64)));
-      unset = Builder->CreateICmpEQ(bit, llvm::ConstantInt::get(i64, 0), "unset");
-    }
+    llvm::Value *unset = llvm_unset_cond(cls[k], idx[k], obj);
     msgs.push_back({materialize_pyc_string(cg_unset_message(cls[k], field), -1), Builder->GetInsertBlock()});
     Builder->CreateCondBr(unset, unset_bb, by_tag ? next_bb : ok_bb, mdb.createBranchWeights(1, 1 << 20));
     if (k + 1 < cls.n) Builder->SetInsertPoint(next_bb);
@@ -2365,6 +2434,7 @@ static bool emit_send_strcat(EmitCtx &ctx, PNode *pn) {
 //             u32 len @-12, void* ptr @-8, char data[] @0})
 // issues/219: `type(x)` / `x.__class__` (see cg.cc's c_prim_typeof).
 static bool emit_send_typeof(EmitCtx &ctx, PNode *pn) {
+  if (pn->prim && pn->prim->index == P_prim_has_attr) return emit_has_attr(ctx, pn);  // issues/219
   if (!pn->prim || (pn->prim->index != P_prim_typeof && pn->prim->index != P_prim_class_name)) return false;
   int o = (pn->rvals.v[0]->sym == sym_primitive) ? 2 : 1;
   Var *x = pn->rvals[o];

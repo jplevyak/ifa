@@ -597,6 +597,15 @@ cchar *cg_unset_message(Sym *t, cchar *field);
 // must first compare the object's class tag (cg_has_classtag holds for all
 // of them: they are user classes).
 void cg_unset_arms(PNode *n, cchar *field, Vec<Sym *> &classes, Vec<int> &index, bool *by_tag);
+// issues/219: how `has_attr(x, sel)` reads at run time. For each type x
+// may hold other than None, its answer (CG_HAS_NO, CG_HAS_YES, or
+// CG_HAS_TEST: the field's set state, at `index`); `*nil` when x may be
+// None (whose answer is no); `*by_tag` when the answers differ between
+// types, so the object's class tag chooses. False, with `*why`, when the
+// answer cannot be computed (types that differ and have no tag).
+enum { CG_HAS_NO = 0, CG_HAS_YES = 1, CG_HAS_TEST = 2 };
+bool cg_has_attr_plan(PNode *n, Vec<Sym *> &types, Vec<int> &answer, Vec<int> &index, bool *nil, bool *by_tag,
+                      cchar **why);
 // issues/218: the exc_check IF that cg_raiser_exc_reload's move feeds.
 // A checked subscript's out-of-range arm jumps straight to this IF's
 // propagate (false) arm, so it never rejoins the in-range path. Null

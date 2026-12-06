@@ -75,6 +75,35 @@ static void apply_prim_raiser(PNode *p, EntrySet *es) {
 // frontend records on a class's prototype which fields every instance holds
 // once construction returns (Sym::construction_set_fields); a class it did
 // not analyse (a library class) has every field set.
+bool type_has_method(Sym *t, cchar *name) {
+  if (!t || !name) return false;
+  Sym *sel = if1->symbols.get(if1_cannonicalize_string(if1, name));
+  if (!sel) return false;
+  for (Sym *f : sel->specializers) {
+    if (!f || !f->is_fun || f->has.n < 2 || f->has[0]->must_specialize != sel) continue;
+    Sym *r = f->has[1]->must_specialize;
+    if (r && (r == t || r->specializers.set_in(t) || r->implementors.in(t))) return true;
+  }
+  return false;
+}
+
+int cs_has_member(CreationSet *cs, cchar *name) {
+  if (!cs || !cs->sym || !name) return CS_MEMBER_NO;
+  name = if1_cannonicalize_string(if1, name);
+  if (cs->sym->is_meta_type) {  // a class value: the class's attributes
+    Sym *cls = cs->sym->meta_type, *proto = cls ? cls->self : nullptr;
+    if (proto && proto != cls && proto->unset_analyzed)
+      return proto->class_attrs.set_in((char *)name) ? CS_MEMBER_YES : CS_MEMBER_NO;
+    if (cls)  // a library class: its members
+      for (Sym *m : cls->has)
+        if (m && m->name == name) return CS_MEMBER_YES;
+    return CS_MEMBER_NO;
+  }
+  if (cs->sym->type == sym_nil_type) return CS_MEMBER_NO;
+  if (!cs->var_map.get(name)) return type_has_method(cs->sym, name) ? CS_MEMBER_YES : CS_MEMBER_NO;
+  return cs_field_may_be_unset(cs, name) ? CS_MEMBER_MAYBE : CS_MEMBER_YES;
+}
+
 bool cs_field_may_be_unset(CreationSet *cs, cchar *name) {
   Sym *cls = cs ? cs->sym : nullptr;
   if (!cls || cls->type_kind != Type_RECORD || !name) return false;
@@ -815,6 +844,21 @@ switch (p->prim->index) {
           if (cs && cs->sym && !cs->sym->is_meta_type)
             type_violation(ATypeViolation_kind::PRIMITIVE_ARGUMENT, t, make_abstract_type(cs->sym), result);
         update_gen(result, make_abstract_type(sym_string));
+        break;
+      }
+      // issues/219: `hasattr(o, "f")`: True or False per receiver class,
+      // either for a field the class may leave unset.
+      case P_prim_has_attr: {
+        AVar *obj = make_AVar(p->rvals[2], es);
+        obj->arg_of_send.add(result);
+        Sym *sel = p->rvals[3]->sym;
+        cchar *name = sel ? (sel->name ? sel->name : sel->constant) : nullptr;
+        for (CreationSet *cs : obj->out->sorted) {
+          int m = cs_has_member(cs, name);
+
+          if (m != CS_MEMBER_NO) update_gen(result, fa->type_world.true_type);
+          if (m != CS_MEMBER_YES) update_gen(result, fa->type_world.false_type);
+        }
         break;
       }
       case P_prim_typeof_element: {
