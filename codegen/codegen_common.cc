@@ -245,7 +245,10 @@ Sym *cg_class_value_of(Sym *s) {
   if (s && s->is_meta_type) s = s->meta_type;
   if (!s || s->type_kind != Type_RECORD || s->is_system_type || !s->name || s->is_vector) return nullptr;
   Sym *f = cg_tag_family(s);
-  if (!f || f->is_system_type || f == sym_tuple || f == sym_list || sym_tuple->specializers.set_in(f)) return nullptr;
+  if (!f || f->is_system_type || f == sym_tuple || f == sym_list) return nullptr;
+  // issues/220: a class whose instances are tuples (a NamedTuple) is a class
+  // like any other; a tuple clone or a builtin tuple object is not.
+  if (sym_tuple->specializers.set_in(f) && !(f->self && f->self != f)) return nullptr;
   return f;
 }
 
@@ -1740,7 +1743,9 @@ bool poly_dispatch_is_nil_receiver(Fun *candidate, PNode *pn, int *rval_idx) {
 static bool cg_is_tuple_type(Sym *t) {
   if (!t || !t->creators.n) return false;
   Sym *k = t->creators[0]->sym;
-  return k == sym_tuple || (k && k->type == sym_tuple);
+  if (k == sym_tuple || (k && k->type == sym_tuple)) return true;
+  // issues/220: an instance of a tuple subclass (a NamedTuple).
+  return is_tuple_instance_cs(t->creators[0]);
 }
 
 // See codegen_common.h.
@@ -3980,6 +3985,10 @@ void cg_elide_unread_slots(FA *fa) {
     // except what the runtime indexes", not "only what looks like a user
     // class".
     if (cs->sym == sym_list || cs->sym->is_vector || sym_list->specializers.set_in(cs->sym)) continue;
+    // issues/220: an instance of a tuple subclass shares `cs->sym` with its
+    // class's prototype, whose slot i is a method; the verdict for that
+    // slot is not about the tuple's element i, which the runtime indexes.
+    if (is_tuple_instance_cs(cs)) continue;
     if (t->type_kind == Type_FUN) continue;
     // PYC_ELIDE_SLOTS=2 (experiment): skip any class that participates
     // in a union receiver at all. Eliding shrinks a struct, and a blind

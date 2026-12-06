@@ -497,6 +497,15 @@ static bool is_clone_methods_per_cs(Sym *s) {
 
 static void feed_export_formals(CreationSet *cs);  // ifa/issues/212
 
+bool is_tuple_sym(Sym *s) {
+  return s && (s == sym_tuple || (sym_tuple && sym_tuple->specializers.set_in(s)));
+}
+
+bool is_tuple_instance_cs(CreationSet *cs) {
+  if (!cs || !is_tuple_sym(cs->sym)) return false;
+  return !(cs->sym->self && cs->creation_var && cs->creation_var->sym == cs->sym->self);
+}
+
 CreationSet *creation_point(AVar *v, Sym *s, int arity) {
   dbg_cs_route = nullptr;
   CreationSet *cs = v->cs_map ? v->cs_map->get(s) : 0;
@@ -597,7 +606,12 @@ CreationSet *creation_point(AVar *v, Sym *s, int arity) {
   // been silent and would have looked like "more merging" rather than like
   // a regression. Mode 1 is the only one that merges tuples, so the test
   // belongs on it.
-  if (csdcpa1_enabled() && !(csdcpa1_enabled() >= 2 && s == sym_tuple) && !is_clone_methods_per_cs(s)) {
+  // issues/220: an instance of a tuple subclass is a tuple here too (its
+  // prototype is not, and is handled as any class's below).
+  if (csdcpa1_enabled() &&
+      !(csdcpa1_enabled() >= 2 &&
+        (s == sym_tuple || (is_tuple_sym(s) && !(v->var && s->self && v->var->sym == s->self)))) &&
+      !is_clone_methods_per_cs(s)) {
     // ifa/135: a class's PROTOTYPE is not an instance of it, and must not
     // share its contour.
     //
@@ -934,6 +948,9 @@ Lunique:
   cs->creation_var = v->var;  // the mold route and the prototype test read this
   if (cur_split_stage >= 0 && cur_split_stage < FA::kNumFAPassStages) ++fa->dbg_stage_csmint[cur_split_stage];
   s->creators.add(cs);
+  // issues/220: a tuple subclass's `has` is its class's members, which an
+  // instance does not hold as positions; make_kind fills the elements.
+  if (!is_tuple_instance_cs(cs))
   for (Sym *h : s->has) {
     assert(h->var);
     AVar *iv = unique_AVar(h->var, cs);
@@ -1914,7 +1931,7 @@ void vector_elems(int rank, PNode *p, AVar *ae, AVar *elem, AVar *container, int
   set_container(e, container);
   if (rank > 0) {
     for (CreationSet *cs : e->out->sorted) {
-      if (cs->sym != sym_tuple)
+      if (!is_tuple_instance_cs(cs))
         flow_vars(e, elem);
       else {
         e->arg_of_send.add(container);
@@ -2491,8 +2508,11 @@ void structural_assignment(CreationSet *new_cs, CreationSet *cs, PNode *p, Entry
       flow_vars(tval, get_element_avar(new_cs));
     }
   }
-  fill_tvals(es->fun, p, o + cs->sym->has.n);
-  for (int i = 0; i < cs->sym->has.n; i++) {
+  // issues/220: an instance of a tuple subclass has positional elements
+  // only; its class's `has` are the prototype's slots.
+  int nhas = is_tuple_instance_cs(cs) ? 0 : cs->sym->has.n;
+  fill_tvals(es->fun, p, o + nhas);
+  for (int i = 0; i < nhas; i++) {
     Sym *h = cs->sym->has[i];
     AVar *iv = unique_AVar(h->var, cs);
     AVar *tval = make_AVar(p->tvals[o + i], es);
@@ -2513,7 +2533,7 @@ void structural_assignment(CreationSet *new_cs, CreationSet *cs, PNode *p, Entry
       flow_vars(tval, niv);
     if (mix) flow_vars(tval, get_element_avar(new_cs));
   }
-  for (int i = cs->sym->has.n; i < cs->vars.n; i++) {
+  for (int i = nhas; i < cs->vars.n; i++) {
     fill_tvals(es->fun, p, o + cs->vars.n);
     AVar *tval = make_AVar(p->tvals[o + i], es);
     flow_vars(cs->vars[i], tval);
@@ -4544,7 +4564,7 @@ static void collect_var_type_violations() {
           // Sequences only. The frontend also lowers other record accesses
           // (closures, instances) through index_object; those are not user
           // indexing and have their own layout rules.
-          if (cs->sym != sym_tuple && cs->sym != sym_list) continue;
+          if (!is_tuple_instance_cs(cs) && cs->sym != sym_list) continue;
           int i;
           if (get_obj_index(index, &i, cs->vars.n)) continue;
           // Only when the fields' UNION has no representation: a NUMERIC
@@ -5998,7 +6018,7 @@ static ESSplitDecision *decide_entry_set_split(AVar *av, int fsetters, int fmark
       std::map<void *, std::set<int>> arities_by_elem;  // element AType -> arities
       int nhomo = 0, nhet = 0;
       for (CreationSet *c : part->sorted) {
-        if (!c->sym || c->sym != sym_tuple) continue;
+        if (!c->sym || !is_tuple_instance_cs(c)) continue;
         AType *first = nullptr;
         bool homo = true;
         int n = 0;
@@ -6022,7 +6042,7 @@ static ESSplitDecision *decide_entry_set_split(AVar *av, int fsetters, int fmark
       int nlist = 0, ntuple = 0, nhomo = 0, nhet = 0;
       for (CreationSet *c : part->sorted) {
         if (!c->sym) continue;
-        if (c->sym == sym_tuple) {
+        if (is_tuple_instance_cs(c)) {
           ++ntuple;
           AType *first = nullptr;
           bool homo = true;
@@ -9232,7 +9252,7 @@ static int split_owner_of_demanded(CreationSet *I, bool dbg, bool allow_defs1 = 
       Vec<CreationSet *> elem_css;
       int n_cont = 0;
       for (CreationSet *c : v->out->type->sorted) {
-        if (c && c->sym == sym_tuple && c->static_arity >= 0) {
+        if (c && is_tuple_instance_cs(c) && c->static_arity >= 0) {
           if (arity0 == -2) arity0 = c->static_arity;
           else if (arity0 != c->static_arity) return true;
         }

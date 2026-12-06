@@ -1046,6 +1046,13 @@ int cs_has_member(CreationSet *cs, cchar *name);
 // function dispatched on that selector whose receiver formal `t` matches?
 // How a builtin type (list, str) has its methods: they are not members.
 bool type_has_method(Sym *t, cchar *name);
+// issues/220: a tuple, or a class whose instances are tuples (a NamedTuple).
+// Its CreationSets are positional: `vars` are the elements `make` gives it,
+// and the class's members (`Sym::has`, the prototype's slots) are not.
+bool is_tuple_sym(Sym *s);
+// ...and a CreationSet that is an INSTANCE of one: not the class's prototype,
+// which holds the class's attributes as named slots like any class's.
+bool is_tuple_instance_cs(CreationSet *cs);
 // issues/219: the member name selector value `sel` names (a symbol, or a
 // constant string), or null when the analysis does not know it.
 cchar *selector_cs_name(CreationSet *sel);

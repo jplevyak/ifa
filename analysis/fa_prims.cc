@@ -344,6 +344,26 @@ switch (p->prim->index) {
             // the class's attribute for its INSTANCES. Left to the selector
             // dispatch below.
             if (has_meta_method(sel->sym, ocs)) continue;
+            // issues/220: an instance of a tuple subclass holds only its
+            // elements; its class's attributes stay on the prototype, as
+            // CPython's do. DATA found there answers the read (and shadows
+            // an inherited method, ifa/130 A1); a method is left to the
+            // selector dispatch below, which binds it to the instance.
+            if (ocs && ocs->sym != sym_tuple && is_tuple_instance_cs(ocs) && ocs->sym->self &&
+                ocs->sym->self != ocs->sym && ocs->sym->self->var) {
+              AVar *pav = make_AVar(ocs->sym->self->var, es);
+              pav->arg_of_send.add(result);
+              for (CreationSet *pcs : pav->out->sorted) {
+                AVar *iv = pcs ? pcs->var_map.get(symbol) : nullptr;
+                if (!iv) continue;
+                iv->arg_of_send.add(result);
+                if (iv->out->n && type_intersection(iv->out, fa->type_world.function_type) == fa->type_world.bottom_type) {
+                  meta_answered.set_add(ocs);
+                  flow_vars(iv, result);
+                }
+              }
+              continue;
+            }
             if (proto_css(ocs, protos)) {
               for (CreationSet *pcs : protos) {
                 AVar *iv = pcs->var_map.get(symbol);
@@ -757,11 +777,14 @@ switch (p->prim->index) {
       case P_prim_merge: {
         AVar *thing1 = make_AVar(p->rvals[p->rvals.n - 2], es);
         AVar *thing2 = make_AVar(p->rvals[p->rvals.n - 1], es);
+        // issues/220: what a builtin operation builds from an instance of a
+        // tuple subclass (a slice, `+`, `*`) is a plain tuple, as in CPython.
+        auto made = [](CreationSet *c) { return is_tuple_instance_cs(c) ? sym_tuple : c->sym; };
         for (CreationSet *cs : thing1->out->sorted) {
-          CreationSet *new_cs = creation_point(result, cs->sym);
+          CreationSet *new_cs = creation_point(result, made(cs));
           structural_assignment(new_cs, cs, p, es, true);
           for (CreationSet *cs2 : thing2->out->sorted) {
-            if (cs->sym == cs2->sym) structural_assignment(new_cs, cs2, p, es, true);
+            if (made(cs) == made(cs2)) structural_assignment(new_cs, cs2, p, es, true);
           }
         }
         break;
