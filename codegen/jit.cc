@@ -27,6 +27,8 @@
 #include "llvm/ExecutionEngine/Orc/LLJIT.h"
 #include "llvm/ExecutionEngine/Orc/ThreadSafeModule.h"
 #include "llvm/ExecutionEngine/Orc/ExecutionUtils.h"
+#include "llvm/ExecutionEngine/Orc/CompileUtils.h"
+#include "llvm/ExecutionEngine/ObjectCache.h"
 #include "llvm/Support/Error.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/MemoryBuffer.h"
@@ -132,7 +134,11 @@ static int llvm_jit_execute_impl(int argc, char **argv, bool do_fork) {
   int status = 0;
   if (waitpid(pid, &status, 0) < 0)
     fail("JIT: waitpid failed: %s", strerror(errno));
-  return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+  // A signal is 128 + its number, as a shell reports it, so a caller can
+  // say which (a crash is not an exit(1)).
+  if (WIFEXITED(status)) return WEXITSTATUS(status);
+  if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
+  return 1;
 }
 
 int llvm_jit_execute(int argc, char **argv) { return llvm_jit_execute_impl(argc, argv, true); }
@@ -142,14 +148,137 @@ int llvm_jit_execute_in_process(int argc, char **argv) {
 }
 
 struct LLVMJitModule {
+  // Before `jit`, so the JIT (which may compile through it) goes first.
+  std::unique_ptr<llvm::ObjectCache> cache;
   std::unique_ptr<llvm::orc::LLJIT> jit;
   int (*entry)(int, char **) = nullptr;
 };
+
+// Where the next persistent compile writes its object ("" for nowhere), and
+// the header the file starts with.
+static std::string persistent_object_out, persistent_object_header;
+
+void llvm_jit_set_persistent_object_out(const char *path, const char *header) {
+  persistent_object_out = path ? path : "";
+  persistent_object_header = header ? header : "";
+}
+
+namespace {
+// Writes the object LLJIT compiles to `path`; never supplies one (a cached
+// object is loaded whole, by llvm_jit_load_persistent_object).
+class WriteObjectCache : public llvm::ObjectCache {
+ public:
+  WriteObjectCache(std::string path, std::string header) : path_(std::move(path)), header_(std::move(header)) {}
+  void notifyObjectCompiled(const llvm::Module *, llvm::MemoryBufferRef obj) override {
+    std::string tmp = path_ + ".tmp." + std::to_string(getpid());
+    std::error_code ec;
+    {
+      llvm::raw_fd_ostream os(tmp, ec, llvm::sys::fs::OF_None);
+      if (ec) return;
+      os << header_;
+      os.write(obj.getBufferStart(), obj.getBufferSize());
+      if (os.has_error()) {
+        os.clear_error();
+        ec = std::make_error_code(std::errc::io_error);
+      }
+    }
+    if (ec || std::rename(tmp.c_str(), path_.c_str()) != 0) llvm::sys::fs::remove(tmp);
+  }
+  std::unique_ptr<llvm::MemoryBuffer> getObject(const llvm::Module *) override { return nullptr; }
+
+ private:
+  std::string path_, header_;
+};
+
+// An LLJIT that resolves the process's own symbols (the meta primitives),
+// compiling through `cache` when it is set.
+std::unique_ptr<llvm::orc::LLJIT> make_persistent_jit(llvm::ObjectCache *cache) {
+  llvm::InitializeNativeTarget();
+  llvm::InitializeNativeTargetAsmPrinter();
+  llvm::InitializeNativeTargetAsmParser();
+  llvm::orc::LLJITBuilder builder;
+  builder.setNumCompileThreads(0);
+  if (cache) {
+    builder.setCompileFunctionCreator(
+        [cache](llvm::orc::JITTargetMachineBuilder jtmb)
+            -> llvm::Expected<std::unique_ptr<llvm::orc::IRCompileLayer::IRCompiler>> {
+          auto tm = jtmb.createTargetMachine();
+          if (!tm) return tm.takeError();
+          return std::make_unique<llvm::orc::TMOwningSimpleCompiler>(std::move(*tm), cache);
+        });
+  }
+  auto jit_exp = builder.create();
+  if (!jit_exp) {
+    llvm::consumeError(jit_exp.takeError());
+    return nullptr;
+  }
+  auto jit = std::move(*jit_exp);
+  char prefix = jit->getDataLayout().getGlobalPrefix();
+  auto gen = llvm::orc::DynamicLibrarySearchGenerator::GetForCurrentProcess(prefix);
+  if (!gen) {
+    llvm::consumeError(gen.takeError());
+    return nullptr;
+  }
+  jit->getMainJITDylib().addGenerator(std::move(*gen));
+  return jit;
+}
+}  // namespace
+
+LLVMJitModule *llvm_jit_load_persistent_object(const char *path, const char *header) {
+  if (!path || !*path) return nullptr;
+  auto mb = llvm::MemoryBuffer::getFile(path);
+  if (!mb) return nullptr;
+  llvm::StringRef data = (*mb)->getBuffer();
+  llvm::StringRef want = header ? header : "";
+  if (!data.starts_with(want) || data.size() == want.size()) return nullptr;
+  auto obj = llvm::MemoryBuffer::getMemBufferCopy(data.substr(want.size()), path);
+  auto jit = make_persistent_jit(nullptr);
+  if (!jit) return nullptr;
+  if (auto err = jit->addObjectFile(std::move(obj))) {
+    llvm::consumeError(std::move(err));
+    return nullptr;
+  }
+  auto sym = jit->lookup("main");
+  if (!sym) {
+    llvm::consumeError(sym.takeError());
+    return nullptr;
+  }
+  auto mod = std::make_unique<LLVMJitModule>();
+  mod->jit = std::move(jit);
+  mod->entry = sym->toPtr<int (*)(int, char **)>();
+  return mod.release();
+}
 
 LLVMJitModule *llvm_jit_compile_persistent() {
   llvm::InitializeNativeTarget();
   llvm::InitializeNativeTargetAsmPrinter();
   llvm::InitializeNativeTargetAsmParser();
+
+  std::string out = std::move(persistent_object_out), header = std::move(persistent_object_header);
+  persistent_object_out.clear();
+  persistent_object_header.clear();
+  if (!out.empty()) {
+    // The object cache outlives the compile: the JIT module owns it.
+    auto cache = std::make_unique<WriteObjectCache>(out, header);
+    auto jit = make_persistent_jit(cache.get());
+    if (jit) {
+      auto mod = std::make_unique<LLVMJitModule>();
+      mod->jit = std::move(jit);
+      mod->cache = std::move(cache);
+      if (!jit_module_from_cache) {
+        bool linked_runtime;
+        llvm_optimize_module(false, &linked_runtime);
+      }
+      jit_module_from_cache = false;
+      auto tsm = llvm::orc::ThreadSafeModule(std::move(TheModule), std::move(TheContext));
+      if (auto err = mod->jit->addIRModule(std::move(tsm)))
+        fail("JIT addIRModule: %s", llvm::toString(std::move(err)).c_str());
+      auto sym = mod->jit->lookup("main");
+      if (!sym) fail("JIT lookup 'main': %s", llvm::toString(sym.takeError()).c_str());
+      mod->entry = sym->toPtr<int (*)(int, char **)>();
+      return mod.release();
+    }
+  }
 
   auto jit_exp = llvm::orc::LLJITBuilder().setNumCompileThreads(0).create();
   if (!jit_exp) fail("JIT: %s", llvm::toString(jit_exp.takeError()).c_str());

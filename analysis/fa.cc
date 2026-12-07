@@ -316,6 +316,10 @@ static inline bool restrict_pred_keeps(AVar *v, CreationSet *cs) {
       return cs && v->restrict_pred_cls && cs_has_member(cs, v->restrict_pred_cls->name) != CS_MEMBER_NO;
     case RP_MayLackMember:
       return cs && v->restrict_pred_cls && cs_has_member(cs, v->restrict_pred_cls->name) != CS_MEMBER_YES;
+    case RP_FrontendTest:
+      return cs && if1->callback->narrowing_test_holds(v->restrict_pred_cls, cs);
+    case RP_NotFrontendTest:
+      return cs && !if1->callback->narrowing_test_holds(v->restrict_pred_cls, cs);
     default:
       return true;
   }
@@ -3267,6 +3271,14 @@ static void add_pnode_constraints(PNode *p, EntrySet *es, Vec<PNode *> &done) {
           }
         }
       }
+      // A frontend's own test (IFACallbacks::narrowing_test).
+      Sym *frontend_arg = nullptr;
+      if (iso_def && !operand_var) {
+        if (Var *ov = if1->callback->narrowing_test(iso_def, &frontend_arg))
+          operand_var = ov;
+        else
+          frontend_arg = nullptr;
+      }
       if (operand_var) {
         AVar *operand_av = make_AVar(operand_var, es);
         AType *tt = fa->type_world.bottom_type;
@@ -3310,6 +3322,16 @@ static void add_pnode_constraints(PNode *p, EntrySet *es, Vec<PNode *> &done) {
             }
             if (matches) tt = type_union(tt, make_AType(cs1));
             else ft = type_union(ft, make_AType(cs1));
+          }
+        } else if (frontend_arg) {
+          narrow_pred_cls = frontend_arg;
+          narrow_true_pred = RP_FrontendTest;
+          narrow_false_pred = RP_NotFrontendTest;
+          for (CreationSet *cs1 : operand_av->out->sorted) {
+            if (if1->callback->narrowing_test_holds(frontend_arg, cs1))
+              tt = type_union(tt, make_AType(cs1));
+            else
+              ft = type_union(ft, make_AType(cs1));
           }
         } else if (is_none_check || is_not_none_check) {
           // `x is None` / `x is not None`: True for None CSes,
@@ -13462,7 +13484,11 @@ static void remove_unused_closures(Var *v) {
       for (CreationSet *cs : av->out->sorted) if (cs->sym == sym_closure && !cs->closure_used) {
         Vec<CreationSet *> css;
         for (CreationSet *cs : av->out->sorted) {
-          if (cs->sym == sym_closure && !cs->closure_used) continue;
+          if (cs->sym == sym_closure && !cs->closure_used) {
+            if (!av->unused_closures) av->unused_closures = new Vec<CreationSet *>;
+            av->unused_closures->add(cs);  // `sorted`: one each, in order
+            continue;
+          }
           css.add(cs);
         }
         av->out = make_AType(css);

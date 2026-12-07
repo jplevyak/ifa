@@ -257,7 +257,11 @@ frontend/python.g.d_parser.cc: frontend/python.g $(DPARSER_DEPS)
 ifneq ($(DPARSER_DIR),)
 $(DPARSER_LIB):
 	$(MAKE) -C $(DPARSER_DIR) D_USE_GC=1 libdparse_gc.a make_dparser
+# Its own recipe: a parent project may build only the archive, and with no
+# recipe make's built-in `%: %.c` compiled make_dparser.c with ifa's C++
+# flags (`-std=c++23` on a C file).
 $(MAKE_DPARSER): | $(DPARSER_LIB)
+	$(MAKE) -C $(DPARSER_DIR) D_USE_GC=1 make_dparser
 # Relink the executables when the archive changes.
 $(IFA) ifa-test: $(DPARSER_LIB)
 endif

@@ -13,6 +13,8 @@ class MPosition;
 class AVar;
 class AType;
 class EntrySet;
+class Var;
+class CreationSet;
 
 /*
   Interface object between analysis symbols (Sym) and front end symbols
@@ -111,6 +113,17 @@ class IFACallbacks : public gc {
   // narrowed branches on an odd number of -1s. The default, 0, peels
   // nothing.
   virtual int narrowing_wrapper_polarity(Sym *selector) { return 0; }
+  // A frontend's own narrowing tests, for the same per-branch narrowing:
+  // when `def` (the PNode defining an `if`'s condition, through moves and
+  // truth wrappers) is one, return the Var it tests and set *arg to what
+  // it tests against (a constant, say); otherwise nullptr. FA then keeps,
+  // on the true branch, the operand's CreationSets for which
+  // narrowing_test_holds(arg, cs) is true, and the rest on the false
+  // branch, re-evaluated as CreationSets arrive (RP_FrontendTest). The
+  // default recognizes none (langwb: `closure_is(v, id)`, a closure or
+  // function made from one lambda).
+  virtual Var *narrowing_test(PNode *def, Sym **arg) { return nullptr; }
+  virtual bool narrowing_test_holds(Sym *arg, CreationSet *cs) { return true; }
   virtual int formal_to_generic(Sym *s, Sym **ret_generic, int *ret_bind_to_value) { return false; }
   virtual Sym *instantiate(Sym *, Map<Sym *, Sym *> &substitutions) { return 0; }
   virtual Fun *order_wrapper(Fun *, Map<MPosition *, MPosition *> &substitutions) { return 0; }

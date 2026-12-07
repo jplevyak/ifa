@@ -188,6 +188,15 @@ code that does:
   found".  Today: not yet wired; emitter may just emit
   an unreachable.  See issue 029 for the indirect-
   dispatch fix.
+- **Integer division or remainder by zero**: LLVM's `sdiv`/`srem`
+  by zero (and `INT_MIN / -1`) are undefined, so the emitter tests the
+  divisor: zero calls a private `_CG_div_by_zero` in the module, which
+  writes `file:line: error: integer division by zero` to stderr and
+  exits with status 1; -1 wraps (`x / -1` is `0 - x`, `x % -1` is 0).
+  The embedder may map the file name (`llvm_codegen_display_path`).
+  The inliner gives an inlined primitive the callee's location, so the
+  line is the division's, not the call's. The C backend still divides
+  with C's `/` (SIGFPE).
 - **Type violation surviving FA**: if `fruntime_errors`
   is on, runtime checks emitted; otherwise emission
   proceeds with a best-effort cast.

@@ -5,6 +5,10 @@
 
 void llvm_codegen_print_ir(FILE *fp, FA *fa, Fun *main, cchar *input_filename);
 void llvm_codegen_write_ir(FA *fa, Fun *main, cchar *filename);
+// The source file a run-time error message names (a division by zero),
+// from a Code's pathname: the embedder may map its own names (langwb's
+// "<input>" for the main program). Null: the pathname as it is.
+extern cchar *(*llvm_codegen_display_path)(cchar *pathname);
 int llvm_codegen_compile(cchar *filename);
 
 // JIT-execute the module built by the most recent llvm_codegen_write_ir
@@ -25,6 +29,16 @@ struct LLVMJitModule;
 LLVMJitModule *llvm_jit_compile_persistent();
 int llvm_jit_call_persistent(LLVMJitModule *mod, int argc, char **argv);
 void llvm_jit_free_persistent(LLVMJitModule *mod);
+// A persistent module's machine code, cached as a file (langwb's meta
+// modules): `header` (the full key: the file's name need not say which
+// build wrote it), then the object. `llvm_jit_set_persistent_object_out(
+// path, header)`: the next llvm_jit_compile_persistent() also writes its
+// object there (to a temporary, then renamed, so a reader never sees half a
+// file); null or "" for none. `llvm_jit_load_persistent_object(path,
+// header)`: a module from such a file, or null (no file, another key, or an
+// object LLJIT can't link: compile instead).
+void llvm_jit_set_persistent_object_out(const char *path, const char *header);
+LLVMJitModule *llvm_jit_load_persistent_object(const char *path, const char *header);
 
 // Stage-2 REPL bitcode cache.
 // llvm_jit_cache_path: set by the caller (repl.cc) before calling

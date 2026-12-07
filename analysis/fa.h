@@ -345,6 +345,8 @@ enum AVarRestrictPred {
   // issues/219: `has_attr(x, sel)`, restrict_pred_cls the selector symbol.
   RP_MayHaveMember,  // keep cs if cs_has_member(cs, sel) != CS_MEMBER_NO
   RP_MayLackMember,  // keep cs if cs_has_member(cs, sel) != CS_MEMBER_YES
+  RP_FrontendTest,     // keep cs if callback->narrowing_test_holds(restrict_pred_cls, cs)
+  RP_NotFrontendTest,  // keep cs if !callback->narrowing_test_holds(restrict_pred_cls, cs)
 };
 
 class AVar : public gc {
@@ -358,6 +360,10 @@ class AVar : public gc {
   AType *gen;
   AType *in;
   AType *out;
+  // The closures remove_unused_closures() took out of `out` (made, never
+  // applied): gone from the program, kept for a frontend's account of
+  // what the value was (langwb's analysis queries).
+  Vec<CreationSet *> *unused_closures = nullptr;
   AType *restrict;
   AVarRestrictPred restrict_pred;
   Sym *restrict_pred_cls;

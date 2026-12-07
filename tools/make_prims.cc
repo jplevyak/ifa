@@ -169,12 +169,17 @@ int main(int argc, char *argv[]) {
   fprintf(hfp, "#define _prim_data_H\n\n");
   fprintf(hfp, "class Prim;\n\n");
   declare_data(lines);
+  // Every primitive's name, for a front end that must not reuse one.
+  fprintf(hfp, "extern const char *const prim_names[];  // nullptr-terminated\n");
   fprintf(hfp, "#endif\n");
   fclose(hfp);
 
   fp = fopen("prim_data.cc", "w");
   fprintf(fp, "#include \"prim_data_incs.h\"\n\n");
   define_data(lines);
+  fprintf(fp, "\nconst char *const prim_names[] = {\n");
+  for (auto l : lines) fprintf(fp, "  %s,\n", l->string);
+  fprintf(fp, "  nullptr};\n");
   fprintf(fp, "\nvoid prim_init(Primitives *p, IF1 *if1) {\n");
   fprintf(fp, "  char *n;\n");
   build_data(lines);

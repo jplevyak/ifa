@@ -23,6 +23,7 @@
 
 #include "codegen/llvm_internal.h"
 #include "codegen/codegen_common.h"
+#include "codegen/llvm.h"
 #include "builtin.h"  // sym_bool, sym_int32, sym_string, etc.
 #include "fa.h"
 #include "fun.h"
@@ -43,11 +44,15 @@
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/IRBuilder.h"
+#include "llvm/IR/MDBuilder.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Intrinsics.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/Type.h"
 #include "llvm/IR/Verifier.h"
+
+// See llvm.h.
+cchar *(*llvm_codegen_display_path)(cchar *pathname) = nullptr;
 
 namespace {
 
@@ -1303,6 +1308,70 @@ static void emit_salvage_trap(EmitCtx &ctx, cchar *kind, Var *dst_v = nullptr) {
   }
 }
 
+// Integer `/` and `%` by zero are undefined in LLVM (`sdiv x, 0` is poison:
+// the program read garbage, and a branch on it crashed), as is INT_MIN / -1.
+// A zero divisor stops the program with a message naming the source line
+// (a private function in the module, so no runtime library must supply
+// it); -1 wraps (`x / -1` is `0 - x`, `x % -1` is 0). Returns the divisor
+// to divide by (never 0 or -1) and sets `*neg1` to "the divisor is -1".
+static llvm::Function *get_div_zero_fn() {
+  const char *name = "_CG_div_by_zero";
+  if (llvm::Function *f = TheModule->getFunction(name)) return f;
+  llvm::Type *i32 = llvm::Type::getInt32Ty(*TheContext);
+  llvm::Type *i64 = llvm::Type::getInt64Ty(*TheContext);
+  llvm::Type *ptr = llvm::PointerType::getUnqual(*TheContext);
+  llvm::Type *void_ty = llvm::Type::getVoidTy(*TheContext);
+  llvm::Function *f = llvm::Function::Create(llvm::FunctionType::get(void_ty, {ptr, i64}, false),
+                                             llvm::Function::PrivateLinkage, name, TheModule.get());
+  f->setDoesNotReturn();
+  f->addFnAttr(llvm::Attribute::Cold);
+  f->addFnAttr(llvm::Attribute::NoInline);
+  llvm::IRBuilder<> b(llvm::BasicBlock::Create(*TheContext, "entry", f));
+  llvm::Function *write_fn = get_runtime_helper("write", i64, {i32, ptr, i64});
+  llvm::Function *exit_fn = get_runtime_helper("exit", void_ty, {i32});
+  // The program may have declared these itself (MLite's `exit(i64)`):
+  // call them as declared.
+  auto call = [&](llvm::Function *fn, std::vector<llvm::Value *> args) {
+    llvm::FunctionType *ft = fn->getFunctionType();
+    for (size_t i = 0; i < args.size() && i < ft->getNumParams(); ++i) {
+      llvm::Type *want = ft->getParamType(i);
+      if (args[i]->getType() != want && args[i]->getType()->isIntegerTy() && want->isIntegerTy())
+        args[i] = b.CreateSExtOrTrunc(args[i], want);
+    }
+    b.CreateCall(fn, args);
+  };
+  call(write_fn, {llvm::ConstantInt::get(i32, 2), f->getArg(0), f->getArg(1)});
+  call(exit_fn, {llvm::ConstantInt::get(i32, 1)});
+  b.CreateUnreachable();
+  return f;
+}
+
+static llvm::Value *guard_int_divisor(PNode *pn, llvm::Value *rhs, llvm::Value **neg1) {
+  llvm::Type *ty = rhs->getType();
+  llvm::Value *is_zero = Builder->CreateICmpEQ(rhs, llvm::ConstantInt::get(ty, 0), "div.zero");
+  llvm::Function *cur = Builder->GetInsertBlock()->getParent();
+  llvm::BasicBlock *zero_bb = llvm::BasicBlock::Create(*TheContext, "div.by_zero", cur);
+  llvm::BasicBlock *ok_bb = llvm::BasicBlock::Create(*TheContext, "div.ok", cur);
+  Builder->CreateCondBr(is_zero, zero_bb, ok_bb,
+                        llvm::MDBuilder(*TheContext).createBranchWeights(1, 1000000));
+  Builder->SetInsertPoint(zero_bb);
+  char msg[512];
+  cchar *file = pn->code ? pn->code->pathname() : nullptr;
+  if (file && llvm_codegen_display_path) file = llvm_codegen_display_path(file);
+  int line = pn->code ? pn->code->line() : 0;
+  if (file && *file && line > 0)
+    snprintf(msg, sizeof(msg), "%s:%d: error: integer division by zero\n", file, line);
+  else
+    snprintf(msg, sizeof(msg), "error: integer division by zero\n");
+  llvm::Value *text = Builder->CreateGlobalString(msg, "div.zero.msg");
+  Builder->CreateCall(get_div_zero_fn(),
+                      {text, llvm::ConstantInt::get(llvm::Type::getInt64Ty(*TheContext), strlen(msg))});
+  Builder->CreateUnreachable();
+  Builder->SetInsertPoint(ok_bb);
+  *neg1 = Builder->CreateICmpEQ(rhs, llvm::ConstantInt::getSigned(ty, -1), "div.neg1");
+  return Builder->CreateSelect(*neg1, llvm::ConstantInt::get(ty, 1), rhs);
+}
+
 // `**`, matching pyc_c_runtime.h's _CG_prim_pow: int ** int is exact
 // (_CG_int_pow), and anything else is libm's pow on doubles. There was
 // no handler at all -- `**` is not in cg_binop_family, and the default
@@ -1405,8 +1474,14 @@ bool emit_send_binop(EmitCtx &ctx, PNode *pn) {
                      : Builder->CreateMul(lhs, rhs, "", false, int_op_is_nsw(dst_v, lhs));
       break;
     case P_prim_div:
-      res = is_float ? Builder->CreateFDiv(lhs, rhs)
-                     : Builder->CreateSDiv(lhs, rhs);
+      if (is_float) {
+        res = Builder->CreateFDiv(lhs, rhs);
+      } else {
+        llvm::Value *neg1 = nullptr;
+        llvm::Value *d = guard_int_divisor(pn, rhs, &neg1);
+        res = Builder->CreateSelect(neg1, Builder->CreateSub(llvm::ConstantInt::get(lhs->getType(), 0), lhs),
+                                    Builder->CreateSDiv(lhs, d));
+      }
       break;
     case P_prim_mod: {
       // Same fix as pyc_c_runtime.h's _CG_prim_mod (issues/041): LLVM's
@@ -1417,8 +1492,15 @@ bool emit_send_binop(EmitCtx &ctx, PNode *pn) {
       // `-7 % 3` giving -1 instead of Python's 2). Apply the standard
       // truncated-to-floored adjustment via select, no new blocks
       // needed.
-      llvm::Value *rem = is_float ? Builder->CreateFRem(lhs, rhs)
-                                   : Builder->CreateSRem(lhs, rhs);
+      llvm::Value *rem = nullptr;
+      if (is_float) {
+        rem = Builder->CreateFRem(lhs, rhs);
+      } else {
+        llvm::Value *neg1 = nullptr;
+        llvm::Value *d = guard_int_divisor(pn, rhs, &neg1);
+        rem = Builder->CreateSelect(neg1, llvm::ConstantInt::get(lhs->getType(), 0),
+                                    Builder->CreateSRem(lhs, d));
+      }
       llvm::Value *zero = is_float ? (llvm::Value *)llvm::ConstantFP::get(lhs->getType(), 0.0)
                                     : (llvm::Value *)llvm::ConstantInt::get(lhs->getType(), 0);
       llvm::Value *rem_nonzero = is_float ? Builder->CreateFCmpUNE(rem, zero)  // C's !=
@@ -2004,6 +2086,58 @@ bool emit_send_index_load(EmitCtx &ctx, PNode *pn) {
         llvm::FunctionType::get(i64ty, {llvm::PointerType::getUnqual(*TheContext), i32}, false));
     llvm::Value *result = Builder->CreateCall(fn, {obj, idx32});
     put_result(ctx, dst_v, result);
+    return true;
+  }
+
+  // Closure (Type_FUN, a struct: its function, then its captures): a
+  // constant index is a struct slot, as a call unpacks it (langwb's
+  // `closure_capture(c, k)` reads slot k + 1). Not a list.
+  // A value that may be a closure of several functions (a SUM of closure
+  // types): the slot is read the same way when it is at the same offset,
+  // with the same type, in each of them.
+  Sym *ct = closure_fun_type(pn->rvals.v[o]);
+  Var *ov = pn->rvals.v[o];
+  if (!ct && ov && ov->type && ov->type->type_kind == Type_SUM) {
+    std::vector<Sym *> cts;
+    for (Sym *m : ov->type->has) {
+      if (m && m->type_kind == Type_FUN && !m->fun && m->has.n) cts.push_back(m);
+      else if (m != sym_nil_type) { cts.clear(); break; }
+    }
+    auto *ci = llvm::dyn_cast<llvm::ConstantInt>(idx);
+    if (!cts.empty() && ci) {
+      const llvm::DataLayout &dl = TheModule->getDataLayout();
+      int64_t k = ci->getSExtValue();
+      bool same = true;
+      llvm::StructType *s0 = sym_to_llvm_struct(cts[0]);
+      for (Sym *m : cts) {
+        llvm::StructType *sm = sym_to_llvm_struct(m);
+        if (!s0 || !sm || k < 0 || k >= (int64_t)sm->getNumElements() || k >= (int64_t)s0->getNumElements() ||
+            sm->getElementType((unsigned)k) != s0->getElementType((unsigned)k) ||
+            dl.getStructLayout(sm)->getElementOffset((unsigned)k) != dl.getStructLayout(s0)->getElementOffset((unsigned)k)) {
+          same = false;
+          break;
+        }
+      }
+      if (!same) {
+        codegen_fail(pn, "a closure's slot is at the same place in each closure it may be");
+        return false;
+      }
+      ct = cts[0];
+    }
+  }
+  if (ct) {
+    llvm::StructType *cs = sym_to_llvm_struct(ct);
+    auto *ci = llvm::dyn_cast<llvm::ConstantInt>(idx);
+    if (!cs || !ci || ci->getSExtValue() < 0 ||
+        ci->getSExtValue() >= (int64_t)cs->getNumElements()) {
+      codegen_fail(pn, "a closure is indexed by a constant in range");
+      return false;
+    }
+    unsigned i = (unsigned)ci->getSExtValue();
+    llvm::Value *gep = Builder->CreateStructGEP(cs, obj, i);
+    llvm::Value *loaded = Builder->CreateLoad(cs->getElementType(i), gep,
+                                              cg_get_string(dst_v) ? cg_get_string(dst_v) : "");
+    put_result(ctx, dst_v, coerce_slot_value(loaded, elem_ty));
     return true;
   }
 
@@ -3238,8 +3372,24 @@ bool emit_send_primitive(EmitCtx &ctx, PNode *pn) {
     }
 
     llvm::Function *fn = get_runtime_helper(fn_name, ret_ty, param_tys);
+    // The function may already be declared with other integer widths: by a
+    // helper codegen emits itself (get_div_zero_fn's `exit(i32)`) or by a
+    // __pyc_c_call__ elsewhere with other types (pyc's `"::exit", int, c`
+    // passes an i64). Call it as declared, as C's prototype would.
+    llvm::FunctionType *fty = fn->getFunctionType();
+    if (fty->getNumParams() == args.size())
+      for (size_t i = 0; i < args.size(); ++i) {
+        llvm::Type *want = fty->getParamType(i);
+        if (args[i]->getType() != want && args[i]->getType()->isIntegerTy() && want->isIntegerTy())
+          args[i] = Builder->CreateSExtOrTrunc(args[i], want);
+      }
     llvm::Value *res = Builder->CreateCall(fn, args);
     if (pn->lvals.n > 0 && pn->lvals.v[0] && !ret_ty->isVoidTy()) {
+      llvm::Type *got = fty->getReturnType();
+      if (got->isVoidTy())
+        res = llvm::Constant::getNullValue(ret_ty);
+      else if (got != ret_ty && got->isIntegerTy() && ret_ty->isIntegerTy())
+        res = Builder->CreateSExtOrTrunc(res, ret_ty);
       put_result(ctx, pn->lvals.v[0], res);
     }
     return true;
@@ -4657,13 +4807,46 @@ static void emit_send_call_impl(EmitCtx &ctx, PNode *pn) {
     if ((!fv0 || !fv0->getType()->isPointerTy()) && v0->sym->fun && v0->sym->fun->cg_string)
       fv0 = TheModule->getFunction(v0->sym->fun->cg_string);
     if (!fv0 || !fv0->getType()->isPointerTy()) return;
+    // A value that may be a closure of one of several functions (a SUM of
+    // closure types, e.g. one record field holding either): a closure is a
+    // struct, its function in slot 0 and its captures after, so the
+    // identity is slot 0 and a candidate's captures come from its own
+    // closure type's struct. The SUM may also hold plain functions (a
+    // lambda that captures nothing), whose value is their address: those
+    // are compared first, by the value itself, and only a value none of
+    // them is can be a closure whose slot 0 is read (a closure is a heap
+    // struct, never a function's address).
+    std::vector<Sym *> clo_types;
+    if (v0->type && v0->type->type_kind == Type_SUM) {
+      for (Sym *m : v0->type->has) {
+        if (m && m->type_kind == Type_FUN && !m->fun && m->has.n) clo_types.push_back(m);
+        else if (m && m->fun) continue;  // a plain function (its symbol, or its type)
+        else if (m != sym_nil_type) { clo_types.clear(); break; }
+      }
+    }
+    llvm::Value *clo_ptr = clo_types.empty() ? nullptr : fv0;
+    llvm::Value *clo_fn = nullptr;  // slot 0, loaded before the first closure candidate
+    auto closure_type_of = [&](Fun *fv) -> Sym * {
+      for (Sym *ct : clo_types) {
+        Sym *h0 = ct->has[0];
+        if (h0 && (h0 == fv->sym || h0->fun == fv || (h0->type && h0->type->fun == fv))) return ct;
+      }
+      return nullptr;
+    };
+    // Plain candidates first, then closures (see above).
     std::vector<llvm::Function *> cands;
-    for (int fi = 0; fi < callees->n; fi++) {
-      Fun *fv = (*callees)[fi];
-      if (!fv || !fv->cg_string) return;
-      llvm::Function *lf = TheModule->getFunction(fv->cg_string);
-      if (!lf) return;
-      cands.push_back(lf);
+    std::vector<Fun *> order;
+    for (int pass = 0; pass < 2; pass++) {
+      for (int fi = 0; fi < callees->n; fi++) {
+        Fun *fv = (*callees)[fi];
+        if (!fv || !fv->cg_string) return;
+        bool is_clo = clo_ptr && closure_type_of(fv);
+        if (is_clo != (pass == 1)) continue;
+        llvm::Function *lf = TheModule->getFunction(fv->cg_string);
+        if (!lf) return;
+        cands.push_back(lf);
+        order.push_back(fv);
+      }
     }
     llvm::BasicBlock *fmerge_bb = llvm::BasicBlock::Create(*TheContext, "fnid.merge", cur_fn);
     llvm::AllocaInst *fres_slot = nullptr;
@@ -4672,12 +4855,14 @@ static void emit_send_call_impl(EmitCtx &ctx, PNode *pn) {
       fres_slot = tmp.CreateAlloca(res_ty, nullptr, "fnid.res");
       tmp.CreateStore(llvm::Constant::getNullValue(res_ty), fres_slot);
     }
-    for (int fi = 0; fi < callees->n; fi++) {
-      Fun *fv = (*callees)[fi];
+    for (size_t fi = 0; fi < order.size(); fi++) {
+      Fun *fv = order[fi];
       llvm::Function *lf = cands[fi];
+      Sym *ct = clo_ptr ? closure_type_of(fv) : nullptr;
+      if (ct && !clo_fn) clo_fn = Builder->CreateLoad(llvm::PointerType::getUnqual(*TheContext), clo_ptr, "clo_fn");
       llvm::BasicBlock *hit_bb = llvm::BasicBlock::Create(*TheContext, "fnid.hit", cur_fn);
       llvm::BasicBlock *next_bb = llvm::BasicBlock::Create(*TheContext, "fnid.next", cur_fn);
-      llvm::Value *cmp = Builder->CreateICmpEQ(fv0, lf, "fncmp");
+      llvm::Value *cmp = Builder->CreateICmpEQ(ct ? clo_fn : fv0, lf, "fncmp");
       Builder->CreateCondBr(cmp, hit_bb, next_bb);
       Builder->SetInsertPoint(hit_bb);
       // Route live formals from the call-site rvals, coercing to
@@ -4698,8 +4883,19 @@ static void emit_send_call_impl(EmitCtx &ctx, PNode *pn) {
         if (av->type && av->type->is_fun) continue;
         if (ai >= lft->getNumParams()) break;
         int i = (int)Position2int(cp->pos[0]) - 1;
-        if (i < 0 || i >= pn->rvals.n) { args_ok = false; break; }
-        llvm::Value *aval = value_for_var(ctx, pn->rvals[i]);
+        llvm::Value *aval = nullptr;
+        if (ct) {
+          // A closure's captures are its slots; the call's arguments follow.
+          if (i < ct->has.n) {
+            llvm::StructType *cst = sym_to_llvm_struct(ct);
+            if (!cst || i < 0 || i >= (int)cst->getNumElements()) { args_ok = false; break; }
+            aval = Builder->CreateLoad(cst->getElementType(i), Builder->CreateStructGEP(cst, clo_ptr, i), "clo_arg");
+          } else {
+            i -= ct->has.n - 1;
+          }
+        }
+        if (!aval && (i < 0 || i >= pn->rvals.n)) { args_ok = false; break; }
+        if (!aval) aval = value_for_var(ctx, pn->rvals[i]);
         if (!aval) { args_ok = false; break; }
         if (ai < lft->getNumParams()) {
           llvm::Type *pt = lft->getParamType(ai);
