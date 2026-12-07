@@ -48,7 +48,8 @@ prim_not "~" 2 0 {PRIM_TYPE_ANY_INT_A} {PRIM_TYPE_ANY_NUM_A} ;
 prim_lnot "!" 2 0 {PRIM_TYPE_ANY_INT_A} {PRIM_TYPE_BOOL} ;
 prim_deref "*" 2 0 {PRIM_TYPE_REF} {PRIM_TYPE_ANY} ;
 prim_cast "(" 3 0 {PRIM_TYPE_SYMBOL, PRIM_TYPE_ANY} {PRIM_TYPE_ANY} ;
-prim_strcat "::" 3 1 {PRIM_TYPE_STRING, PRIM_TYPE_STRING} {PRIM_TYPE_STRING};
+// issues/219: returns ANY; its transfer folds constant strings (fa_prims.cc).
+prim_strcat "::" 3 1 {PRIM_TYPE_STRING, PRIM_TYPE_STRING} {PRIM_TYPE_ANY};
 prim_ref "&" 2 0 {PRIM_TYPE_ANY} {PRIM_TYPE_ANY} ;
 
 prim_primitive "primitive" -2 0 -1 {PRIM_TYPE_ANY} {PRIM_TYPE_ANY};
@@ -76,3 +77,8 @@ prim_typeof "typeof" 2 0 {PRIM_TYPE_ANY} {PRIM_TYPE_ANY};
 prim_typeof_element "typeof_element" 2 0 {PRIM_TYPE_ANY} {PRIM_TYPE_ANY};
 // issues/219: the name of a class value (`C.__name__`, `type(x).__name__`).
 prim_class_name "class_name" 2 0 {PRIM_TYPE_ANY} {PRIM_TYPE_ANY};
+// issues/219: does the object have the attribute named by the selector
+// (`hasattr(o, "f")`, and the test `getattr(o, "f", d)` makes).
+prim_has_attr "has_attr" 3 0 {PRIM_TYPE_ANY, PRIM_TYPE_ANY} {PRIM_TYPE_ANY};
+// issues/219: the member symbol a computed attribute name names.
+prim_to_symbol "to_symbol" 2 0 {PRIM_TYPE_ANY} {PRIM_TYPE_ANY};

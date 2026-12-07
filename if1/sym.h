@@ -261,6 +261,10 @@ class Sym : public BasicSym {
   // of it raises AttributeError. Empty with unset_analyzed clear: not
   // analysed (a library class), every field treated as set.   *type*
   Vec<cchar *> construction_set_fields;
+  // issues/219: on the same prototype, the class's own attributes (its MRO's
+  // class-body members: methods, class data), which the class VALUE has
+  // (`hasattr(C, "m")`); instance fields are not among them.   *type*
+  Vec<cchar *> class_attrs;
 
   void *temp;  // algorithmic temp             *type*
   llvm::Type *llvm_type;

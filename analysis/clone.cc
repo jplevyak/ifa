@@ -1646,6 +1646,12 @@ static int define_concrete_types(CSSS &css_sets) {
     get_sym_tup(eqcss, &sym, &tup);
     for (CreationSet *cs : *eqcss) if (cs) cs->tuple_able = tup;
     // same sym
+    // issues/220: a tuple subclass's instances never share the class sym as
+    // their type (that is its prototype's record); they are cloned below.
+    if (sym != (Sym *)-1 && sym != sym_tuple && is_tuple_sym(sym) && is_tuple_instance_cs(eqcss->v[0])) {
+      css_sets_local.add(eqcss);
+      continue;
+    }
     if (sym != (Sym *)-1) {
       if ((sym != sym_tuple || tuple_as_list_enabled()) && sym != sym_closure && !tup) {
         Vec<CreationSet *> creators;
@@ -1667,6 +1673,13 @@ static int define_concrete_types(CSSS &css_sets) {
     Sym *sym = nullptr;
     bool tup = true;
     get_sym_tup(eqcss, &sym, &tup);
+    // issues/220: an instance of a tuple subclass (a NamedTuple) has the
+    // tuple's layout, record or list exactly as a plain tuple would, so the
+    // type is cloned from `sym_tuple`. The class stays the type's identity
+    // through its creators, whose `sym` it is (cg_tag_family).
+    bool tuple_subclass = sym != (Sym *)-1 && sym && sym != sym_tuple && is_tuple_sym(sym) &&
+                          is_tuple_instance_cs(eqcss->v[0]);
+    if (tuple_subclass) sym = sym_tuple;
     // same sym
     if (sym != (Sym *)-1) {
       AVar *def = nullptr;
@@ -1720,9 +1733,14 @@ static int define_concrete_types(CSSS &css_sets) {
       } else if (sym->type_kind == Type_PRIMITIVE || sym->type_kind == Type_TAGGED || sym->is_fun) {
         AVar *elem = get_element_avar(canonical_cs(eqcss));
         Sym *s = sym;
-        if (elem && elem->out != fa->type_world.bottom_type) {
+        if (tuple_subclass || (elem && elem->out != fa->type_world.bottom_type)) {
           int abstract = eqcss->n == 1 && eqcss->v[0]->defs.n == 0;
           s = abstract ? sym->copy() : sym->clone();
+        }
+        if (tuple_subclass) {
+          s->creators.copy(*eqcss);
+          s->creators.set_to_vec();
+          s->name = eqcss->v[0]->sym->name;
         }
         for (CreationSet *cs : *eqcss) if (cs) cs->type = s;
       } else {
