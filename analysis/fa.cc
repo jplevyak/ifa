@@ -10150,9 +10150,18 @@ static int split_owner_of_demanded(CreationSet *I, bool dbg, bool allow_defs1 = 
         // fusion makes every level write the same union (one key). The
         // demand decides WHETHER; the contour only names WHICH part.
         // langwb Step 18 M0 (spike of W2): a violation that reaches the
-        // CreationSet is a demand too (`same_constant` on a record field).
+        // CreationSet is a demand too, when every creation point is in a
+        // contour the constant demand split (`same_constant` on a record
+        // field: Calc's units). Not any violation: on pyc that undid joins
+        // its programs rely on (itertools_more, pathlib_glob).
+        auto const_split_defs = [&]() {
+          for (AVar *d : defs)
+            if (!d->contour_is_entry_set || !es_wants_any_constants((EntrySet *)d->contour)) return false;
+          return true;
+        };
         if (csjoinsplit_enabled() && defs.n > 1 &&
-            (cs_elem_irrepresentable(cs) || (getenv("IFA_SPIKE_JOINVIOL") && viol_reach.set_in(cs)))) {
+            (cs_elem_irrepresentable(cs) ||
+             (getenv("IFA_SPIKE_JOINVIOL") && viol_reach.set_in(cs) && const_split_defs()))) {
           bool one_site = true;
           Vec<void *> ctrs;
           for (AVar *d : defs) {
