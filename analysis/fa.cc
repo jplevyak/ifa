@@ -114,8 +114,17 @@ void ifa_demand_root_separation(Sym *type, Sym *root) {
   if (root) demand_roots.set_add(root);
 }
 
+// Site-separation demand, named by a front end (ifa.h): each creation point
+// (allocation site) of a demanded type has a CreationSet of its own. See
+// split_css_by_sites.
+static Vec<Sym *> site_demanded_syms;
+void ifa_demand_site_separation(Sym *type) {
+  if (type) site_demanded_syms.set_add(type);
+}
+
 void fa_reset() {
   analysis_pass = 0;
+  site_demanded_syms.clear();
   store_demanded_syms.clear();
   root_demanded_syms.clear();
   demand_roots.clear();
@@ -9197,6 +9206,38 @@ static const int kStoreWalkStates = 200000;
   return acted;
 }
 
+// A front end may demand that the objects of a type made at different
+// creation points (Vars: allocation sites) be kept apart
+// (ifa_demand_site_separation), when a language names an object by where it
+// is made (langwb Own's cells: "the cell made at 22:14"). A CreationSet of a
+// demanded sym whose creation points are at two or more sites splits into
+// one per site; contours of one site stay together.
+[[nodiscard]] static int split_css_by_sites() {
+  if (!site_demanded_syms.n) return 0;
+  int acted = 0;
+  for (CreationSet *cs : fa->css) {
+    if (!cs || !cs->sym || !site_demanded_syms.set_in(cs->sym)) continue;
+    Vec<Var *> sites;
+    for (AVar *d : cs->defs) if (d && d->var) sites.set_add(d->var);
+    sites.set_to_vec();
+    if (sites.n < 2) continue;
+    qsort_by_id(sites);
+    for (int i = 1; i < sites.n; i++) {
+      Vec<AVar *> moved;
+      for (AVar *d : cs->defs) if (d && d->var == sites.v[i]) moved.add(d);
+      if (!moved.n) continue;
+      CreationSet *ncs = new CreationSet(cs);
+      ncs->split = cs;
+      for (AVar *d : moved) d->cs_map->put(cs->sym, ncs);
+      Vec<AVar *> keep;
+      cs->defs.set_difference(moved, keep);
+      cs->defs.move(keep);
+      acted = 1;
+    }
+  }
+  return acted;
+}
+
 // The objects of a root-demanded type that
 // different roots (a language's tasks, named by their functions) reach must
 // be in different CreationSets, so a race check can tell one task's object
@@ -9271,10 +9312,16 @@ static const int kStoreWalkStates = 200000;
       }
       continue;
     }
-    // 2) One root set with two or more roots: climb to a contour whose
-    // callers differ in roots, and split it by them.
-    EntrySet *es = (EntrySet *)defs.v[0]->contour;
-    for (int hops = 0; es && hops < 32; hops++) {
+    // 2) One root set with two or more roots: climb (breadth first, over
+    // every live caller) to the nearest contour whose callers differ in
+    // roots, and split it by them. A creation point reached through two
+    // helpers with the same roots (`fresh` called from `work` and from
+    // `deeper`) climbs past both.
+    Vec<EntrySet *> climb, seen;
+    climb.add((EntrySet *)defs.v[0]->contour);
+    seen.set_add(climb.v[0]);
+    for (int at = 0; at < climb.n && at < 256; at++) {
+      EntrySet *es = climb.v[at];
       Vec<AEdge *> in;
       for (AEdge *e : es->edges) if (e && e->args.n && live(e)) in.add(e);
       Vec<uint64_t> ks;
@@ -9307,8 +9354,8 @@ static const int kStoreWalkStates = 200000;
         cur_split_subkind = nullptr;
         break;
       }
-      if (in.n != 1) break;  // no single caller to climb to
-      es = in.v[0]->from;
+      for (AEdge *e : in)
+        if (e->from && seen.set_add(e->from)) climb.add(e->from);
     }
   }
   return acted;
@@ -12437,6 +12484,7 @@ static bool formal_types_moved(int aa) {
     census.stage_aes0 = fa->all_entry_sets.n, census.stage_acs0 = fa->all_creation_sets.n;
     cur_split_stage = (int)FAPassStage::CS_DEF_PARTITION;
     int cs_def_r = split_css_by_defs(!analyze_again);
+    if (!cs_def_r && !analyze_again) cs_def_r = split_css_by_sites();
     if (!cs_def_r && !analyze_again) cs_def_r = split_css_by_stores();
     if (!cs_def_r && !analyze_again) cs_def_r = split_css_by_roots();
     fa->stage_time[(int)FAPassStage::CS_DEF_PARTITION] += stage_timer.lap();

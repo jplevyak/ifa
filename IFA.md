@@ -388,14 +388,19 @@ stage numbering stays stable):
    (`es_wants_any_constants`; `PYC_JOINVIOL=0` turns it off): langwb's
    units read a constant exponent from a record field, and the parent-first
    join would merge the exponents of two split contours.
-   **Demands a front end names.** When nothing above acted, two actuators
+   **Demands a front end names.** When nothing above acted, three actuators
    answer demands a front end makes before `ifa_analyze`:
    `ifa_demand_store_separation(type)` (`split_css_by_stores`: a
    CreationSet of `type` whose creation points some stores reach and
    others don't splits into the written and the unwritten, so a language
    can share the unwritten ones) and `ifa_demand_root_separation(type,
    root)` (`split_css_by_roots`: objects of `type` reached from different
-   roots, a language's tasks, get CreationSets apart). Each splits only
+   roots, a language's tasks, get CreationSets apart; the split climbs
+   breadth first over live callers to the nearest contour whose callers
+   differ in roots), and `ifa_demand_site_separation(type)`
+   (`split_css_by_sites`: objects of `type` made at different creation
+   points get CreationSets apart, for a language that names an object by
+   where it is made). Each splits only
    where the program makes the distinction; a front end that names
    nothing (pyc) is unaffected.
    *(Retired: `SETTER` and `SETTER_OF_SETTER` — `Setters`, `AVar::setters`,

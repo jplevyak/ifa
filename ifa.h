@@ -247,6 +247,9 @@ int ifa_analyze(cchar *fn);
 // written after construction are kept in CreationSets apart from those that
 // are not, so a language can treat the unwritten ones as immutable.
 void ifa_demand_store_separation(Sym *type);
+// Site separation: the objects of `type` made at different creation points
+// (allocation sites) are kept in different CreationSets.
+void ifa_demand_site_separation(Sym *type);
 // Root separation: objects of `type` reached from different roots (functions:
 // a language's tasks) are kept in different CreationSets.
 void ifa_demand_root_separation(Sym *type, Sym *root);
