@@ -374,7 +374,15 @@ stage numbering stays stable):
    parent-first `JOINSPLIT` (`ifa/176`), owner-chain splitting (`CSOWNER`,
    with `(type, member-slot)` fallback for symmetric containers), `defs == 1`
    factory climbs (`es_climb_to_choice` / `split_es_by_call_site`), and
-   `UNTAGGED_DISPATCH`.
+   `UNTAGGED_DISPATCH`: a send codegen cannot dispatch because two of its
+   receivers carry no class tag and no header test separates them (two
+   contours of one function over one untagged sym, or, since pyc
+   issues/222, two functions over untagged receivers such as `str` and
+   `list`). It names a CreationSet whose content holds both, or else the
+   formal, in the nearest contour on the receiver's backward walk, that
+   holds two or more receiver CreationSets of one class supplying the
+   union, and splits that formal per receiver CreationSet (`split_edges`).
+   This is the demand-driven form of `PER_CS_RECEIVER` below.
    *(Retired: `SETTER` and `SETTER_OF_SETTER` — `Setters`, `AVar::setters`,
    `AVar::setter_class`, `compute_setters`, `split_ess_setters`, `split_css`,
    `split_for_setters_of_setters` — deleted 2026-11-26, `ifa/196`.)*

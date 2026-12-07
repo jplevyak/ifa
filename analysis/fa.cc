@@ -9194,7 +9194,7 @@ static int split_owner_of_demanded(CreationSet *I, bool dbg, bool allow_defs1 = 
       for (int mi = 0; mi < es->out_edge_map.n; mi++) {
         PNode *pn = es->out_edge_map.v[mi].key;
         Vec<AEdge *> *edges = es->out_edge_map.v[mi].value;
-        if (!pn || !edges || edges->n < 2 || pn->rvals.n < 2) continue;
+        if (!pn || !edges || edges->n < 2 || pn->rvals.n < 1) continue;
         // Two edges to DIFFERENT contours of ONE function with different
         // return types.
         bool ambiguous = false;
@@ -9207,7 +9207,169 @@ static int split_owner_of_demanded(CreationSet *I, bool dbg, bool allow_defs1 = 
             AType *ta = ra->out ? ra->out->type : nullptr, *tb = rb->out ? rb->out->type : nullptr;
             if (ta && tb && ta != tb && ta->n && tb->n) ambiguous = true;
           }
-        if (!ambiguous) continue;
+        // pyc issues/222: two DIFFERENT functions whose receivers are
+        // untagged CreationSets (`str(self.cmd)` over {list, str}). Codegen
+        // discriminates tagged receivers by class tag and None by a null
+        // test, and takes at most ONE untagged candidate as the final arm
+        // (cg.cc's `directs`); a second, not an interchangeable clone of
+        // the first, is refused. So this is the same demand, over
+        // different syms.
+        Vec<CreationSet *> untagged_amb;
+        // The receivers: rvals[1] for a direct send; for a bound-method
+        // call (`x.m()` is `(x.m)()`, rvals[0] a closure) the closure's
+        // bound value.
+        Vec<AVar *> brecvs;
+        if (pn->rvals.n >= 2) brecvs.add(make_AVar(pn->rvals[1], es));
+        {
+          AVar *callee = make_AVar(pn->rvals[0], es);
+          if (callee->out)
+            for (CreationSet *c : callee->out->sorted)
+              if (c && c->sym == sym_closure)
+                for (AVar *bv : c->vars) if (bv) brecvs.set_add(bv);
+        }
+        Vec<CreationSet *> recv_css;
+        for (AVar *r : brecvs)
+          if (r && r->out)
+            for (CreationSet *c : r->out->sorted) if (c) recv_css.set_add(c);
+        if (!ambiguous) {
+          std::map<CreationSet *, std::set<Fun *>> reaches;
+          if (recv_css.n)
+            for (AEdge *e : *edges) {
+              if (!e || !e->fun || !e->to) continue;
+              Map<MPosition *, AVar *> &args = e->filtered_args.n ? e->filtered_args : e->args;
+              form_MPositionAVar(x, args) {
+                // The receiver only (call position 2: after the selector,
+                // or the bound value after the closure): an untagged
+                // ARGUMENT is not dispatched on.
+                if (!x->key || !x->value || !x->value->out || !x->key->is_positional() || x->key->pos.n != 1 ||
+                    Position2int(x->key->pos[0]) != 2)
+                  continue;
+                for (CreationSet *c : x->value->out->sorted)
+                  if (c && c->sym && c->sym->type_kind != Type_RECORD && c->sym != sym_closure &&
+                      c->sym != sym_nil_type && recv_css.set_in(c))
+                    reaches[c].insert(e->fun);
+              }
+            }
+          if (dbg_ut > 2) {
+            fprintf(stderr, "[untagged-reach] es=%d pn=%d:", es->id, pn->id);
+            for (auto &kv : reaches) {
+              fprintf(stderr, " cs%d(%s,a%d,t%d)->{", kv.first->id, kv.first->sym->name ? kv.first->sym->name : "?", kv.first->static_arity, (int)is_tuple_instance_cs(kv.first));
+              for (Fun *f : kv.second) fprintf(stderr, "%d ", f->sym->id);
+              fprintf(stderr, "}");
+            }
+            fprintf(stderr, "\n");
+            for (AEdge *e : *edges) if (e && e->to) {
+              fprintf(stderr, "    edge fun=%d keys:", e->fun ? e->fun->sym->id : -1);
+              form_MPositionAVar(x, e->args) if (x->key && x->key->is_positional() && x->key->pos.n)
+                fprintf(stderr, " %ld%s", (long)Position2int(x->key->pos[0]), e->to->args.get(x->key) ? "" : "(no formal)");
+              fprintf(stderr, "\n");
+            }
+          }
+          // Two untagged receivers that reach different functions and that
+          // no header test separates. Codegen tests a list or tuple header
+          // (codegen_common.cc's poly_dispatch_layout_plan and the arity
+          // plan): a tuple's fixed arity, a fixed-arity tuple against a
+          // dynamic one (static_arity -1), and a list against a tuple.
+          auto header_separates = [](CreationSet *a, CreationSet *b) {
+            bool ta = is_tuple_instance_cs(a), tb = is_tuple_instance_cs(b);
+            bool la = a->sym == sym_list, lb = b->sym == sym_list;
+            if ((ta && lb) || (la && tb)) return true;
+            return ta && tb && a->static_arity != b->static_arity;
+          };
+          bool differ = false;
+          for (auto &a : reaches)
+            for (auto &b : reaches)
+              if (a.first != b.first && a.second != b.second && !header_separates(a.first, b.first)) differ = true;
+          if (differ)
+            for (auto &kv : reaches) untagged_amb.set_add(kv.first);
+        }
+        if (untagged_amb.n) {
+          auto n_amb = [&](AVar *av) {
+            int k = 0;
+            if (av && av->out)
+              for (CreationSet *c : av->out->sorted) if (c && untagged_amb.set_in(c)) ++k;
+            return k;
+          };
+          // A CreationSet whose content holds two of them is the
+          // confluence, as for the one-sym case below.
+          int named = 0;
+          for (CreationSet *ocs : fa->css) {
+            if (!ocs || !ocs->sym || ocs->sym == sym_closure) continue;
+            bool hit = false;
+            for (AVar *mv : ocs->vars) if (n_amb(mv) >= 2) { hit = true; break; }
+            if (!hit && ocs->added_element_var && ocs->sym->element && ocs->sym->element->var)
+              hit = n_amb(unique_AVar(ocs->sym->element->var, ocs)) >= 2;
+            if (hit && dispatch_named.set_add(ocs)) ++named;
+          }
+          // Otherwise they meet in a function contour, read from the
+          // members of several receiver CreationSets of one class: the
+          // confluence is the formal holding those receivers. Walk the
+          // receiver back to the members that supply it, through calls into
+          // this contour (`repr(self.args)` meets in `repr`, but the
+          // receivers are its caller's `self`), and name the formal of the
+          // NEAREST contour on the walk two or more of whose CreationSets
+          // are those members' contours.
+          Vec<CreationSet *> feeders;
+          Vec<EntrySet *> walked_es, walked_es_set;
+          if (!named) {
+            Vec<AVar *> seen, work;
+            for (AVar *r : brecvs)
+              if (r && seen.set_add(r)) work.add(r);
+            if (walked_es_set.set_add(es)) walked_es.add(es);
+            for (int i = 0; i < work.n && i < 20000; i++) {
+              AVar *a = work.v[i];
+              if (a->contour_is_entry_set && a->contour && a->contour != GLOBAL_CONTOUR &&
+                  walked_es_set.set_add((EntrySet *)a->contour))
+                walked_es.add((EntrySet *)a->contour);
+              Vec<AVar *> preds;
+              for (AVar *b : a->backward) if (b) preds.add(b);
+              if (a->lvalue) preds.add(a->lvalue);
+              for (AVar *b : preds) {
+                if (!n_amb(b)) continue;
+                if (b->contour != GLOBAL_CONTOUR && !b->contour_is_entry_set && b->contour)
+                  feeders.set_add((CreationSet *)b->contour);
+                if (seen.set_add(b)) work.add(b);
+              }
+            }
+          }
+          for (int wi = 0; !named && wi < walked_es.n; wi++) {
+            EntrySet *wes = walked_es.v[wi];
+            if (!wes->fun) continue;
+            for (MPosition *mp : wes->fun->positional_arg_positions) {
+              AVar *fv = wes->args.get(mp);
+              if (!fv || !fv->out || !fv->out->type || fv->out->type->sorted.n < 2) continue;
+              Sym *cls = nullptr;
+              bool one_class = true;
+              int fed = 0;
+              for (CreationSet *c : fv->out->type->sorted) {
+                if (!c || !c->sym || c->sym->type_kind != Type_RECORD) { one_class = false; break; }
+                if (!cls) cls = c->sym;
+                else if (cls != c->sym) { one_class = false; break; }
+                if (feeders.set_in(c)) ++fed;
+              }
+              if (one_class && fed >= 2 && per_cs_formals.set_add(fv)) ++named;
+            }
+          }
+          if (dbg_ut && reported_ut.insert({es->id, pn->id}).second)
+          {
+            fprintf(stderr, "[untagged] %s: %d untagged receiver(s) to different functions -> names %d\n",
+                    (es->fun && es->fun->sym && es->fun->sym->name) ? es->fun->sym->name : "?", untagged_amb.set_count(), named);
+            if (dbg_ut > 1) {
+              fprintf(stderr, "[untagged]   at %s:%d recv:", pn->code ? pn->code->pathname() : "?", pn->code ? pn->code->line() : 0);
+              for (CreationSet *c : untagged_amb) if (c) fprintf(stderr, " cs%d(%s)", c->id, c->sym->name ? c->sym->name : "?");
+              fprintf(stderr, " funs:");
+              for (AEdge *e : *edges) if (e && e->fun) fprintf(stderr, " %s/%d", e->fun->sym->name ? e->fun->sym->name : "?", e->fun->sym->id);
+              fprintf(stderr, "\n");
+            }
+          }
+          if (dbg_ut > 1) {
+            fprintf(stderr, "[untagged]   feeders:");
+            for (CreationSet *c : feeders) if (c) fprintf(stderr, " cs%d(%s)", c->id, c->sym && c->sym->name ? c->sym->name : "?");
+            fprintf(stderr, "\n");
+          }
+          continue;
+        }
+        if (!ambiguous || pn->rvals.n < 2) continue;
         // The receiver: rvals[1] for a direct send; for a bound-method call
         // (`x.m(...)` is lowered as `(x.m)(...)`, rvals[0] a closure) it is
         // the closure's bound value.
