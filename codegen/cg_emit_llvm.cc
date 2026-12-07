@@ -608,6 +608,28 @@ llvm::Value *materialize_pyc_string(cchar *raw, int len = -1) {
 static llvm::Value *fun_identity_token(Sym *f);
 static Sym *fun_sym_for_var(Var *v);
 
+// A function value in a function cloned per contour: when `in` calls ONE
+// clone of `f` (the clones of a function share its Sym, and `f->fun` is
+// one of them), the value is that clone, the one this contour's own
+// calls of it reach -- not whichever clone `f->fun` is. A front end that
+// passes a function to C (langwb's thread spawn, which calls its runner)
+// needs the clone that matches the contour; anything else that only
+// compares the value sees the same function. nullptr: no such clone.
+static llvm::Value *fun_clone_called_in(Fun *in, Sym *f) {
+  if (!in || !f || !f->fun) return nullptr;
+  Fun *pick = nullptr;
+  for (int i = 0; i < in->calls.n; i++) {
+    if (!in->calls.v[i].key || !in->calls.v[i].value) continue;
+    for (Fun *x : *in->calls.v[i].value) {
+      if (!x || x->sym != f || !x->live || !x->cg_string) continue;
+      if (pick && pick != x) return nullptr;  // two clones: no one choice
+      pick = x;
+    }
+  }
+  if (!pick || pick == f->fun) return nullptr;
+  return TheModule->getFunction(pick->cg_string);
+}
+
 llvm::Value *value_for_var(EmitCtx &ctx, Var *v) {
   if (!v) return nullptr;
   // A Var typed by ONE function holds that function (see the ifa/210 rule
@@ -618,7 +640,10 @@ llvm::Value *value_for_var(EmitCtx &ctx, Var *v) {
   // stored null for `d = {"a": f}`, and the call through it trapped.
   if (v->type && v->type->is_fun)
     if (Sym *fs = fun_sym_for_var(v))
-      if (fs->fun) return fun_identity_token(fs);
+      if (fs->fun) {
+        if (llvm::Value *c = fun_clone_called_in(ctx.fn, fs)) return c;
+        return fun_identity_token(fs);
+      }
   // issues/219: a class used as a value is its class object's address,
   // whether the Var names the class or FA folded it to one.
   if (v->sym && (v->sym->type_kind == Type_RECORD || v->sym->is_meta_type))
@@ -656,7 +681,10 @@ llvm::Value *value_for_var(EmitCtx &ctx, Var *v) {
   // singleton type), and such a formal is left out of every signature, so
   // its value is the same address: dict.__setitem__'s `v` in `d[k] = f`.
   if (Sym *fs = fun_sym_for_var(v))
-    if (fs->fun) return fun_identity_token(fs);
+    if (fs->fun) {
+      if (llvm::Value *c = fun_clone_called_in(ctx.fn, fs)) return c;
+      return fun_identity_token(fs);
+    }
   if ((v->type && v->type == sym_nil_type) || (v->sym && (v->sym == sym_nil || v->sym == sym_nil_type))) {
     llvm::Type *t = sym_to_llvm_type(v->type);
     if (!t || !t->isPointerTy()) t = llvm::PointerType::getUnqual(*TheContext);

@@ -428,6 +428,23 @@ void mark_live_funs(FA *fa) {
             seen.set_add(x);
             changed = 1;
           }
+        // A function passed to a primitive that may call it (an external
+        // callback, RegisteredPrim::calls_functions) is live: its address
+        // is its value, whether or not the program calls it too.
+        if (p->code && p->code->kind == Code_SEND && p->prim && p->prim->index == P_prim_primitive &&
+            p->rvals.n > 1 && p->rvals[1]->sym && p->rvals[1]->sym->name) {
+          RegisteredPrim *rp = prim_get(p->rvals[1]->sym->name);
+          if (rp && rp->calls_functions)
+            for (int i = 2; i < p->rvals.n; i++) {
+              Sym *t = p->rvals[i] ? p->rvals[i]->type : nullptr;
+              Fun *x = t ? t->fun : nullptr;
+              if (x && !x->live) {
+                x->live = 1;
+                seen.set_add(x);
+                changed = 1;
+              }
+            }
+        }
       }
     }
   }

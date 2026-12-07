@@ -24,7 +24,11 @@ that drive `simple_inlining`'s decisions. `simple_inlining` then
 finds single-PNode functions and inlines them at their call sites,
 plus collapses simple closure-create+closure-call pairs and identity
 functions. `mark_live_funs` finally prunes the call graph by
-transitive call reachability from `__main__`. The order is encoded in
+transitive call reachability from `__main__`; a function passed to a
+registered primitive that may call it (`RegisteredPrim::calls_functions`:
+a front end's external C function given a callback, langwb's thread
+spawn) is a root too, so it is emitted even when every call of it was
+inlined, and its value is its address. The order is encoded in
 `ifa_analyze` (after `clone()` → `build_cfg_dominators` →
 `mark_live_code` → `frequency_estimation`) and `ifa_optimize`
 (`mark_live_funs` → `simple_inlining` → `mark_live_types` →

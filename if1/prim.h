@@ -33,6 +33,11 @@ class RegisteredPrim : public gc {
   uint is_functional : 1;
   uint is_visible : 1;
   uint reads_fields : 1;
+  // The primitive may call a function value passed to it (an external C
+  // function given a callback: a front end's thread spawn). Such a
+  // function is kept live (emitted, its value its address) even when the
+  // program's own calls of it were inlined away (mark_live_funs).
+  uint calls_functions : 1;
   RegisteredPrim(PrimitiveTransferFunctionPtr atfn, PrimitiveCGPtr acgfn, PrimitiveLLVMCGPtr allvm_cgfn = nullptr)
       : tfn(atfn),
         check_fn(nullptr),
@@ -40,7 +45,8 @@ class RegisteredPrim : public gc {
         llvm_cgfn(allvm_cgfn),
         is_functional(1),
         is_visible(0),
-        reads_fields(0) {}
+        reads_fields(0),
+        calls_functions(0) {}
 };
 
 class Primitives : public gc {

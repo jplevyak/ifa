@@ -200,6 +200,12 @@ helpers:
 - `mapByTypeKind(sym, unaliased)` (`llvm.cc:429`) — the per-`Type_*`
   dispatch.
 
+A function value emitted inside a function that IFA cloned is the clone
+that function itself calls, when it calls exactly one clone of it
+(`fun_clone_called_in`): clones share their Sym, and `Sym::fun` is only
+one of them, so a value passed to C and called there (langwb's thread
+runner) would otherwise run another contour's clone.
+
 `getLLVMType` itself is now ~50 LOC: null check, function-symbol
 recovery, cache lookup, `mapBuiltinOrNumeric` short-circuit,
 `mapByTypeKind` dispatch, cache store. Function symbols
