@@ -242,13 +242,13 @@ void ifa_reset();
 // failed before, or before any run.
 extern int ifa_live_marked;
 int ifa_analyze(cchar *fn);
-// langwb Step 18 M0 (spike): demand that the objects of `type` written
-// after construction be kept in CreationSets apart from those that are not.
-// Cleared by ifa_reset.
+// Demands a front end names before ifa_analyze (IFA.md §6, CS_DEF_PARTITION);
+// both are cleared by ifa_reset. Store separation: the objects of `type`
+// written after construction are kept in CreationSets apart from those that
+// are not, so a language can treat the unwritten ones as immutable.
 void ifa_demand_store_separation(Sym *type);
-// langwb Step 18 M0 (spike): demand that objects of `type` reached from
-// different roots (functions: a language's tasks) be in different
-// CreationSets. Cleared by ifa_reset.
+// Root separation: objects of `type` reached from different roots (functions:
+// a language's tasks) are kept in different CreationSets.
 void ifa_demand_root_separation(Sym *type, Sym *root);
 int ifa_optimize();
 void ifa_phase(cchar *tag);  // PYC_DBG_PHASES=1: wall seconds since the last call, per pipeline stage

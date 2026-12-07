@@ -98,14 +98,14 @@ static std::set<std::pair<CreationSet *, EntrySet *>> esblock_futile;
 // Reset all module-level analysis state. Called by ifa_reset() so test
 // runners can use a fresh IF1 without stale ATypes, worklists, or IDs
 // from a prior run leaking in.
-// Store-separation demand (langwb Step 18 M0, a spike of W2). See
+// Store-separation demand, named by a front end (ifa.h). See
 // split_css_by_stores.
 static Vec<Sym *> store_demanded_syms;
 void ifa_demand_store_separation(Sym *s) {
   if (s) store_demanded_syms.set_add(s);
 }
 
-// Root-separation demand (langwb Step 18 M0, a spike of W2): objects of a
+// Root-separation demand, named by a front end (ifa.h): objects of a
 // type that two named roots (a language's tasks) can reach must not share a
 // CreationSet. See split_css_by_roots.
 static Vec<Sym *> root_demanded_syms, demand_roots;
@@ -5838,6 +5838,13 @@ static int csjoinsplit_enabled() {
   if (e < 0) { cchar *v = getenv("PYC_CSJOINSPLIT"); e = v ? atoi(v) : 1; }
   return e;
 }
+// A violation's backward reach as a JOINSPLIT demand (ifa/176's rule, for
+// constant-split contours: langwb's Calc units). PYC_JOINVIOL=0 turns it off.
+static int joinviol_enabled() {
+  static int e = -1;
+  if (e < 0) { cchar *v = getenv("PYC_JOINVIOL"); e = v ? atoi(v) : 1; }
+  return e;
+}
 static int recgate_enabled() {
   static int e = -1;
   if (e < 0) { cchar *v = getenv("PYC_RECGATE"); e = v ? atoi(v) : 1; }
@@ -9103,8 +9110,7 @@ static int split_owner_of_demanded(CreationSet *I, bool dbg, bool allow_defs1 = 
   return 0;
 }
 
-// langwb Step 18 M0 (a spike of W2, docs/STEP18_CONCURRENCY.md in langwb):
-// a front end may demand that the objects of a type written after their
+// A front end may demand that the objects of a type written after their
 // construction be kept apart from those that are not
 // (ifa_demand_store_separation), so a language can let the unwritten ones be
 // shared. A demand, not structure: nothing splits unless a front end named
@@ -9114,9 +9120,9 @@ static int split_owner_of_demanded(CreationSet *I, bool dbg, bool allow_defs1 = 
 // walk `backward` from the object of every store into it (a setter whose
 // object is not a fresh `new`, which is how a constructor fills its
 // fields): the creation points the walk reaches may be written; the others
-// move to one new CreationSet. The walk is not call-context matched (as
-// route 4's is), so a helper that passes both kinds through merges them;
-// the spike measures whether that matters.
+// move to one new CreationSet. The walk is call-context matched, so a
+// helper that passes both kinds through keeps them apart.
+static const int kStoreWalkStates = 200000;
 [[nodiscard]] static int split_css_by_stores() {
   if (!store_demanded_syms.n) return 0;
   const bool dbg = getenv("IFA_DBG_STORESPLIT") != nullptr;
@@ -9147,17 +9153,35 @@ static int split_owner_of_demanded(CreationSet *I, bool dbg, bool allow_defs1 = 
     Vec<AVar *> defs;
     for (AVar *d : cs->defs) if (d) defs.add(d);
     if (defs.n < 2) continue;
-    Vec<AVar *> seen, work;
-    for (AVar *o : *objs) if (o && seen.set_add(o)) work.add(o);
-    for (int i = 0; i < work.n && i < 200000; i++) {
-      for (AVar *b : work.v[i]->backward)
-        if (b && seen.set_add(b)) work.add(b);
+    // Call-context matched (callctx_step, as route 4's walk): a walk that
+    // entered a helper through one call's result leaves it only through
+    // that call, so a helper both kinds pass through doesn't merge them.
+    // Past the bound every creation point counts as written.
+    std::set<std::pair<AVar *, CallCtx *>> seen;
+    std::vector<std::pair<AVar *, CallCtx *>> work;
+    for (AVar *o : *objs)
+      if (o && seen.insert({o, nullptr}).second) work.push_back({o, nullptr});
+    bool overflow = false;
+    Vec<AVar *> reached;
+    for (size_t h = 0; h < work.size(); h++) {
+      if (work.size() > (size_t)kStoreWalkStates) { overflow = true; break; }
+      AVar *y = work[h].first;
+      CallCtx *c = work[h].second;
+      reached.set_add(y);
+      for (AVar *x : y->backward) {
+        if (!x) continue;
+        bool ok;
+        CallCtx *nc = callctx_step(y, x, c, ok, kCallMatchNumeric);
+        if (ok && seen.insert({x, nc}).second) work.push_back({x, nc});
+      }
     }
     Vec<AVar *> unwritten;
-    for (AVar *d : defs) if (!seen.set_in(d)) unwritten.add(d);
+    if (!overflow)
+      for (AVar *d : defs) if (!reached.set_in(d)) unwritten.add(d);
     if (dbg)
-      fprintf(stderr, "[storesplit] p=%d cs=%d sym=%s defs=%d stores=%d walked=%d unwritten=%d\n", analysis_pass,
-              cs->id, cs->sym->name ? cs->sym->name : "?", defs.n, objs->set_count(), work.n, unwritten.n);
+      fprintf(stderr, "[storesplit] p=%d cs=%d sym=%s defs=%d stores=%d walked=%zu%s unwritten=%d\n", analysis_pass,
+              cs->id, cs->sym->name ? cs->sym->name : "?", defs.n, objs->set_count(), work.size(),
+              overflow ? " (bound)" : "", unwritten.n);
     if (!unwritten.n || unwritten.n == defs.n) continue;
     CreationSet *ncs = new CreationSet(cs);
     ncs->split = cs;
@@ -9173,7 +9197,7 @@ static int split_owner_of_demanded(CreationSet *I, bool dbg, bool allow_defs1 = 
   return acted;
 }
 
-// langwb Step 18 M0 (a spike of W2): the objects of a demanded type that
+// The objects of a root-demanded type that
 // different roots (a language's tasks, named by their functions) reach must
 // be in different CreationSets, so a race check can tell one task's object
 // from another's. The key is the set of roots a contour is reached from (a
@@ -10409,11 +10433,12 @@ static int split_owner_of_demanded(CreationSet *I, bool dbg, bool allow_defs1 = 
         // rule waits for; the assign-set partition cannot see it when the
         // fusion makes every level write the same union (one key). The
         // demand decides WHETHER; the contour only names WHICH part.
-        // langwb Step 18 M0 (spike of W2): a violation that reaches the
-        // CreationSet is a demand too, when every creation point is in a
-        // contour the constant demand split (`same_constant` on a record
-        // field: Calc's units). Not any violation: on pyc that undid joins
-        // its programs rely on (itertools_more, pathlib_glob).
+        // A violation that reaches the CreationSet is a demand too, when
+        // every creation point is in a contour the constant demand split
+        // (`same_constant` on a record field: langwb's Calc units, which no
+        // longer need a CreationSet per contour). Not any violation: on pyc
+        // that undid joins its programs rely on (itertools_more,
+        // pathlib_glob).
         auto const_split_defs = [&]() {
           for (AVar *d : defs)
             if (!d->contour_is_entry_set || !es_wants_any_constants((EntrySet *)d->contour)) return false;
@@ -10421,7 +10446,7 @@ static int split_owner_of_demanded(CreationSet *I, bool dbg, bool allow_defs1 = 
         };
         if (csjoinsplit_enabled() && defs.n > 1 &&
             (cs_elem_irrepresentable(cs) ||
-             (getenv("IFA_SPIKE_JOINVIOL") && viol_reach.set_in(cs) && const_split_defs()))) {
+             (joinviol_enabled() && viol_reach.set_in(cs) && const_split_defs()))) {
           bool one_site = true;
           Vec<void *> ctrs;
           for (AVar *d : defs) {

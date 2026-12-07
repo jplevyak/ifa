@@ -383,6 +383,21 @@ stage numbering stays stable):
    holds two or more receiver CreationSets of one class supplying the
    union, and splits that formal per receiver CreationSet (`split_edges`).
    This is the demand-driven form of `PER_CS_RECEIVER` below.
+   `JOINSPLIT` also answers a violation's backward reach when every
+   creation point is in a contour the constant demand split
+   (`es_wants_any_constants`; `PYC_JOINVIOL=0` turns it off): langwb's
+   units read a constant exponent from a record field, and the parent-first
+   join would merge the exponents of two split contours.
+   **Demands a front end names.** When nothing above acted, two actuators
+   answer demands a front end makes before `ifa_analyze`:
+   `ifa_demand_store_separation(type)` (`split_css_by_stores`: a
+   CreationSet of `type` whose creation points some stores reach and
+   others don't splits into the written and the unwritten, so a language
+   can share the unwritten ones) and `ifa_demand_root_separation(type,
+   root)` (`split_css_by_roots`: objects of `type` reached from different
+   roots, a language's tasks, get CreationSets apart). Each splits only
+   where the program makes the distinction; a front end that names
+   nothing (pyc) is unaffected.
    *(Retired: `SETTER` and `SETTER_OF_SETTER` — `Setters`, `AVar::setters`,
    `AVar::setter_class`, `compute_setters`, `split_ess_setters`, `split_css`,
    `split_for_setters_of_setters` — deleted 2026-11-26, `ifa/196`.)*
