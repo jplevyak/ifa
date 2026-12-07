@@ -272,6 +272,20 @@ extern bool fdce_if1;
 // C++'s forward progress). Off: a loop that never ends still hangs. On:
 // such a loop may be removed, and LLVM functions are marked `mustprogress`.
 extern bool fassume_loops_terminate;
+// The allocator generated code calls (codegen/cg_emit_llvm.cc). By default
+// `GC_malloc(size)`; a front end may name its own, which must return zeroed
+// memory, and with `tagged` it is called `alloc(size, kind)` with the kind
+// of object below, which the front end's allocator may count. Programs
+// whose language has no collector use it (langwb, Step 19).
+enum IFAAllocKind {
+  IFA_ALLOC_CLOSURE = 1,   // a closure (a function and its captures)
+  IFA_ALLOC_CLONE = 2,     // a copy of an object (P_prim_clone, P_prim_copy)
+  IFA_ALLOC_RECORD = 3,    // a new object (P_prim_new)
+  IFA_ALLOC_PARTIAL = 4,   // a partial application
+  IFA_ALLOC_GLOBAL = 5,    // a global's object, made once at the start
+  IFA_ALLOC_CORO = 6,      // a coroutine frame
+};
+void ifa_cg_set_allocator(cchar *name, bool tagged);
 extern bool fruntime_errors;
 // ifa/issues/124: refuse a program whose inference left a type untyped,
 // instead of emitting codegen's guess. shedskin's posture, made optional.

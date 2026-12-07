@@ -206,6 +206,14 @@ that function itself calls, when it calls exactly one clone of it
 one of them, so a value passed to C and called there (langwb's thread
 runner) would otherwise run another contour's clone.
 
+Every allocation generated code makes (records, closures, partial
+applications, clones, globals, coroutine frames) calls one allocator,
+`GC_malloc(size)` unless the front end names its own with
+`ifa_cg_set_allocator(name, tagged)` (`ifa.h`): then `name(size)`, or
+`name(size, kind)` with an `IFAAllocKind` when tagged. It must return
+zeroed memory. langwb names `_CG_wb_alloc`, which uses the collector or
+`calloc` by the program's language.
+
 Functions are not `mustprogress` (LLVM keeps a loop it can't prove
 finite, as IFA's dead-code pass does), unless the front end sets
 `fassume_loops_terminate` (C's and C++'s rule; OPTIMIZE.md).

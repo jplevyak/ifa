@@ -546,7 +546,7 @@ void declare_globals(FA *fa) {
 }
 
 // (emit_main_prelude logic is inlined into cg_emit_llvm below
-// since it needs get_gc_malloc which is declared later.)
+// since it needs cg_alloc which is declared later.)
 
 // -------------------------------------------------------------
 // Operand lookup helpers — mirror cg.cc's `cg_get_string(v)`
@@ -828,12 +828,18 @@ static llvm::Value *fun_identity_token(Sym *f) {
                                   llvm::ConstantInt::get(i8, 0), name);
 }
 
-// Get-or-create GC_malloc declaration.
-llvm::Function *get_gc_malloc() {
-  return get_runtime_helper(
-      "GC_malloc",
-      llvm::PointerType::getUnqual(*TheContext),
-      { llvm::Type::getInt64Ty(*TheContext) });
+// The allocator generated code calls (ifa.h, ifa_cg_set_allocator): GC_malloc
+// unless the front end names its own, called with the object's kind when
+// tagged. It must zero, as GC_malloc does: code generation relies on it.
+std::string cg_alloc_name = "GC_malloc";
+bool cg_alloc_tagged = false;
+static llvm::Value *cg_alloc(llvm::Value *sz, IFAAllocKind kind, const llvm::Twine &name) {
+  llvm::Type *i64 = llvm::Type::getInt64Ty(*TheContext);
+  llvm::Type *ptr = llvm::PointerType::getUnqual(*TheContext);
+  if (!cg_alloc_tagged)
+    return Builder->CreateCall(get_runtime_helper(cg_alloc_name.c_str(), ptr, { i64 }), { sz }, name);
+  llvm::Function *f = get_runtime_helper(cg_alloc_name.c_str(), ptr, { i64, i64 });
+  return Builder->CreateCall(f, { sz, llvm::ConstantInt::get(i64, kind) }, name);
 }
 
 // Get-or-create the two per-function coroutine exit blocks shared by
@@ -964,8 +970,7 @@ bool emit_send_period(EmitCtx &ctx, PNode *pn) {
     uint64_t sz = DL.getTypeAllocSize(closure_struct);
     llvm::Value *sz_v =
         llvm::ConstantInt::get(llvm::Type::getInt64Ty(*TheContext), sz);
-    llvm::Value *dst = Builder->CreateCall(
-        get_gc_malloc(), { sz_v },
+    llvm::Value *dst = cg_alloc(sz_v, IFA_ALLOC_CLOSURE,
         cg_get_string(dst_var) ? cg_get_string(dst_var) : "closure");
     put_result(ctx, dst_var, dst);
 
@@ -2776,8 +2781,7 @@ static bool emit_send_clone(EmitCtx &ctx, PNode *pn) {
     // The materialized emit uses this approach (no runtime
     // call — the `_CG_prim_clone_dst` macro is static inline
     // in pyc_c_runtime.h, not linkable).
-    llvm::Value *new_p = Builder->CreateCall(
-        get_gc_malloc(), { llvm::ConstantInt::get(i64, dst_sz) },
+    llvm::Value *new_p = cg_alloc(llvm::ConstantInt::get(i64, dst_sz), IFA_ALLOC_CLONE,
         cg_get_string(dst_var) ? cg_get_string(dst_var) : "clone");
     // memcpy(new_p, src, min(dst_size, src_size)).
     uint64_t copy_sz = dst_sz < src_sz ? dst_sz : src_sz;
@@ -2874,8 +2878,7 @@ static bool emit_send_new(EmitCtx &ctx, PNode *pn) {
 
   llvm::Value *sz_v = llvm::ConstantInt::get(
       llvm::Type::getInt64Ty(*TheContext), sz);
-  llvm::Value *result = Builder->CreateCall(
-      get_gc_malloc(), { sz_v },
+  llvm::Value *result = cg_alloc(sz_v, IFA_ALLOC_RECORD,
       cg_get_string(dst_var) ? cg_get_string(dst_var) : "new");
   // ifa/issues/030: stamp the classtag into the prototype; every
   // instance inherits it via emit_send_clone's memcpy.
@@ -4113,8 +4116,7 @@ static void emit_send_call_impl(EmitCtx &ctx, PNode *pn) {
     const llvm::DataLayout &DL = TheModule->getDataLayout();
     uint64_t sz = DL.getTypeAllocSize(closure_struct);
     llvm::Value *sz_v = llvm::ConstantInt::get(llvm::Type::getInt64Ty(*TheContext), sz);
-    llvm::Value *dst = Builder->CreateCall(
-        get_gc_malloc(), { sz_v },
+    llvm::Value *dst = cg_alloc(sz_v, IFA_ALLOC_PARTIAL,
         cg_get_string(dst_var) ? cg_get_string(dst_var) : "closure");
     put_result(ctx, dst_var, dst);
     unsigned nfields = closure_struct->getNumElements();
@@ -5972,14 +5974,8 @@ void emit_fun(EmitCtx &ctx, Fun *f) {
     llvm::Function *coro_size_fn = get_intrinsic_decl(llvm::Intrinsic::coro_size, {Builder->getInt64Ty()});
     llvm::Value *size = Builder->CreateCall(coro_size_fn, {});
 
-    // Allocate frame using standard memory allocator (e.g., GC_malloc)
-    llvm::Function *malloc_fn = TheModule->getFunction("GC_malloc");
-    if (!malloc_fn) {
-      llvm::FunctionType *malloc_ty = llvm::FunctionType::get(
-          llvm::PointerType::getUnqual(*TheContext), {Builder->getInt64Ty()}, false);
-      malloc_fn = llvm::Function::Create(malloc_ty, llvm::Function::ExternalLinkage, "GC_malloc", TheModule.get());
-    }
-    llvm::Value *alloc = Builder->CreateCall(malloc_fn, {size});
+    // Allocate the frame with the program's allocator (GC_malloc by default).
+    llvm::Value *alloc = cg_alloc(size, IFA_ALLOC_CORO, "frame");
 
     llvm::Function *coro_begin_fn = get_intrinsic_decl(llvm::Intrinsic::coro_begin);
     ctx.coro_hdl = Builder->CreateCall(coro_begin_fn, {ctx.coro_id, alloc});
@@ -5996,7 +5992,7 @@ void emit_fun(EmitCtx &ctx, Fun *f) {
       llvm::StructType *gs_ty = gen_state_struct_type();
       llvm::Value *gs_size = Builder->getInt64(
           TheModule->getDataLayout().getTypeAllocSize(gs_ty).getFixedValue());
-      llvm::Value *gs_mem = Builder->CreateCall(malloc_fn, {gs_size});
+      llvm::Value *gs_mem = cg_alloc(gs_size, IFA_ALLOC_CORO, "gen_state");
       ctx.gen_state = gs_mem;
       Builder->CreateStore(ctx.coro_hdl, gen_state_field(ctx, GenState_CoroHdl));
     }
@@ -6013,7 +6009,7 @@ void emit_fun(EmitCtx &ctx, Fun *f) {
       llvm::StructType *as_ty = async_state_struct_type();
       llvm::Value *as_size = Builder->getInt64(
           TheModule->getDataLayout().getTypeAllocSize(as_ty).getFixedValue());
-      llvm::Value *as_mem = Builder->CreateCall(malloc_fn, {as_size});
+      llvm::Value *as_mem = cg_alloc(as_size, IFA_ALLOC_CORO, "async_state");
       ctx.async_state = as_mem;
       Builder->CreateStore(ctx.coro_hdl, async_state_field(ctx.async_state, AsyncState_CoroHdl));
     }
@@ -6125,6 +6121,11 @@ void emit_fun(EmitCtx &ctx, Fun *f) {
 
 }  // namespace
 
+void ifa_cg_set_allocator(cchar *name, bool tagged) {
+  cg_alloc_name = name && *name ? name : "GC_malloc";
+  cg_alloc_tagged = tagged;
+}
+
 // -------------------------------------------------------------
 // Public entry.
 // -------------------------------------------------------------
@@ -6176,7 +6177,7 @@ bool cg_emit_llvm(FA *fa, Fun *main_fun) {
   // Now do a separate pass: for main_fun specifically, emit
   // the class-prototype init prelude at the start of its
   // entry block.  Done after Pass 2 so the LLVM Module has
-  // all functions declared (`get_gc_malloc` and friends).
+  // all functions declared (`cg_alloc` and friends).
   // Splice via SetInsertPoint to entry's first non-PHI inst
   // — since LLVM doesn't have a "prepend" API, we use a
   // helper BB approach: create a new BB, set as entry, emit
@@ -6209,8 +6210,7 @@ bool cg_emit_llvm(FA *fa, Fun *main_fun) {
         llvm::Value *sz_v = llvm::ConstantInt::get(
             llvm::Type::getInt64Ty(*TheContext), sz);
         cchar *nm = cg_get_string(v);
-        llvm::Value *p = Builder->CreateCall(
-            get_gc_malloc(), { sz_v }, nm ? nm : "proto");
+        llvm::Value *p = cg_alloc(sz_v, IFA_ALLOC_GLOBAL, nm ? nm : "proto");
         Builder->CreateStore(p, gv);
       }
       Builder->CreateBr(old_entry);

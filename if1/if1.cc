@@ -569,8 +569,10 @@ void if1_flatten_code(Code *c, Code_kind k, Vec<Code *> *v) {
         if (cc->is_group() && cc->kind != Code_SUB && cc->kind != k) {
           if1_flatten_code(cc, c->kind, NULL);
           if (cc->sub.n) {
+            // A group of one is its one member (sub[0]: this read sub[1],
+            // past the end, and added a null, Step 19's first SEQ of one).
             if (cc->sub.n == 1)
-              nv->add(cc->sub[1]);
+              nv->add(cc->sub[0]);
             else
               nv->add(cc);
           }
