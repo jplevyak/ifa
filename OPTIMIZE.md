@@ -18,7 +18,13 @@ After IFA + cloning, every `Var` has a concrete type and every call
 site knows its targets. `mark_live_code` then propagates a "live"
 bit backward through the IFA flow graph from observable
 side-effects, marking PNodes/Vars/Funs reachable from any side effect
-as live. `frequency_estimation` builds per-Fun and per-program loop
+as live. Whether a loop ends is such an effect: a test that can leave a
+natural loop is live, and so is a call to a function in a cycle of the
+call graph, so a loop or recursion that never ends still hangs even when
+nothing it computes is used. A front end whose language assumes loops end
+(C11 6.8.5p6, C++'s forward progress) sets `fassume_loops_terminate`
+(`ifa.h`): those loops may then be removed, and LLVM functions are marked
+`mustprogress`. `frequency_estimation` builds per-Fun and per-program loop
 trees and assigns execution-frequency weights (10× per loop level)
 that drive `simple_inlining`'s decisions. `simple_inlining` then
 finds single-PNode functions and inlines them at their call sites,

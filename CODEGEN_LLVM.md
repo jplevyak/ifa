@@ -206,6 +206,10 @@ that function itself calls, when it calls exactly one clone of it
 one of them, so a value passed to C and called there (langwb's thread
 runner) would otherwise run another contour's clone.
 
+Functions are not `mustprogress` (LLVM keeps a loop it can't prove
+finite, as IFA's dead-code pass does), unless the front end sets
+`fassume_loops_terminate` (C's and C++'s rule; OPTIMIZE.md).
+
 `getLLVMType` itself is now ~50 LOC: null check, function-symbol
 recovery, cache lookup, `mapBuiltinOrNumeric` short-circuit,
 `mapByTypeKind` dispatch, cache store. Function symbols

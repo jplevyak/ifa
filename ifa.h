@@ -267,6 +267,11 @@ void ifa_code(cchar *fn);
 
 extern bool fgraph_pass_contours;
 extern bool fdce_if1;
+// FT-38 (optimize/dead.cc): a loop with no live effect is kept unless the
+// front end's language lets a loop be assumed to finish (C11 6.8.5p6,
+// C++'s forward progress). Off: a loop that never ends still hangs. On:
+// such a loop may be removed, and LLVM functions are marked `mustprogress`.
+extern bool fassume_loops_terminate;
 extern bool fruntime_errors;
 // ifa/issues/124: refuse a program whose inference left a type untyped,
 // instead of emitting codegen's guess. shedskin's posture, made optional.

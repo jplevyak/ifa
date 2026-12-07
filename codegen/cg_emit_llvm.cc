@@ -5895,6 +5895,9 @@ llvm::Function *build_fun_signature(EmitCtx &ctx, Fun *f) {
       ret_ty, param_tys, /*isVarArg=*/false);
   llvm::Function *llvm_fn = llvm::Function::Create(
       ft, llvm::Function::ExternalLinkage, name, TheModule.get());
+  // FT-38: a language that assumes loops finish (C, C++) lets LLVM assume it
+  // too; otherwise LLVM, like IFA, keeps a loop it can't prove finite.
+  if (fassume_loops_terminate) llvm_fn->addFnAttr(llvm::Attribute::MustProgress);
 
   if (f->sym && (f->sym->is_async || f->sym->is_generator)) {
     llvm_fn->addFnAttr(llvm::Attribute::PresplitCoroutine);

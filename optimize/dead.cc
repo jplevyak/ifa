@@ -235,6 +235,108 @@ Ldone:
   return live;
 }
 
+bool fassume_loops_terminate = false;
+
+// FT-38: the tests that leave a loop. Whether a loop ends is observable (a
+// loop that never ends hangs the program), so unless the language assumes
+// loops finish, a test that can leave a loop is live even when nothing
+// after the loop reads what it computed: otherwise `while d == 0 { d =
+// f.set; }` on a flag nothing writes is removed and the program ends
+// instead of hanging. A loop is natural: a back edge x -> h, with h
+// dominating x, and the nodes that reach x without passing h. A test with
+// a successor outside such a loop leaves it. (A CFG that isn't reducible
+// has loops with no such header; IFA's front ends make structured ones.)
+static Vec<PNode *> loop_exit_tests;
+
+static void find_loop_exit_tests(FA *fa) {
+  loop_exit_tests.clear();
+  for (Fun *f : fa->funs) {
+    if (!f) continue;
+    for (PNode *x : f->fa_all_PNodes) {
+      if (!x || !x->dom) continue;
+      for (PNode *h : x->cfg_succ) {
+        if (!h || !h->dom || !x->dom->is_dominated_by(h->dom)) continue;
+        // The loop of the back edge x -> h.
+        Vec<PNode *> body, work;
+        body.set_add(h);
+        if (body.set_add(x)) work.add(x);
+        while (work.n) {
+          PNode *n = work.pop();
+          for (PNode *p : n->cfg_pred) if (p && body.set_add(p)) work.add(p);
+        }
+        for (PNode *n : body) {
+          if (!n || !n->code || n->code->kind != Code_IF) continue;
+          for (PNode *s : n->cfg_succ)
+            if (s && !body.set_in(s)) {
+              loop_exit_tests.set_add(n);
+              break;
+            }
+        }
+      }
+    }
+  }
+}
+
+// FT-38, the same for recursion: a call to a function in a cycle of the
+// call graph may not return, so it is live whatever its result. (A call to
+// a function that reaches such a call is live already: its callee has a
+// live node.) The cycles are the call graph's strongly connected
+// components with two functions or more, or a call to itself (Tarjan).
+static Vec<Fun *> recursive_funs;
+
+static void find_recursive_funs(FA *fa) {
+  recursive_funs.clear();
+  Map<Fun *, int> index, low;
+  Vec<Fun *> stack;
+  Map<Fun *, int> on_stack;
+  int next = 1;
+  struct Frame { Fun *f; Vec<Fun *> callees; int i; };
+  for (Fun *root : fa->funs) {
+    if (!root || index.get(root)) continue;
+    Vec<Frame *> frames;
+    auto push = [&](Fun *f) {
+      index.put(f, next);
+      low.put(f, next);
+      next++;
+      stack.add(f);
+      on_stack.put(f, 1);
+      Frame *fr = new Frame;
+      fr->f = f;
+      fr->i = 0;
+      f->calls_funs(fr->callees);
+      frames.add(fr);
+    };
+    push(root);
+    while (frames.n) {
+      Frame *fr = frames.last();
+      Fun *f = fr->f;
+      if (fr->i < fr->callees.n) {
+        Fun *g = fr->callees[fr->i++];
+        if (!g) continue;
+        if (g == f) recursive_funs.set_add(f);
+        if (!index.get(g)) push(g);
+        else if (on_stack.get(g) && index.get(g) < low.get(f)) low.put(f, index.get(g));
+        continue;
+      }
+      frames.pop();
+      if (frames.n) {
+        Fun *parent = frames.last()->f;
+        if (low.get(f) < low.get(parent)) low.put(parent, low.get(f));
+      }
+      if (low.get(f) == index.get(f)) {
+        Vec<Fun *> scc;
+        Fun *g;
+        do {
+          g = stack.pop();
+          on_stack.put(g, 0);
+          scc.add(g);
+        } while (g != f);
+        if (scc.n > 1) for (Fun *x : scc) recursive_funs.set_add(x);
+      }
+    }
+  }
+}
+
 static void mark_live_pnodes(FA *fa) {
   for (auto &m : forward_live_memo) m.clear();
   for (Fun *f : fa->funs) {
@@ -293,9 +395,12 @@ static void mark_live_pnodes(FA *fa) {
               } else {
                 Vec<Fun *> *calls = f->calls.get(p);
                 if (calls) for (Fun *x : *calls) if (x->live) goto Live;
+                if (calls && !fassume_loops_terminate)
+                  for (Fun *x : *calls) if (x && recursive_funs.set_in(x)) goto Live;
               }
               break;
             case Code_IF:
+              if (!fassume_loops_terminate && loop_exit_tests.set_in(p)) goto Live;
               for (PNode *x : f->fa_all_PNodes)  // potentially expensive
                   if (x->live) if (x->dom->is_dominated_by(p->dom))
                       for (PNode *s : p->cfg_succ) if (!x->dom->is_dominated_by(s->dom)) goto Live;
@@ -374,6 +479,13 @@ void mark_live_types(FA *fa) {
 
 int mark_live_code(FA *fa) {
   mark_initial_dead_and_alive(fa);
+  if (!fassume_loops_terminate) {
+    find_loop_exit_tests(fa);
+    find_recursive_funs(fa);
+  } else {
+    loop_exit_tests.clear();
+    recursive_funs.clear();
+  }
   do {
     mark_live_again = 0;
     mark_live_avars(fa);
