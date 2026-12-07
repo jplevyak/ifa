@@ -66,6 +66,10 @@ cchar *cg_tag_name(Sym *t);
 // returns the class a meta Sym or class Sym denotes as a value, or null when
 // it is not a user class (builtin classes have no class object yet).
 Sym *cg_class_value_of(Sym *s);
+// issues/220: the kind a `make` builds. A type named in place, or, when the
+// operand is a class value (a constructor's `cls`), that class: each
+// contour sees one class, the analysis having split it per argument type.
+Sym *cg_make_kind(PNode *n);
 cchar *cg_class_object_name(Sym *cls);
 // issues/219: how `type(x)` (P_prim_typeof) reads at run time. Returns the
 // class when every member of x's type is one class (the value is that
@@ -133,6 +137,7 @@ Sym *resolve_union_receiver(Sym *obj, cchar *symbol);
 // issues/184: the prototype global of the class a class value (a receiver
 // typed by a META type) names -- where `cls.attr` is read -- or null.
 Var *cg_meta_proto_var(Sym *meta);
+Var *cg_tuple_instance_proto_var(Sym *obj);  // issues/220: a NamedTuple instance's class
 void cg_note_slot_use(Sym *t, int i, int is_read);
 
 // ifa/200 A3: how a Code_IF is emitted, decided once for both backends.
@@ -345,8 +350,12 @@ void poly_dispatch_refuse_unclaimed(PNode *pn, cchar *selector, Vec<Sym *> &uncl
 struct ArityDispatchTest {
   int ridx;   // call-site rval index of the tested operand
   int arity;  // >= 0: fixed arity, that length; -1: non-null; -2: no fixed arity; -3: null (None);
+              // ARITY_CLASSTAG: the operand's class tag is one of `tags`;
               // <= -16: a layout test, see layout_mask
+  Vec<Sym *> *tags = nullptr;  // ARITY_CLASSTAG: the classes whose tags it accepts (one per tag)
 };
+// issues/219: an argument's class chooses the clone (poly_dispatch_class_plan).
+enum { ARITY_CLASSTAG = -4 };
 // ifa/102: the header kinds of the layout plan, as a mask, and its
 // encoding in ArityDispatchTest::arity.
 enum { LAYOUT_FIXED_TUPLE = 1, LAYOUT_DYNAMIC_TUPLE = 2, LAYOUT_LIST = 4 };
@@ -597,6 +606,15 @@ cchar *cg_unset_message(Sym *t, cchar *field);
 // must first compare the object's class tag (cg_has_classtag holds for all
 // of them: they are user classes).
 void cg_unset_arms(PNode *n, cchar *field, Vec<Sym *> &classes, Vec<int> &index, bool *by_tag);
+// issues/219: how `has_attr(x, sel)` reads at run time. For each type x
+// may hold other than None, its answer (CG_HAS_NO, CG_HAS_YES, or
+// CG_HAS_TEST: the field's set state, at `index`); `*nil` when x may be
+// None (whose answer is no); `*by_tag` when the answers differ between
+// types, so the object's class tag chooses. False, with `*why`, when the
+// answer cannot be computed (types that differ and have no tag).
+enum { CG_HAS_NO = 0, CG_HAS_YES = 1, CG_HAS_TEST = 2 };
+bool cg_has_attr_plan(PNode *n, Vec<Sym *> &types, Vec<int> &answer, Vec<int> &index, bool *nil, bool *by_tag,
+                      cchar **why);
 // issues/218: the exc_check IF that cg_raiser_exc_reload's move feeds.
 // A checked subscript's out-of-range arm jumps straight to this IF's
 // propagate (false) arm, so it never rejoins the in-range path. Null

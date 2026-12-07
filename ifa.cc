@@ -64,6 +64,45 @@ void ifa_phase(cchar *tag) {
   last = now;
 }
 
+// issues/219: a computed attribute name (`getattr(o, name)`, lowered to
+// `o.<to_symbol(name)>`) is an operand Var, where every later pass reads a
+// member read's selector as a literal symbol. After cloning, each clone's
+// contours have resolved it: replace it with that symbol. A selector whose
+// contours disagree, or that names no symbol, cannot be compiled.
+static int resolve_computed_selectors(FA *fa) {
+  int errors = 0;
+  for (Fun *f : fa->funs)
+    for (PNode *p : f->fa_all_PNodes) {
+      if (!p->prim || p->rvals.n < 4) continue;
+      int ix = p->prim->index;
+      if (ix != P_prim_period && ix != P_prim_has_attr) continue;
+      Var *sv = p->rvals[3];
+      if (!sv || !sv->sym || sv->sym->is_symbol) continue;
+      Sym *y = nullptr;
+      bool ok = true, any = false;
+      for (EntrySet *es : f->ess) {
+        AVar *av = sv->avars.get(es);
+        if (!av || !av->out) continue;
+        for (CreationSet *cs : av->out->sorted) {
+          any = true;
+          Sym *s = cs && cs->sym && cs->sym->is_symbol ? cs->sym : nullptr;
+          if (!s || (y && y != s)) ok = false;
+          else y = s;
+        }
+      }
+      if (!any) continue;  // never reached
+      if (!ok || !y) {
+        show_error("the attribute name is not one constant here: a computed name must be known for each "
+                   "receiver (issues/219)", p->code && p->code->ast ? p->code->ast : nullptr);
+        errors++;
+        continue;
+      }
+      if (!y->var) y->var = new Var(y);
+      p->rvals[3] = y->var;
+    }
+  return errors ? -1 : 0;
+}
+
 int ifa_analyze(cchar *fn) {
   ifa_live_marked = 0;
   ifa_phase("frontend");
@@ -95,6 +134,7 @@ int ifa_analyze(cchar *fn) {
   dbg_trace_fa_state("after-escape");
   if (clone(fa) < 0) return -1;
   ifa_phase("clone");
+  if (resolve_computed_selectors(fa) < 0) return -1;
   for (Fun *f : fa->funs) build_cfg_dominators(f);
   ifa_phase("dominators");
   if (mark_live_code(fa) < 0) return -1;

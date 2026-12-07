@@ -30,6 +30,8 @@
 // PolymorphicSlot / cg_new_to_val_map / cg_build_new_to_val_map
 // moved to codegen_common.{h,cc} (shared with the LLVM backend).
 
+cchar *cg_builtin_class_value(Var *v);
+
 static void write_c_fun_proto(FILE *fp, Fun *f, int type = 0) {
   assert(f->rets.n == 1);
   if (f->sym->is_async)
@@ -582,7 +584,7 @@ static int c_prim_make(FILE *fp, FA *fa, Fun *f, PNode *n) {
       // `->eN` stores into something that is no longer a record.
       Sym *lt = n->lvals.v[0]->type;
       Sym *le = lt && lt->element ? lt->element->type : nullptr;
-      if (sym_tuple->specializers.set_in(n->rvals[2]->sym)) {
+      if (sym_tuple->specializers.set_in(cg_make_kind(n))) {
         if (lt && lt->type_kind != Type_RECORD && lt->element) goto Llist;
       Ltuple:
         fputs("  ", fp);
@@ -672,9 +674,9 @@ static int c_prim_make(FILE *fp, FA *fa, Fun *f, PNode *n) {
         }
         // ifa/185: a fixed-arity tuple says so in its header, for the arity
         // dispatch. Not a list that came out record-shaped (`goto Ltuple`).
-        if (sym_tuple->specializers.set_in(n->rvals[2]->sym) && cg_tuple_type_fixed_arity(n->lvals[0]->type))
+        if (sym_tuple->specializers.set_in(cg_make_kind(n)) && cg_tuple_type_fixed_arity(n->lvals[0]->type))
           fprintf(fp, "  _CG_tuple_set_fixed(%s);\n", cg_get_string(n->lvals[0]));
-      } else if (sym_list->specializers.set_in(n->rvals[2]->sym) || n->rvals[2]->sym->is_vector) {
+      } else if (sym_list->specializers.set_in(cg_make_kind(n)) || cg_make_kind(n)->is_vector) {
         if (lt && lt->type_kind == Type_RECORD) goto Ltuple;
         goto Llist;
       } else
@@ -696,7 +698,7 @@ static int c_prim_make(FILE *fp, FA *fa, Fun *f, PNode *n) {
           fprintf(fp, ";\n");
         }
         // ifa/185: a list-layout tuple can still have a static arity.
-        if (sym_tuple->specializers.set_in(n->rvals[2]->sym) && cg_tuple_type_fixed_arity(n->lvals[0]->type))
+        if (sym_tuple->specializers.set_in(cg_make_kind(n)) && cg_tuple_type_fixed_arity(n->lvals[0]->type))
           fprintf(fp, "  _CG_tuple_set_fixed(%s);\n", cg_get_string(n->lvals[0]));
       }
       break;
@@ -770,13 +772,15 @@ static int c_prim_period(FILE *fp, FA *fa, Fun *f, PNode *n) {
                   cg_get_string(arms[k]), rv, arm_slots[k], symbol);
         }
         fputs("  }\n", fp);
-      } else if (obj && obj->is_meta_type) {
+      } else if (obj && (obj->is_meta_type || cg_tuple_instance_proto_var(obj))) {
         // issues/184: a read through a CLASS VALUE (`cls.attr` in a
         // @classmethod or a metamethod) reads the class's prototype, where
         // its attributes live (FA's P_prim_period reads it the same way).
         // Inside a contour the class value is one class -- FA splits a
         // contour per receiver class -- so this is the prototype global.
-        Var *pv = cg_meta_proto_var(obj);
+        // issues/220: so does one through a NamedTuple instance, which
+        // holds only its elements.
+        Var *pv = obj->is_meta_type ? cg_meta_proto_var(obj) : cg_tuple_instance_proto_var(obj);
         Sym *pt = pv ? pv->type : nullptr;
         int slot = -1;
         if (pt)
@@ -785,7 +789,8 @@ static int c_prim_period(FILE *fp, FA *fa, Fun *f, PNode *n) {
         if (slot < 0) {
           if (!cg_get_string(n->lvals[0]) || !n->lvals[0]->live) goto Lgetter_found;
           codegen_fail(n, "the class attribute '%s' is not a field of class '%s' (issues/184)", symbol,
-                       obj->meta_type && obj->meta_type->name ? obj->meta_type->name : "?");
+                       obj->is_meta_type ? (obj->meta_type && obj->meta_type->name ? obj->meta_type->name : "?")
+                                         : (obj->name ? obj->name : "?"));
         }
         if (cg_get_string(n->lvals[0]) && cg_field_live(pt, slot)) {
           cg_note_slot_use(pt, slot, 1);
@@ -1019,6 +1024,62 @@ static void c_unset_stamp(FILE *fp, Var *v) {
               c_type(t->has[i]));
 }
 
+// issues/219: true when field `i` of `x`, an object of class `t`, is unset,
+// by how the field represents "unset" (cg_unset_repr).
+static std::string c_unset_cond(Sym *t, int i, cchar *x) {
+  char b[512];
+  cchar *ct = cg_get_string(t);
+  switch (cg_unset_repr(t, i)) {
+    case CG_UNSET_NULL:
+      snprintf(b, sizeof(b), "(void *)((%s)(void *)%s)->e%d == NULL", ct, x, i);
+      break;
+    case CG_UNSET_SENTINEL:
+      snprintf(b, sizeof(b), "(void *)((%s)(void *)%s)->e%d == (void *)" CG_UNSET_SENTINEL_NAME, ct, x, i);
+      break;
+    default:
+      snprintf(b, sizeof(b), "!(((%s)(void *)%s)->__pyc_set[%d] & (1ull << %d))", ct, x, i / 64, i % 64);
+      break;
+  }
+  return b;
+}
+
+// issues/219: `hasattr(x, "f")`, by cg_has_attr_plan: a constant when every
+// type x may hold answers alike, else the answer of x's class, chosen by its
+// tag; a field the class may leave unset answers by its set state.
+static int c_prim_has_attr(FILE *fp, Fun *f, PNode *n) {
+  Var *x = n->rvals[2], *r = n->lvals.n ? n->lvals[0] : nullptr;
+  if (!r || !r->live || !cg_get_string(r)) return 1;
+  Vec<Sym *> types;
+  Vec<int> answer, index;
+  bool nil, by_tag;
+  cchar *why;
+  if (!cg_has_attr_plan(n, types, answer, index, &nil, &by_tag, &why)) {
+    codegen_fail(n, "hasattr cannot be compiled: %s (issues/219)", why);
+    return 1;
+  }
+  cchar *xs = cg_get_string(x);
+  auto arm = [&](int k) -> std::string {
+    if (answer[k] == CG_HAS_TEST) return "!(" + c_unset_cond(types[k], index[k], xs) + ")";
+    return answer[k] == CG_HAS_YES ? "1" : "0";
+  };
+  std::string e;
+  if (!types.n)
+    e = "0";
+  else if (!by_tag)
+    e = arm(0);
+  else {
+    for (int k = 0; k + 1 < types.n; k++) {
+      char b[512];
+      snprintf(b, sizeof(b), "*(_CG_TypeObject **)(void *)%s == &%s ? (", xs, cg_tag_name(types[k]));
+      e += b + arm(k) + ") : ";
+    }
+    e += "(" + arm(types.n - 1) + ")";
+  }
+  if (nil && types.n && e != "0") e = "((void *)" + std::string(xs) + " != NULL && (" + e + "))";
+  fprintf(fp, "  %s = (_CG_bool)(%s);\n", cg_get_string(r), e.c_str());
+  return 1;
+}
+
 static void c_unset_check(FILE *fp, FA *fa, Fun *f, PNode *n, Sym *obj, int i, cchar *field) {
   Fun *rf = cg_unset_raiser(f, n);
   if (!rf) return;
@@ -1037,25 +1098,13 @@ static void c_unset_check(FILE *fp, FA *fa, Fun *f, PNode *n, Sym *obj, int i, c
   cchar *x = cg_get_string(n->rvals[1]);
   std::string cond;
   for (int k = 0; k < cls.n; k++) {
-    // The test for this class, by how its field represents "unset".
-    char t[512];
-    cchar *ct = cg_get_string(cls[k]);
-    switch (cg_unset_repr(cls[k], idx[k])) {
-      case CG_UNSET_NULL:
-        snprintf(t, sizeof(t), "(void *)((%s)(void *)%s)->e%d == NULL", ct, x, idx[k]);
-        break;
-      case CG_UNSET_SENTINEL:
-        snprintf(t, sizeof(t), "(void *)((%s)(void *)%s)->e%d == (void *)" CG_UNSET_SENTINEL_NAME, ct, x, idx[k]);
-        break;
-      default:
-        snprintf(t, sizeof(t), "!(((%s)(void *)%s)->__pyc_set[%d] & (1ull << %d))", ct, x, idx[k] / 64, idx[k] % 64);
-        break;
-    }
+    std::string t = c_unset_cond(cls[k], idx[k], x);
     char b[1024];
     if (by_tag)
-      snprintf(b, sizeof(b), "%s(*(_CG_TypeObject **)(void *)%s == &%s && %s)", k ? " || " : "", x, cg_tag_name(cls[k]), t);
+      snprintf(b, sizeof(b), "%s(*(_CG_TypeObject **)(void *)%s == &%s && %s)", k ? " || " : "", x, cg_tag_name(cls[k]),
+               t.c_str());
     else
-      snprintf(b, sizeof(b), "%s", t);
+      snprintf(b, sizeof(b), "%s", t.c_str());
     cond += b;
   }
   // The message names the receiver's class: chosen by its tag when there
@@ -1717,6 +1766,8 @@ static int c_prim_sizeof(FILE *fp, FA *fa, Fun *f, PNode *n) {
 // issues/219: `type(x)` / `x.__class__`, the class object of x's class: a
 // constant when x is of one class, else read through x's tag.
 static int c_prim_typeof(FILE *fp, FA *fa, Fun *f, PNode *n) {
+  if (n->prim->index == P_prim_has_attr) return c_prim_has_attr(fp, f, n);
+  if (n->prim->index == P_prim_to_symbol) return 1;  // a symbol: compile time only (issues/219)
   if (n->prim->index != P_prim_typeof && n->prim->index != P_prim_class_name) return 0;
   int o = (n->rvals.v[0]->sym == sym_primitive) ? 2 : 1;
   Var *x = n->rvals[o];
@@ -2186,8 +2237,10 @@ class CBackendEmitter : public VirtualCGEmitter {
     if (pn->prim->index == P_prim_is && pn->rvals.n >= 4) {
       if (pn->lvals.n && cg_get_string(pn->lvals[0])) {
         cchar *lhs = cg_get_string(pn->rvals[2]);
+        if (!lhs) lhs = cg_builtin_class_value(pn->rvals[2]);
         if (!lhs) lhs = cg_get_string(pn->rvals[2]->sym);
         cchar *rhs = cg_get_string(pn->rvals[3]);
+        if (!rhs) rhs = cg_builtin_class_value(pn->rvals[3]);
         if (!rhs) rhs = cg_get_string(pn->rvals[3]->sym);
         // A numeric operand (bool/int/float) is a value, not a pointer:
         // compare it as one. Casting a `_CG_bool` or `_CG_int64` to
@@ -2571,6 +2624,13 @@ class CBackendEmitter : public VirtualCGEmitter {
                 fprintf(fp, "((void*)%s && !_CG_tuple_is_fixed(%s))", op, op);
               else if (c->tests[ti].arity == -3)
                 fprintf(fp, "!(void*)%s", op);
+              else if (c->tests[ti].arity == ARITY_CLASSTAG) {  // issues/219
+                fprintf(fp, "((void*)%s && (", op);
+                for (int k = 0; k < c->tests[ti].tags->n; k++)
+                  fprintf(fp, "%s*(_CG_TypeObject **)(void *)%s == &%s", k ? " || " : "", op,
+                          cg_tag_name(c->tests[ti].tags->v[k]));
+                fputs("))", fp);
+              }
               else if (int m = layout_mask(c->tests[ti].arity)) {
                 fprintf(fp, "((void*)%s && (", op);
                 cchar *sep = "";
@@ -2956,7 +3016,14 @@ class CBackendEmitter : public VirtualCGEmitter {
             // keeps the classtag dereferences below null-safe.
             fprintf(fp, "  if (!%s) {\n", recv_str);
             fputs("    ", fp);
-            emit_lhs();
+            // issues/220: the None method may return a pointer (it only
+            // raises: a property read on None) where lhs is scalar (a bool
+            // field of the other arm, a NamedTuple's). C refuses a pointer
+            // cast straight to a narrower scalar: detour through intptr_t.
+            if (lhs && ret_scalar && nil_fn->rets.n && nil_fn->rets[0] && !cg_repr(nil_fn->rets[0]).scalar())
+              fprintf(fp, "%s = (%s)(intptr_t)", lhs, ret_type_str);
+            else
+              emit_lhs();
             fprintf(fp, "%s(", cg_get_string(nil_fn));
             int wrote_one = 0;
             for (MPosition *p : nil_fn->positional_arg_positions) {
@@ -3734,6 +3801,29 @@ static void build_type_strings(FILE *fp, FA *fa, Vec<Var *> &globals) {
       fprintf(fp, "_CG_TUPLE_TO_LIST_FUN(%d, %d);\n", s->id, s->has.n);
   }
 }
+// A builtin class used as a value (`x = list`, `list` folded into a call
+// by FA, an operand of `is`) has no class object (cg_class_value_of), and
+// was printed as its bare name, undeclared in C. Its value is an odd
+// integer per class: never null (a class is truthy), never an object's
+// address, equal only to itself, and writable at any use without a
+// declaration. The Var is the class's meta sym, or the class sym itself
+// (`list` written directly), typed by the meta or by the class.
+cchar *cg_builtin_class_value(Var *v) {
+  Sym *s = unalias_type(v->sym);
+  if (!s || cg_class_value_of(s)) return nullptr;
+  // A numeric type's bare name is also its C typedef, which coercion
+  // writes as a type (`_CG_prim_coerce(int64, x)`); those stay names.
+  Sym *base = s->is_meta_type && s->meta_type ? s->meta_type : s;
+  if (base->num_kind) return nullptr;
+  if (!(s->is_meta_type ||
+        (s->type_kind != Type_NONE && s->meta_type && v->type && (v->type->is_meta_type || v->type == s))))
+    return nullptr;
+  Sym *k = s->is_meta_type && s->meta_type ? s->meta_type : s;
+  char ss[100];
+  snprintf(ss, sizeof(ss), "((_CG_any)(intptr_t)%d)", 2 * k->id + 1);
+  return dupstr(ss);
+}
+
 
 void c_codegen_print_c(FILE *fp, FA *fa, Fun *init) {
   cg_register_print_cgfns();
@@ -3754,6 +3844,10 @@ void c_codegen_print_c(FILE *fp, FA *fa, Fun *init) {
   for (Var *v : globals) if (v->sym->is_fun) cg_set_string(v, cg_get_string(v->sym->fun));
   for (Var *v : globals) {
     Sym *s = unalias_type(v->sym);
+    if (cchar *bc = cg_builtin_class_value(v)) {
+      cg_set_string(v, bc);
+      continue;
+    }
     if (!v->live) continue;
     if (v->sym == sym_nil || v->type == sym_nil_type) {
       cg_set_string(v, "NULL");

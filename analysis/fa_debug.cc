@@ -444,6 +444,14 @@ void show_violations_each(FA *fa, ViolationReportFn report, void *ctx) {
       default:
         assert(0);
       case ATypeViolation_kind::PRIMITIVE_ARGUMENT:
+        // issues/219: getattr/hasattr with a name the analysis cannot know.
+        if (v->send && v->send->var && v->send->var->def && v->send->var->def->prim &&
+            v->send->var->def->prim->index == P_prim_to_symbol) {
+          fprintf(memfp,
+                  "the attribute name is not known at compile time: getattr and hasattr need a name the analysis "
+                  "can compute (a literal, or one built from constants and class names) (issues/219)\n");
+          break;
+        }
         fprintf(memfp, "illegal primitive argument type ");
         show_illegal_type(memfp, v);
         break;
