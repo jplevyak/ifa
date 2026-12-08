@@ -173,6 +173,35 @@ static void mark_live_avars(FA *fa) {
             if (!av->live) mark_live_avar(av);
           }
         }
+        // issues/223: the operand that chooses may be an ARGUMENT, not
+        // rvals[0]: clones of one function split by an argument's class
+        // (poly_dispatch_class_plan) or tuple layout (the arity plan) are
+        // chosen by testing that argument at the call site. Each clone may
+        // have folded the formal to a constant and stopped reading it, as
+        // `f(n)` does when every A's `value` is a literal, which left the
+        // tested operand dead and the test reading `null`. So keep live
+        // every argument at which the candidates' formals differ in type:
+        // that is exactly what any dispatch could test there.
+        for (MPosition *pos : calls->v[0]->positional_arg_positions) {
+          if (pos->pos.n != 1) continue;
+          int i = (int)Position2int(pos->pos[0]) - 1;
+          if (i <= 0 || i >= p->rvals.n) continue;
+          Var *a = p->rvals[i];
+          if (!a || a->constant || (a->sym && a->sym->is_symbol)) continue;
+          Sym *t0 = nullptr;
+          bool differ = false;
+          for (Fun *c : *calls) {
+            Var *fv = c ? c->args.get(pos) : nullptr;
+            Sym *t = fv ? fv->type : nullptr;
+            if (c == calls->v[0]) t0 = t;
+            else if (t != t0) differ = true;
+          }
+          if (!differ) continue;
+          form_AVarMapElem(x, a->avars) {
+            AVar *av = x->value;
+            if (!av->live) mark_live_avar(av);
+          }
+        }
       }
       // ifa/issues/165: a receiver that may be None, sent a method None
       // does not have, is checked by codegen at the call site -- so it must
