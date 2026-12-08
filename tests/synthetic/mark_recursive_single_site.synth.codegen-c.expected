@@ -1,6 +1,6 @@
 ;; phase: codegen-c
 
-(summary fa_rc=-1 clone_rc=0 funs=1 bytes=353)
+(summary fa_rc=-1 clone_rc=0 funs=3 bytes=647)
 
 ;; c-output (#include line stripped):
 
@@ -8,8 +8,10 @@
  Function Prototypes
 */
 
-typedef _CG_function _CG_pf0;
-_CG_nil_type _CG_f_99_0/*__main__*/();
+typedef _CG_function _CG_pf0, _CG_pf1, _CG_pf2;
+_CG_void _CG_f_80_0/*T::walk*/();
+_CG_nil_type _CG_f_99_1/*__main__*/();
+_CG_void _CG_f_80_2/*T::walk*/();
 
 
 /*
@@ -21,7 +23,19 @@ _CG_nil_type _CG_f_99_0/*__main__*/();
  Functions
 */
 
-_CG_nil_type _CG_f_99_0/*__main__*/() {
+_CG_void _CG_f_80_0/*T::walk*/() {
+  _CG_f_80_0/*T::walk*/();
+  return 0;
+}
+
+_CG_void _CG_f_80_2/*T::walk*/() {
+  _CG_f_80_2/*T::walk*/();
+  return 0;
+}
+
+_CG_nil_type _CG_f_99_1/*__main__*/() {
+  _CG_f_80_2/*T::walk*/();
+  _CG_f_80_0/*T::walk*/();
   return 0;
   return 0;
 }
@@ -29,6 +43,6 @@ _CG_nil_type _CG_f_99_0/*__main__*/() {
 int main(int argc, char *argv[]) {
   MEM_INIT();
   _CG_set_argv(argc, argv);
-  _CG_f_99_0/*__main__*/();
+  _CG_f_99_1/*__main__*/();
   return 0;
 }
