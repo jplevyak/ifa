@@ -2878,7 +2878,8 @@ static bool emit_send_new(EmitCtx &ctx, PNode *pn) {
 
   llvm::Value *sz_v = llvm::ConstantInt::get(
       llvm::Type::getInt64Ty(*TheContext), sz);
-  llvm::Value *result = cg_alloc(sz_v, IFA_ALLOC_RECORD,
+  // An object made straight into a global lives as long as the program.
+  llvm::Value *result = cg_alloc(sz_v, g_var_to_global.get(dst_var) ? IFA_ALLOC_GLOBAL : IFA_ALLOC_RECORD,
       cg_get_string(dst_var) ? cg_get_string(dst_var) : "new");
   // ifa/issues/030: stamp the classtag into the prototype; every
   // instance inherits it via emit_send_clone's memcpy.

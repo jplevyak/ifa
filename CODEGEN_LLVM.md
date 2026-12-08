@@ -210,8 +210,9 @@ Every allocation generated code makes (records, closures, partial
 applications, clones, globals, coroutine frames) calls one allocator,
 `GC_malloc(size)` unless the front end names its own with
 `ifa_cg_set_allocator(name, tagged)` (`ifa.h`): then `name(size)`, or
-`name(size, kind)` with an `IFAAllocKind` when tagged. It must return
-zeroed memory. langwb names `_CG_wb_alloc`, which uses the collector or
+`name(size, kind)` with an `IFAAllocKind` when tagged (a record made
+straight into a global, as a nullary variant's one instance is, is
+`IFA_ALLOC_GLOBAL`). It must return zeroed memory. langwb names `_CG_wb_alloc`, which uses the collector or
 `calloc` by the program's language.
 
 Functions are not `mustprogress` (LLVM keeps a loop it can't prove
