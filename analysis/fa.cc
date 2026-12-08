@@ -9488,6 +9488,98 @@ static const int kStoreWalkStates = 200000;
   static int dbg_ut = getenv("IFA_DBG_UNTAGGED") ? atoi(getenv("IFA_DBG_UNTAGGED")) : 0;
   if (higher_stages_idle) {
     static std::set<std::pair<int, int>> reported_ut;  // (es id, pnode id), once per analysis
+    // The backtrack of an untagged ambiguity at `pn`: the operand values
+    // `brecvs` hold the CreationSets `untagged_amb`, which nothing at run time
+    // tells apart. Names the confluence: a CreationSet whose content holds two
+    // of them, or else the formal of one class that several of their
+    // supplying CreationSets meet in. Shared by the dispatch demand below and
+    // the isinstance demand (pyc issues/224).
+    auto backtrack_untagged = [&](EntrySet *es, PNode *pn, Vec<AVar *> &brecvs,
+                                  Vec<CreationSet *> &untagged_amb, Vec<AEdge *> *edges) {
+      auto n_amb = [&](AVar *av) {
+        int k = 0;
+        if (av && av->out)
+          for (CreationSet *c : av->out->sorted) if (c && untagged_amb.set_in(c)) ++k;
+        return k;
+      };
+      // A CreationSet whose content holds two of them is the
+      // confluence, as for the one-sym case below.
+      int named = 0;
+      for (CreationSet *ocs : fa->css) {
+        if (!ocs || !ocs->sym || ocs->sym == sym_closure) continue;
+        bool hit = false;
+        for (AVar *mv : ocs->vars) if (n_amb(mv) >= 2) { hit = true; break; }
+        if (!hit && ocs->added_element_var && ocs->sym->element && ocs->sym->element->var)
+          hit = n_amb(unique_AVar(ocs->sym->element->var, ocs)) >= 2;
+        if (hit && dispatch_named.set_add(ocs)) ++named;
+      }
+      // Otherwise they meet in a function contour, read from the
+      // members of several receiver CreationSets of one class: the
+      // confluence is the formal holding those receivers. Walk the
+      // receiver back to the members that supply it, through calls into
+      // this contour (`repr(self.args)` meets in `repr`, but the
+      // receivers are its caller's `self`), and name the formal of the
+      // NEAREST contour on the walk two or more of whose CreationSets
+      // are those members' contours.
+      Vec<CreationSet *> feeders;
+      Vec<EntrySet *> walked_es, walked_es_set;
+      if (!named) {
+        Vec<AVar *> seen, work;
+        for (AVar *r : brecvs)
+          if (r && seen.set_add(r)) work.add(r);
+        if (walked_es_set.set_add(es)) walked_es.add(es);
+        for (int i = 0; i < work.n && i < 20000; i++) {
+          AVar *a = work.v[i];
+          if (a->contour_is_entry_set && a->contour && a->contour != GLOBAL_CONTOUR &&
+              walked_es_set.set_add((EntrySet *)a->contour))
+            walked_es.add((EntrySet *)a->contour);
+          Vec<AVar *> preds;
+          for (AVar *b : a->backward) if (b) preds.add(b);
+          if (a->lvalue) preds.add(a->lvalue);
+          for (AVar *b : preds) {
+            if (!n_amb(b)) continue;
+            if (b->contour != GLOBAL_CONTOUR && !b->contour_is_entry_set && b->contour)
+              feeders.set_add((CreationSet *)b->contour);
+            if (seen.set_add(b)) work.add(b);
+          }
+        }
+      }
+      for (int wi = 0; !named && wi < walked_es.n; wi++) {
+        EntrySet *wes = walked_es.v[wi];
+        if (!wes->fun) continue;
+        for (MPosition *mp : wes->fun->positional_arg_positions) {
+          AVar *fv = wes->args.get(mp);
+          if (!fv || !fv->out || !fv->out->type || fv->out->type->sorted.n < 2) continue;
+          Sym *cls = nullptr;
+          bool one_class = true;
+          int fed = 0;
+          for (CreationSet *c : fv->out->type->sorted) {
+            if (!c || !c->sym || c->sym->type_kind != Type_RECORD) { one_class = false; break; }
+            if (!cls) cls = c->sym;
+            else if (cls != c->sym) { one_class = false; break; }
+            if (feeders.set_in(c)) ++fed;
+          }
+          if (one_class && fed >= 2 && per_cs_formals.set_add(fv)) ++named;
+        }
+      }
+      if (dbg_ut && reported_ut.insert({es->id, pn->id}).second)
+      {
+        fprintf(stderr, "[untagged] %s: %d untagged receiver(s) to different functions -> names %d\n",
+                (es->fun && es->fun->sym && es->fun->sym->name) ? es->fun->sym->name : "?", untagged_amb.set_count(), named);
+        if (dbg_ut > 1) {
+          fprintf(stderr, "[untagged]   at %s:%d recv:", pn->code ? pn->code->pathname() : "?", pn->code ? pn->code->line() : 0);
+          for (CreationSet *c : untagged_amb) if (c) fprintf(stderr, " cs%d(%s)", c->id, c->sym->name ? c->sym->name : "?");
+          fprintf(stderr, " funs:");
+          if (edges) for (AEdge *e : *edges) if (e && e->fun) fprintf(stderr, " %s/%d", e->fun->sym->name ? e->fun->sym->name : "?", e->fun->sym->id);
+          fprintf(stderr, "\n");
+        }
+      }
+      if (dbg_ut > 1) {
+        fprintf(stderr, "[untagged]   feeders:");
+        for (CreationSet *c : feeders) if (c) fprintf(stderr, " cs%d(%s)", c->id, c->sym && c->sym->name ? c->sym->name : "?");
+        fprintf(stderr, "\n");
+      }
+    };
     for (EntrySet *es : fa->ess) {
       if (!es) continue;
       for (int mi = 0; mi < es->out_edge_map.n; mi++) {
@@ -9583,89 +9675,7 @@ static const int kStoreWalkStates = 200000;
             for (auto &kv : reaches) untagged_amb.set_add(kv.first);
         }
         if (untagged_amb.n) {
-          auto n_amb = [&](AVar *av) {
-            int k = 0;
-            if (av && av->out)
-              for (CreationSet *c : av->out->sorted) if (c && untagged_amb.set_in(c)) ++k;
-            return k;
-          };
-          // A CreationSet whose content holds two of them is the
-          // confluence, as for the one-sym case below.
-          int named = 0;
-          for (CreationSet *ocs : fa->css) {
-            if (!ocs || !ocs->sym || ocs->sym == sym_closure) continue;
-            bool hit = false;
-            for (AVar *mv : ocs->vars) if (n_amb(mv) >= 2) { hit = true; break; }
-            if (!hit && ocs->added_element_var && ocs->sym->element && ocs->sym->element->var)
-              hit = n_amb(unique_AVar(ocs->sym->element->var, ocs)) >= 2;
-            if (hit && dispatch_named.set_add(ocs)) ++named;
-          }
-          // Otherwise they meet in a function contour, read from the
-          // members of several receiver CreationSets of one class: the
-          // confluence is the formal holding those receivers. Walk the
-          // receiver back to the members that supply it, through calls into
-          // this contour (`repr(self.args)` meets in `repr`, but the
-          // receivers are its caller's `self`), and name the formal of the
-          // NEAREST contour on the walk two or more of whose CreationSets
-          // are those members' contours.
-          Vec<CreationSet *> feeders;
-          Vec<EntrySet *> walked_es, walked_es_set;
-          if (!named) {
-            Vec<AVar *> seen, work;
-            for (AVar *r : brecvs)
-              if (r && seen.set_add(r)) work.add(r);
-            if (walked_es_set.set_add(es)) walked_es.add(es);
-            for (int i = 0; i < work.n && i < 20000; i++) {
-              AVar *a = work.v[i];
-              if (a->contour_is_entry_set && a->contour && a->contour != GLOBAL_CONTOUR &&
-                  walked_es_set.set_add((EntrySet *)a->contour))
-                walked_es.add((EntrySet *)a->contour);
-              Vec<AVar *> preds;
-              for (AVar *b : a->backward) if (b) preds.add(b);
-              if (a->lvalue) preds.add(a->lvalue);
-              for (AVar *b : preds) {
-                if (!n_amb(b)) continue;
-                if (b->contour != GLOBAL_CONTOUR && !b->contour_is_entry_set && b->contour)
-                  feeders.set_add((CreationSet *)b->contour);
-                if (seen.set_add(b)) work.add(b);
-              }
-            }
-          }
-          for (int wi = 0; !named && wi < walked_es.n; wi++) {
-            EntrySet *wes = walked_es.v[wi];
-            if (!wes->fun) continue;
-            for (MPosition *mp : wes->fun->positional_arg_positions) {
-              AVar *fv = wes->args.get(mp);
-              if (!fv || !fv->out || !fv->out->type || fv->out->type->sorted.n < 2) continue;
-              Sym *cls = nullptr;
-              bool one_class = true;
-              int fed = 0;
-              for (CreationSet *c : fv->out->type->sorted) {
-                if (!c || !c->sym || c->sym->type_kind != Type_RECORD) { one_class = false; break; }
-                if (!cls) cls = c->sym;
-                else if (cls != c->sym) { one_class = false; break; }
-                if (feeders.set_in(c)) ++fed;
-              }
-              if (one_class && fed >= 2 && per_cs_formals.set_add(fv)) ++named;
-            }
-          }
-          if (dbg_ut && reported_ut.insert({es->id, pn->id}).second)
-          {
-            fprintf(stderr, "[untagged] %s: %d untagged receiver(s) to different functions -> names %d\n",
-                    (es->fun && es->fun->sym && es->fun->sym->name) ? es->fun->sym->name : "?", untagged_amb.set_count(), named);
-            if (dbg_ut > 1) {
-              fprintf(stderr, "[untagged]   at %s:%d recv:", pn->code ? pn->code->pathname() : "?", pn->code ? pn->code->line() : 0);
-              for (CreationSet *c : untagged_amb) if (c) fprintf(stderr, " cs%d(%s)", c->id, c->sym->name ? c->sym->name : "?");
-              fprintf(stderr, " funs:");
-              for (AEdge *e : *edges) if (e && e->fun) fprintf(stderr, " %s/%d", e->fun->sym->name ? e->fun->sym->name : "?", e->fun->sym->id);
-              fprintf(stderr, "\n");
-            }
-          }
-          if (dbg_ut > 1) {
-            fprintf(stderr, "[untagged]   feeders:");
-            for (CreationSet *c : feeders) if (c) fprintf(stderr, " cs%d(%s)", c->id, c->sym && c->sym->name ? c->sym->name : "?");
-            fprintf(stderr, "\n");
-          }
+          backtrack_untagged(es, pn, brecvs, untagged_amb, edges);
           continue;
         }
         if (!ambiguous || pn->rvals.n < 2) continue;
@@ -9739,6 +9749,82 @@ static const int kStoreWalkStates = 200000;
                   (es->fun && es->fun->sym && es->fun->sym->name) ? es->fun->sym->name : "?", edges->n,
                   amb_sym->name ? amb_sym->name : "?", amb_n, named);
       }
+      // pyc issues/224: an isinstance codegen cannot decide is the same
+      // demand. FA folds isinstance per CreationSet (fa_prims.cc); when the
+      // operand holds members the class test accepts AND members it rejects,
+      // and an accepted one carries no class tag, codegen has nothing to test
+      // at run time (cg_isinstance_tag_targets refuses). `isinstance(n.value,
+      // str)` over `A`s holding an int and a str is the shape: backtracking
+      // the operand reaches A's per-value CreationSets and the formal `n`,
+      // which is split per receiver CreationSet so each contour folds.
+      //
+      // And a FIELD READ whose result has no representation, while what
+      // each receiver CreationSet holds does: `node.value is None` over
+      // Constants holding an int, a str, None, ... reads them all into one
+      // cell. The irrepresentable union is the demand; the read merged
+      // several receivers' members, so the same backtrack names the formal
+      // to split per receiver CreationSet. A union with no such confluence
+      // names nothing.
+      // The ambiguity is between the VALUES that reached the operand, so the
+      // walk is seeded with its own CreationSets and its direct
+      // predecessors': a member holding the literal `1` has that constant's
+      // CreationSet, while the operand that read it may hold the type-level
+      // `int` one. Matching the walk by type instead followed every int in
+      // the program and named unrelated formals (sunfish stopped compiling).
+      auto seed = [](AVar *a, Vec<CreationSet *> &amb) {
+        Vec<CreationSet *> seen;
+        auto add = [&](AVar *v) {
+          if (v && v->out)
+            for (CreationSet *c : v->out->sorted)
+              if (c && c->sym && c->sym != sym_nil_type && !seen.in(c)) { seen.add(c); amb.add(c); }
+        };
+        add(a);
+        for (AVar *b : a->backward) add(b);
+        if (a->lvalue) add(a->lvalue);
+      };
+      if (es->fun)
+        for (PNode *pn : es->fun->fa_send_PNodes) {
+          if (!pn || !pn->prim || !es->live_pnodes.set_in(pn)) continue;
+          if (pn->prim->index == P_prim_period && pn->lvals.n) {
+            AVar *r = make_AVar(pn->lvals[0], es);
+            if (!r->out || r->out->sorted.n < 2) continue;
+            ATypeRepr rr = atype_repr(r->out);
+            if (!rr.irrepresentable() && !(rr.unit && rr.numerics > 0)) continue;
+            Vec<CreationSet *> amb;
+            seed(r, amb);
+            Vec<AVar *> brecvs;
+            brecvs.add(r);
+            backtrack_untagged(es, pn, brecvs, amb, nullptr);
+            continue;
+          }
+          if (pn->prim->index != P_prim_isinstance || pn->rvals.n < 2) continue;
+          AVar *thing1 = make_AVar(pn->rvals[pn->rvals.n - 2], es);
+          AVar *thing2 = make_AVar(pn->rvals[pn->rvals.n - 1], es);
+          if (!thing1->out || !thing2->out || thing1->out->sorted.n < 2) continue;
+          if (if1->callback->provably_constant_isinstance(thing1, es, pn)) continue;
+          int n = 0, yes = 0, untagged_yes = 0, nils = 0;
+          Vec<CreationSet *> amb;
+          for (CreationSet *c1 : thing1->out->sorted) {
+            if (!c1 || !c1->sym) continue;
+            ++n;
+            if (c1->sym == sym_nil_type) { ++nils; continue; }
+            bool accepted = false;
+            for (CreationSet *c2 : thing2->out->sorted)
+              if (c2 && c2->sym && c2->sym->meta_type && c2->sym->meta_type->implementors.in(c1->sym->type))
+                accepted = true;
+            if (accepted) {
+              ++yes;
+              if (c1->sym->type_kind != Type_RECORD) ++untagged_yes;
+            }
+            amb.add(c1);
+          }
+          if (!untagged_yes || yes == n || yes + nils == n) continue;
+          amb.clear();
+          seed(thing1, amb);
+          Vec<AVar *> brecvs;
+          brecvs.add(thing1);
+          backtrack_untagged(es, pn, brecvs, amb, nullptr);
+        }
     }
   }
   for (AVar *fv : per_cs_formals) {

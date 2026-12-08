@@ -119,6 +119,16 @@ bool cg_union_read_arms(Fun *f, Sym *recv, cchar *symbol, Vec<Sym *> &members, V
 // Returns 2 when the members that are not instances are exactly None: the
 // test is then `x is not None`, a null-pointer compare, tag or no tag.
 int cg_isinstance_tag_targets(PNode *pn, Sym *cls_type, Vec<Sym *> &concrete);
+// The whole run-time test of an `isinstance` send (rvals[2] the operand,
+// rvals[3] the class operand). The class operand is one class, or a tuple
+// of classes, nested as CPython allows (pyc issues/224): x is an instance
+// when some class accepts it. Returns 1 or 0 when the answer is the same
+// for every value, else -1 with the test: `x is not None` when `nil_test`
+// (and `concrete` empty), else a class-tag compare against each of
+// `concrete`. `guard_null` says the operand may be None, which has no tag
+// to read: the tag compare must then be guarded by `x != NULL`. Refuses as
+// cg_isinstance_tag_targets does.
+int cg_isinstance_plan(PNode *pn, bool &nil_test, bool &guard_null, Vec<Sym *> &concrete);
 
 // Is field i of record s live (present in the emitted struct)?
 // Shared by struct emission, field access elision, and the

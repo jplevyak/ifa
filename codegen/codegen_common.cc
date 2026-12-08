@@ -416,6 +416,54 @@ int cg_isinstance_tag_targets(PNode *pn, Sym *cls_type, Vec<Sym *> &concrete) {
   return -1;
 }
 
+// The class types a class operand names: the class itself, or every class
+// in a tuple of them (its members' types), recursively.
+static bool cg_is_tuple_type(Sym *t);
+static void isinstance_class_types(Sym *cls, Sym *t, Vec<Sym *> &out, int depth) {
+  if (t && cg_is_tuple_type(t) && depth < 8) {
+    for (Sym *h : t->has)
+      if (h) isinstance_class_types(h->type, h->type, out, depth + 1);
+    return;
+  }
+  if (!cls) return;
+  // The second argument is usually the concrete class Sym itself (a raw
+  // send built at the call site); only a value-vs-type split needs the
+  // meta hop (cg.cc's long note on this).
+  out.add((cls->type_kind == Type_RECORD && cls->has.n) ? cls : cls->meta_type ? cls->meta_type : cls);
+}
+
+// See codegen_common.h.
+int cg_isinstance_plan(PNode *pn, bool &nil_test, bool &guard_null, Vec<Sym *> &concrete) {
+  nil_test = false;
+  guard_null = false;
+  if (Sym *t = pn->rvals[2]->type) {
+    if (t == sym_nil_type) guard_null = true;
+    else if (t->type_kind == Type_SUM)
+      for (Sym *m : t->has) if (m == sym_nil_type) guard_null = true;
+  }
+  Vec<Sym *> classes;
+  Var *rv = pn->rvals[3];
+  isinstance_class_types(rv->sym, rv->type, classes, 0);
+  bool runtime = false;
+  for (Sym *cls_type : classes) {
+    Vec<Sym *> c;
+    int d = cg_isinstance_tag_targets(pn, cls_type, c);
+    if (d == 1) return 1;
+    // Every member but None is an instance of this class, so of the
+    // tuple too: the answer is `x is not None`, whatever the others say.
+    if (d == 2) nil_test = true;
+    else if (d < 0 && c.n) {
+      runtime = true;
+      for (Sym *m : c) if (!concrete.in(m)) concrete.add(m);
+    }
+  }
+  if (nil_test) {
+    concrete.clear();
+    return -1;
+  }
+  return runtime ? -1 : 0;
+}
+
 // See codegen_common.h.
 void cg_fail_unrepresentable_container_union(Sym *outer, Sym *fn_sym, cchar *path, int line) {
   char un[512];

@@ -2490,21 +2490,32 @@ static bool emit_send_is(EmitCtx &ctx, PNode *pn) {
     // value-vs-type-Sym split (build_isinstance_call's shared
     // isinstance() clone, where the formal itself carries no
     // concrete type_kind).
-    Sym *cls = rhs_var->sym;
-    Sym *cls_type = (cls->type_kind == Type_RECORD && cls->has.n) ? cls : (cls->meta_type ? cls->meta_type : cls);
+    // One class or a tuple of them (cg_isinstance_plan, pyc issues/224).
+    bool nil_test = false, guard_null = false;
     Vec<Sym *> concrete;
-    int decided = cg_isinstance_tag_targets(pn, cls_type, concrete);
+    int decided = cg_isinstance_plan(pn, nil_test, guard_null, concrete);
     llvm::Type *ptr_ty = llvm::PointerType::getUnqual(*TheContext);
     llvm::Value *res;
-    if (decided == 2) {
+    if (decided >= 0) {
+      res = decided ? llvm::ConstantInt::getTrue(*TheContext) : llvm::ConstantInt::getFalse(*TheContext);
+    } else if (nil_test) {
       // {None, T}: an instance exactly when not None (the null pointer)
       res = lhs->getType()->isPointerTy() ? Builder->CreateIsNotNull(lhs, "isnotnone")
                                           : Builder->CreateICmpNE(lhs, llvm::ConstantInt::get(lhs->getType(), 0));
-    } else if (decided >= 0) {
-      res = decided ? llvm::ConstantInt::getTrue(*TheContext) : llvm::ConstantInt::getFalse(*TheContext);
     } else if (!concrete.n) {
       res = llvm::ConstantInt::getFalse(*TheContext);
     } else {
+      // A None operand has no tag word: branch around the load when the
+      // operand may be None (cg.cc's `x != 0 && ...`).
+      llvm::BasicBlock *entry_bb = nullptr, *load_bb = nullptr, *join_bb = nullptr;
+      if (guard_null && lhs->getType()->isPointerTy()) {
+        entry_bb = Builder->GetInsertBlock();
+        llvm::Function *fn = entry_bb->getParent();
+        load_bb = llvm::BasicBlock::Create(*TheContext, "isi.tag", fn);
+        join_bb = llvm::BasicBlock::Create(*TheContext, "isi.join", fn);
+        Builder->CreateCondBr(Builder->CreateIsNotNull(lhs, "isi.nn"), load_bb, join_bb);
+        Builder->SetInsertPoint(load_bb);
+      }
       llvm::Value *tag = Builder->CreateLoad(ptr_ty, lhs, "classtag");
       res = llvm::ConstantInt::getFalse(*TheContext);
       Vec<llvm::GlobalVariable *> tested;
@@ -2516,6 +2527,15 @@ static bool emit_send_is(EmitCtx &ctx, PNode *pn) {
           if (!tested.set_add(g)) continue;
           res = Builder->CreateOr(res, Builder->CreateICmpEQ(tag, g, "isocmp"));
         }
+      }
+      if (join_bb) {
+        llvm::BasicBlock *tag_end = Builder->GetInsertBlock();
+        Builder->CreateBr(join_bb);
+        Builder->SetInsertPoint(join_bb);
+        llvm::PHINode *phi = Builder->CreatePHI(res->getType(), 2, "isi");
+        phi->addIncoming(llvm::ConstantInt::getFalse(*TheContext), entry_bb);
+        phi->addIncoming(res, tag_end);
+        res = phi;
       }
     }
     llvm::Type *dst_ty = sym_to_llvm_type(dst_var->type);

@@ -2319,35 +2319,30 @@ class CBackendEmitter : public VirtualCGEmitter {
       if (pn->lvals.n && cg_get_string(pn->lvals[0])) {
         cchar *opnd = cg_get_string(pn->rvals[2]);
         if (!opnd) opnd = cg_get_string(pn->rvals[2]->sym);
-        // The second isinstance arg is usually ALREADY the concrete
-        // class Sym directly (a raw sym_primitive send built right
-        // at the checking call site, e.g. try/except's typed-clause
-        // dispatch): type_kind Type_RECORD, has.n > 0, implementors
-        // usable as-is. Only fall back to ->meta_type for a value-
-        // vs-type-Sym split (e.g. reached through
-        // build_isinstance_call's shared isinstance() clone, where
-        // the formal itself carries no concrete type_kind but its
-        // meta_type does -- see is_nil_check above, same split).
-        // Empirically these are NOT interchangeable: using
-        // ->meta_type when cls is already concrete walks a DIFFERENT
-        // (meta-level, has.n==0) Sym's implementors and silently
-        // finds nothing.
-        Sym *cls = pn->rvals[3]->sym;
-        Sym *cls_type = (cls->type_kind == Type_RECORD && cls->has.n) ? cls
-                         : cls->meta_type                              ? cls->meta_type
-                                                                        : cls;
+        // The class operand is one class or a tuple of them
+        // (cg_isinstance_plan, codegen_common.cc). The second isinstance
+        // arg is usually ALREADY the concrete class Sym (a raw
+        // sym_primitive send built at the checking call site): type_kind
+        // Type_RECORD, has.n > 0, implementors usable as-is. Only a
+        // value-vs-type-Sym split takes ->meta_type. Empirically these are
+        // NOT interchangeable: ->meta_type of a concrete class is a
+        // DIFFERENT (meta-level, has.n==0) Sym whose implementors are empty.
+        bool nil_test = false, guard_null = false;
         Vec<Sym *> concrete;
-        int decided = cg_isinstance_tag_targets(pn, cls_type, concrete);
+        int decided = cg_isinstance_plan(pn, nil_test, guard_null, concrete);
         fprintf(fp, "  %s = ", cg_get_string(pn->lvals[0]));
-        if (decided == 2 && opnd) {
-          fprintf(fp, "((void*)%s != 0);\n", opnd);
-        } else if (decided == 2) {
-          codegen_fail(pn, "isinstance against a {None, T} value with no operand to test");
-        } else if (decided >= 0) {
+        if (decided >= 0) {
           fprintf(fp, "%d;\n", decided);
+        } else if (nil_test && opnd) {
+          fprintf(fp, "((void*)%s != 0);\n", opnd);
+        } else if (nil_test) {
+          codegen_fail(pn, "isinstance against a {None, T} value with no operand to test");
         } else if (!opnd || !concrete.n) {
           fputs("0;\n", fp);
         } else {
+          // A None operand has no tag word: test it first (t11's shape, a
+          // global holding {A, B, None}, segfaulted reading None's tag).
+          if (guard_null) fprintf(fp, "(void*)%s != 0 && ", opnd);
           fputs("(0", fp);
           std::set<std::string> tested;
           for (Sym *impl : concrete) {
