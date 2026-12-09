@@ -1671,11 +1671,134 @@ static bool es_preserves_filters(EntrySet *from, EntrySet *to) {
   return true;
 }
 
+// pyc issues/225: formals a computed-name demand (issues/219) has asked to
+// partition BY CLASS. `"visit_" + node.__class__.__name__` needs one name per
+// contour, so the parts are the classes `node` holds, None included (it has a
+// name of its own). Recorded as a DECISION, like the split ledger: once the
+// demand has been observed, every edge into the function is routed to its
+// class's contour as it is bound, not only the edges of the contour where the
+// demand was seen. Without that, each new caller contour (a `generic_visit`
+// per class) brought the whole node union to a fresh contour, which the next
+// wave split again; the stall guard stopped it first. The demand alone
+// decides WHETHER; the class only names WHICH part.
+static Map<Fun *, Vec<MPosition *> *> class_partition_demand;
+
+static bool class_partition_at(Fun *f, MPosition *p) {
+  Vec<MPosition *> *ps = class_partition_demand.get(f);
+  return ps && ps->in(p);
+}
+
+static void record_class_partition(AVar *formal) {
+  if (!formal->contour_is_entry_set) return;
+  EntrySet *es = (EntrySet *)formal->contour;
+  if (!es || !es->fun) return;
+  // Only a union of several classes: a formal holding several constants of
+  // one class (str.__add__'s operand) has one name already.
+  Sym *cls = nullptr;
+  bool several = false;
+  for (CreationSet *c : formal->out->type->sorted)
+    if (c && c->sym) {
+      if (!cls) cls = c->sym;
+      else if (c->sym != cls) { several = true; break; }
+    }
+  if (!several) return;
+  for (MPosition *p : es->fun->positional_arg_positions)
+    if (es->fun->args.get(p) == formal->var) {
+      Vec<MPosition *> *ps = class_partition_demand.get(es->fun);
+      if (!ps) class_partition_demand.put(es->fun, (ps = new Vec<MPosition *>));
+      if (!ps->in(p)) {
+        ps->add(p);
+        if (getenv("IFA_DBG_CLASSPART"))
+          fprintf(stderr, "[classpart] p=%d fun=%s#%d formal=%s: partition by class\n", analysis_pass,
+                  es->fun->sym->name ? es->fun->sym->name : "?", es->fun->sym->id,
+                  formal->var->sym->name ? formal->var->sym->name : "?");
+      }
+      return;
+    }
+}
+
+// The contour of `f` for class `c->sym` at `p`: one whose filter at `p` holds
+// only that class. Other positions must agree too: with `base` (a split's own
+// filters) exactly, with an edge `e` by having its types in reach. A contour
+// already admitting `c` wins; otherwise the class's contour is widened to it,
+// so a class gains a CreationSet without gaining a contour; only a class seen
+// for the first time makes one.
+static EntrySet *class_home(Fun *f, MPosition *p, CreationSet *c, AEdge *e, Map<MPosition *, AType *> *base,
+                            EntrySet *lineage) {
+  EntrySet *containing = nullptr, *same_class = nullptr;
+  for (EntrySet *x : f->ess) if (x) {
+    AType *pf = x->filters.get(p);
+    if (!pf || !pf->sorted.n) continue;
+    bool one_class = true;
+    for (CreationSet *o : pf->sorted) if (!o || o->sym != c->sym) { one_class = false; break; }
+    if (!one_class) continue;
+    bool agree = true;
+    form_MPositionAType(k, x->filters) {
+      if (!agree || !k->key || k->key == p) continue;
+      if (base) {
+        if (base->get(k->key) != k->value) agree = false;
+      } else if (e) {
+        AVar *a = e->args.get(k->key);
+        if (a && a->out && type_intersection(a->out, k->value) == fa->type_world.bottom_type) agree = false;
+      }
+    }
+    if (agree && base) {
+      form_MPositionAType(k, *base) if (k->key && k->key != p && x->filters.get(k->key) != k->value) agree = false;
+    }
+    if (!agree) continue;
+    if (pf->set_in(c)) {
+      if (!containing || x->id < containing->id) containing = x;
+    } else if (!same_class || x->id < same_class->id)
+      same_class = x;
+  }
+  if (containing) return containing;
+  if (same_class) {
+    same_class->filters.put(p, type_union(same_class->filters.get(p), make_AType(c)));
+    return same_class;
+  }
+  EntrySet *res = new EntrySet(f);
+  f->ess.add(res);
+  if (getenv("IFA_DBG_CLASSPART"))
+    fprintf(stderr, "[classhome] p=%d fun=%s new es%d for %s (base=%d edge=%d)\n", analysis_pass,
+            f->sym->name ? f->sym->name : "?", res->id, c->sym->name ? c->sym->name : "?", base ? 1 : 0, e ? e->id : -1);
+  if (base) form_MPositionAType(k, *base) if (k->key && k->key != p) res->filters.put(k->key, k->value);
+  res->filters.put(p, make_AType(c));
+  res->split = lineage;
+  if (lineage && !res->split_origin) res->split_origin = lineage;
+  return res;
+}
+
+// Bind `e` to its classes' contours, when its function carries a class
+// partition and the edge's argument there has types yet.
+static bool route_by_class(AEdge *e, Vec<AEdge *> &edges) {
+  Vec<MPosition *> *ps = class_partition_demand.get(e->match->fun);
+  if (!ps) return false;
+  for (MPosition *p : *ps) {
+    AVar *a = e->args.get(p);
+    if (!a || !a->out) continue;
+    AType *t = a->out->type;
+    if (AType *ff = e->match->formal_filters.get(p)) t = type_intersection(t, ff);
+    if (!t->sorted.n) continue;
+    Vec<EntrySet *> targets;
+    for (CreationSet *c : t->sorted)
+      if (c && c->sym) {
+        EntrySet *tes = class_home(e->match->fun, p, c, e, nullptr, nullptr);
+        if (!targets.in(tes)) targets.add(tes);
+      }
+    if (!targets.n) continue;
+    qsort_by_id(targets);
+    for (EntrySet *tes : targets) set_or_copy_AEdge(e, tes, edges);
+    return true;
+  }
+  return false;
+}
+
 static void make_entry_set(AEdge *e, Vec<AEdge *> &edges, EntrySet *split = nullptr, EntrySet *preference = 0) {
   if (e->to) {
     edges.add(e);
     return;
   }
+  if (route_by_class(e, edges)) return;
   // `split` is the ES this edge is being detached from (apply_entry_
   // set_split); routes that would re-bind straight back into it are
   // vetoed -- see check_split's `avoid` comment.
@@ -5488,7 +5611,28 @@ static bool cs_slot_sig_equal(CreationSet *a, CreationSet *b) {
   // (EntrySets 28,919 -> 28,921, CreationSets 112,539 -> 112,538). It needs
   // the futile-attempt count in split_for_violations: richards takes three
   // two-group attempts where the fan took one.
-  if (parts.n > 2) {
+  // pyc issues/225: a computed-name demand partitions this formal by class,
+  // in one step, into each class's own contour (class_home), which every
+  // other edge into the function is routed to as well. None is a class part
+  // of its own here, never riding in the others: it has its own name.
+  bool by_class = false;
+  if (class_partition_at(es->fun, p)) {
+    Vec<Sym *> classes;
+    for (CreationSet *cs : av->out->type->sorted)
+      if (cs && cs->sym && !classes.in(cs->sym)) classes.add(cs->sym);
+    if (classes.n >= 2) {
+      by_class = true;
+      nil_rides = false;
+      for (CreationSet *cs : av->out->type->sorted)
+        if (cs && cs->sym) cs_es_map.put(cs, class_home(es->fun, p, cs, nullptr, &es->filters, es));
+      if (getenv("IFA_DBG_SPLITEDGES"))
+        fprintf(stderr, "[splitedges] p=%d es=%d fun=%s recv spans=%d -> %d class part(s) (computed name)\n",
+                analysis_pass, es->id, (es->fun && es->fun->sym && es->fun->sym->name) ? es->fun->sym->name : "?",
+                rcs.n, classes.n);
+    }
+  }
+  if (by_class) {
+  } else if (parts.n > 2) {
     Vec<CreationSet *> g0, g1;
     g0.add(parts.v[0]);
     for (int i = 1; i < parts.n; i++) g1.add(parts.v[i]);
@@ -11417,6 +11561,7 @@ static void collect_violation_imprecisions(Vec<ATypeViolation *> &violations, Ve
         bool formal = a->var && a->var->is_formal;
         if (formal && a->out && a->out->n > 1) {
           imprecisions.set_add(a);
+          record_class_partition(a);  // pyc issues/225
           if (dbg)
             fprintf(stderr, "[namebt] av=%d -> formal av=%d %s (%d types) in es=%d\n", v->av->id, a->id,
                     a->var->sym->name ? a->var->sym->name : "?", a->out->n, ((EntrySet *)a->contour)->id);
@@ -11542,6 +11687,22 @@ static void collect_violation_imprecisions(Vec<ATypeViolation *> &violations, Ve
               if (same_untagged) {
                 e->to->filters.put(pos, type_union(cur_f, uncovered));
                 repaired = 1;
+                spawned = true;
+                break;
+              }
+              // pyc issues/225: under a class partition, each uncovered
+              // CreationSet goes to its class's contour, never to one new
+              // contour holding all of them.
+              if (class_partition_at(e->to->fun, pos)) {
+                for (CreationSet *uc : uncovered->sorted) {
+                  if (!uc || !uc->sym) continue;
+                  EntrySet *home = class_home(e->to->fun, pos, uc, e, nullptr, nullptr);
+                  bool have = false;
+                  for (AEdge *oe : *m)
+                    if (oe && oe->to == home && oe->match == e->match) { have = true; break; }
+                  if (!have) copy_AEdge(e, home);
+                  repaired = 1;
+                }
                 spawned = true;
                 break;
               }
@@ -14691,6 +14852,8 @@ static void analyze_to_convergence() {
     while (fa->edge_worklist.head || fa->send_worklist.head || fa->flow_worklist.head ||
            fa->es_worklist.head) {
       ++fa_rounds;
+      if (getenv("IFA_DBG_CLASSPART") && !(fa_rounds % 1000))
+        fprintf(stderr, "[rounds] p=%d rounds=%ld ess=%d\n", analysis_pass, (long)fa_rounds, fa->all_entry_sets.n);
       while (AEdge *e = fa->edge_worklist.pop()) {
         e->in_edge_worklist = 0;
         ++census.work_edges;  // ifa/111 probe
@@ -14821,6 +14984,7 @@ int FA::analyze(Fun *top) {
   if (cchar *sv = getenv("IFA_SELECTIVE")) ifa_selective = atoi(sv);
   if (cchar *sl = getenv("IFA_STALL_LIMIT")) stall_limit = atoi(sl);
   if (cchar *nl = getenv("IFA_NONIMPROVE_LIMIT")) nonimprove_limit = atoi(nl);
+  class_partition_demand.clear();  // pyc issues/225: decisions of this analysis only
   // Probe: cap the outer loop lower, to inspect a run that never ends.
   if (cchar *pl = getenv("IFA_PASS_LIMIT")) pass_limit = atoi(pl);
   if (!global_es) {
