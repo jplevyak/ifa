@@ -1793,6 +1793,54 @@ static bool route_by_class(AEdge *e, Vec<AEdge *> &edges) {
   return false;
 }
 
+// pyc issues/225: asked at quiescence, beside reroute_uncovered_edges. A call
+// into a class-partitioned function was routed by the classes its argument
+// held when it was bound; a class that arrived since reaches no contour (its
+// edges' filters drop it, and None, which no dispatch rejects, is dropped
+// silently). Give each such CreationSet its class's contour, as binding would.
+typedef MapElem<Fun *, Vec<MPosition *> *> MapElemFunPositions;
+
+static int route_new_classes() {
+  int n = 0;
+  form_Map(MapElemFunPositions, x, class_partition_demand) {
+    Fun *callee = x->key;
+    if (!callee) continue;
+    for (MPosition *p : *x->value) {
+      Vec<EntrySet *> ess;
+      ess.copy(callee->ess);
+      for (EntrySet *es : ess) if (es) {
+        Vec<AEdge *> in;
+        for (AEdge *e : es->edges) if (e && e->from && e->pnode && e->match) in.add(e);
+        for (AEdge *e : in) {
+          AVar *a = e->args.get(p);
+          if (!a || !a->out) continue;
+          AType *t = a->out->type;
+          if (AType *ff = e->match->formal_filters.get(p)) t = type_intersection(t, ff);
+          Vec<AEdge *> *m = e->from->out_edge_map.get(e->pnode);
+          if (!m) continue;
+          for (CreationSet *c : t->sorted) {
+            // Instances and None only: a scalar beside them is an
+            // irrepresentable union, a violation for the splitters.
+            if (!c || !c->sym || (c->sym != sym_nil_type && (c->sym->type_kind != Type_RECORD || c->sym->num_kind)))
+              continue;
+            bool covered = false;
+            for (AEdge *g : *m)
+              if (g && g->to && g->fun == callee) {
+                AType *gf = g->to->filters.get(p);
+                if (!gf || gf->set_in(c)) { covered = true; break; }
+              }
+            if (covered) continue;
+            EntrySet *home = class_home(callee, p, c, e, nullptr, nullptr);
+            copy_AEdge(e, home);
+            ++n;
+          }
+        }
+      }
+    }
+  }
+  return n;
+}
+
 static void make_entry_set(AEdge *e, Vec<AEdge *> &edges, EntrySet *split = nullptr, EntrySet *preference = 0) {
   if (e->to) {
     edges.add(e);
@@ -4444,6 +4492,8 @@ static bool dispatched_this_pass(EntrySet *from, Vec<AEdge *> *m) {
 // actually lost part of its dispatch. A fanned copy idle because another
 // copy covers its CreationSet is left alone. The unbound edge is routed
 // afresh on the next pass by make_entry_set, which is filter-aware.
+static int route_new_classes();
+
 static int reroute_uncovered_edges() {
   int n = 0;
   for (Fun *f : fa->funs) {
@@ -4486,6 +4536,9 @@ static int reroute_uncovered_edges() {
       }
     }
   }
+  // After the stale check, which would unbind a copy made here before it
+  // has ever run.
+  n += route_new_classes();
   return n;
 }
 
