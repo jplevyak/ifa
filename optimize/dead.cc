@@ -182,11 +182,17 @@ static void mark_live_avars(FA *fa) {
         // tested operand dead and the test reading `null`. So keep live
         // every argument at which the candidates' formals differ in type:
         // that is exactly what any dispatch could test there.
+        // pyc issues/225: a method call `self.visit(child)` is still the
+        // closure call `[closure, child]` here; formal positions index the
+        // direct send `[visit, self, child]` the inliner rewrites it to
+        // (nil_receiver_var's mapping), so look through the closure.
+        Vec<Var *> direct;
+        direct_send_rvals(p, direct);
         for (MPosition *pos : calls->v[0]->positional_arg_positions) {
           if (pos->pos.n != 1) continue;
           int i = (int)Position2int(pos->pos[0]) - 1;
-          if (i <= 0 || i >= p->rvals.n) continue;
-          Var *a = p->rvals[i];
+          if (i <= 0 || i >= direct.n) continue;
+          Var *a = direct[i];
           if (!a || a->constant || (a->sym && a->sym->is_symbol)) continue;
           Sym *t0 = nullptr;
           bool differ = false;

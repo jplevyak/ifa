@@ -15212,6 +15212,27 @@ int nil_receiver_rval(PNode *pn, Fun *fn) { return pn ? nil_receiver_index(pn->r
 // no value to test, and `x.m(1)` with `x` None printed the method's
 // result. This looks through the closure to the period's receiver, with
 // the same rvals mapping the inliner's rewrite uses.
+// pyc issues/225: the rvals of send `pn` in the direct shape `[m, x, k...]`,
+// looking through a bound-method closure `[x.m, k...]` as nil_receiver_var
+// does; a send already direct is copied as it is.
+void direct_send_rvals(PNode *pn, Vec<Var *> &out) {
+  out.clear();
+  if (!pn) return;
+  Var *v = pn->rvals.n ? pn->rvals[0] : nullptr;
+  PNode *d = v ? v->def : nullptr;
+  while (d && d->code && d->code->kind == Code_MOVE && d->lvals.n && d->lvals[0] == v && d->rvals.n) {
+    v = d->rvals[0];
+    d = v->def;
+  }
+  if (d && d->prim && d->prim->index == P_prim_period && d->rvals.n >= 4) {
+    out.add(d->rvals[3]);
+    out.add(d->rvals[1]);
+    for (int i = 1; i < pn->rvals.n; i++) out.add(pn->rvals[i]);
+    return;
+  }
+  out.copy(pn->rvals);
+}
+
 Var *nil_receiver_var(PNode *pn, Fun *fn) {
   if (!pn) return nullptr;
   int idx = nil_receiver_index(pn->rvals, fn);

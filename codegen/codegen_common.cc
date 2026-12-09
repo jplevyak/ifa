@@ -1978,9 +1978,20 @@ static bool poly_dispatch_class_plan(PNode *pn, Vec<Fun *> *fns, Vec<ArityDispat
     Vec<Vec<Sym *> *> tags;
     Vec<cchar *> all;
     bool ok = true;
+    // pyc issues/225: a clone whose formal is None and nothing else (the
+    // class partition gives None a part of its own) is chosen by a null
+    // test, emitted first, so the tag reads after it are null-safe.
+    int nil_clone = -1;
     for (Fun *f : *fns) {
       Vec<Sym *> cls;
-      if (!formal_tagged_classes(f->args.get(p), cls)) {
+      Var *fv = f->args.get(p);
+      if (fv && fv->type == sym_nil_type) {
+        if (nil_clone >= 0) { ok = false; break; }
+        nil_clone = tags.n;
+        tags.add(nullptr);
+        continue;
+      }
+      if (!formal_tagged_classes(fv, cls)) {
         ok = false;
         break;
       }
@@ -2003,9 +2014,15 @@ static bool poly_dispatch_class_plan(PNode *pn, Vec<Fun *> *fns, Vec<ArityDispat
     Vec<Sym *> passed;
     if (at->type_kind == Type_SUM) for (Sym *m : at->has) passed.add(m);
     else passed.add(at);
-    for (Sym *m : passed)
-      if (m == sym_nil_type || !cg_has_classtag(m) || !all.set_in((char *)if1_cannonicalize_string(if1, cg_tag_name(m))))
-        ok = false;
+    for (Sym *m : passed) {
+      if (m == sym_nil_type) {
+        if (nil_clone < 0) ok = false;
+        continue;
+      }
+      if (!cg_has_classtag(m) || !all.set_in((char *)if1_cannonicalize_string(if1, cg_tag_name(m)))) ok = false;
+    }
+    // A None clone and one other: the nil-tested direct route decides it.
+    if (ok && nil_clone >= 0 && fns->n - 1 < 2 && !all.n) ok = false;
     if (!ok) {
       if (dbg) {
         fprintf(stderr, "ARITYDISPATCH class pn=%d: operand %d passes a class no clone takes; passed:", pn->id, i);
@@ -2017,7 +2034,14 @@ static bool poly_dispatch_class_plan(PNode *pn, Vec<Fun *> *fns, Vec<ArityDispat
       continue;
     }
     if (i == receiver) return refuse("the receiver chooses: receiver dispatch");
+    if (nil_clone >= 0) {
+      ArityDispatchCase *c = new ArityDispatchCase;
+      c->fun = (*fns)[nil_clone];
+      c->tests.add({i, -3});
+      cases.add(c);
+    }
     for (int k = 0; k < fns->n; k++) {
+      if (k == nil_clone) continue;
       ArityDispatchCase *c = new ArityDispatchCase;
       c->fun = (*fns)[k];
       ArityDispatchTest t;

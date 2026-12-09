@@ -935,6 +935,7 @@ int constant_info(Var *v, Vec<Sym *> &constants);
 Sym *get_constant(Var *v);
 Sym *get_constant(AVar *av);
 int nil_receiver_rval(PNode *pn, Fun *fn);  // ifa/issues/165
+void direct_send_rvals(PNode *pn, Vec<Var *> &out);  // pyc issues/225
 Var *nil_receiver_var(PNode *pn, Fun *fn);  // ifa/issues/184: also through a bound-method closure
 Var *nil_period_receiver(PNode *pn, cchar **selector = nullptr);
 bool fun_can_return(Fun *f);  // ifa/issues/049: false for a function that can only raise  // ifa/issues/184: `x.name` that can find None
