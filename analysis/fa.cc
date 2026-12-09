@@ -1787,7 +1787,27 @@ static bool route_by_class(AEdge *e, Vec<AEdge *> &edges) {
       }
     if (!targets.n) continue;
     qsort_by_id(targets);
-    for (EntrySet *tes : targets) set_or_copy_AEdge(e, tes, edges);
+    // A sibling edge at this call already bound to a class's contour is
+    // that class's route: reuse it. Copying again each time a split
+    // detaches and rebinds these edges multiplies them every pass.
+    Vec<AEdge *> *m = e->from->out_edge_map.get(e->pnode);
+    for (EntrySet *tes : targets) {
+      AEdge *have = nullptr;
+      if (m)
+        for (AEdge *g : *m)
+          if (g && g != e && g->to == tes && g->match == e->match) { have = g; break; }
+      if (have) {
+        if (!edges.in(have)) edges.add(have);
+        continue;
+      }
+      set_or_copy_AEdge(e, tes, edges);
+    }
+    // Every class already had its edge: `e` is a duplicate of them; bind it
+    // to the first so it is not left unbound.
+    if (!e->to) {
+      set_entry_set(e, targets[0]);
+      edges.add(e);
+    }
     return true;
   }
   return false;
@@ -1818,6 +1838,28 @@ static int route_new_classes() {
           if (AType *ff = e->match->formal_filters.get(p)) t = type_intersection(t, ff);
           Vec<AEdge *> *m = e->from->out_edge_map.get(e->pnode);
           if (!m) continue;
+          // An edge bound before the partition was recorded sits on a
+          // contour holding several classes at `p`: that contour is the
+          // merge the partition exists to undo, so the edge moves to its
+          // classes' contours as binding would now put it.
+          auto single_class = [&](AType *gf) {
+            if (!gf || !gf->sorted.n) return false;
+            for (CreationSet *o : gf->sorted) if (!o || o->sym != gf->sorted[0]->sym) return false;
+            return true;
+          };
+          // Or the edge brings one class only: then its contour holds one
+          // class from it whatever that contour's filter says (a stage-0
+          // product filters on another position), and moving it back to
+          // the class contour undoes that split every pass.
+          Sym *only = nullptr;
+          bool one = true;
+          for (CreationSet *c : t->sorted)
+            if (c && c->sym) {
+              if (!only) only = c->sym;
+              else if (c->sym != only) { one = false; break; }
+            }
+          bool moved = single_class(e->to->filters.get(p)) || (one && only);
+          if (moved && one && only) continue;
           for (CreationSet *c : t->sorted) {
             // Instances and None only: a scalar beside them is an
             // irrepresentable union, a violation for the splitters.
@@ -1827,11 +1869,15 @@ static int route_new_classes() {
             for (AEdge *g : *m)
               if (g && g->to && g->fun == callee) {
                 AType *gf = g->to->filters.get(p);
-                if (!gf || gf->set_in(c)) { covered = true; break; }
+                if (single_class(gf) && gf->set_in(c)) { covered = true; break; }
               }
             if (covered) continue;
             EntrySet *home = class_home(callee, p, c, e, nullptr, nullptr);
-            copy_AEdge(e, home);
+            if (!moved) {
+              set_entry_set(e, home);
+              moved = true;
+            } else
+              copy_AEdge(e, home);
             ++n;
           }
         }
@@ -11601,6 +11647,54 @@ static bool result_is_different(AVar *result, AEdge *e) {
 
 
 
+// pyc issues/225: does formal `f` FORM the union `want` (several of its
+// sources bring parts of it, none brings all)?
+static bool formal_forms_union(AVar *f, Vec<CreationSet *> &want) {
+  if (want.n < 2) return false;
+  int sources = 0;
+  for (AVar *b : f->backward) {
+    if (!b || !b->out) continue;
+    bool all = true, some = false;
+    for (CreationSet *c : want) { if (b->out->in(c)) some = true; else all = false; }
+    if (all) return false;
+    if (some) sources++;
+  }
+  return sources > 1;
+}
+
+// pyc issues/225: walk a union of CLASSES held by `start` back to the first
+// formal where it forms, and partition that function by class there.
+static bool backtrack_class_union(AVar *start, Vec<AVar *> &imprecisions, int vid) {
+  if (!start || !start->out) return false;
+  Vec<CreationSet *> classes;
+  for (CreationSet *c : start->out->sorted)
+    if (c && c->sym && c->sym->type_kind == Type_RECORD && !c->sym->num_kind && c->sym != sym_nil_type) classes.add(c);
+  if (classes.n < 2) return false;
+  Vec<AVar *> seen, work;
+  seen.set_add(start);
+  work.add(start);
+  for (int i = 0; i < work.n && i < 4000; i++) {
+    AVar *a = work.v[i];
+    if (a != start && a->var && a->var->is_formal && a->contour_is_entry_set && a->out) {
+      Vec<CreationSet *> want;
+      for (CreationSet *c : a->out->sorted)
+        if (c && classes.in(c)) want.add(c);
+      if (formal_forms_union(a, want)) {
+        record_class_partition(a);
+        imprecisions.set_add(a);
+        if (getenv("IFA_DBG_VIOL"))
+          fprintf(stderr, "[viol-classbt] p=%d av=%d -> formal av=%d %s in es=%d %s\n", analysis_pass, vid, a->id,
+                  a->var->sym->name ? a->var->sym->name : "?", ((EntrySet *)a->contour)->id,
+                  ((EntrySet *)a->contour)->fun->sym->name ? ((EntrySet *)a->contour)->fun->sym->name : "?");
+        return true;
+      }
+    }
+    for (AVar *b : a->backward)
+      if (b && b->out && b->out->some_intersection(classes) && seen.set_add(b)) work.add(b);
+  }
+  return false;
+}
+
 static void collect_violation_imprecisions(Vec<ATypeViolation *> &violations, Vec<AVar *> &imprecisions) {
   for (ATypeViolation *v : violations) if (v) {
     // ifa/133 probe: why does a violation NOT become a split candidate?
@@ -11628,7 +11722,10 @@ static void collect_violation_imprecisions(Vec<ATypeViolation *> &violations, Ve
                     ? a->container->var->sym->name : "(anon)");
       fprintf(stderr, " is_call_result=%d\n", is_call_result(a) ? 1 : 0);
     }
-    if (v->av->container && v->av->container->out->n > 1) imprecisions.set_add(v->av->container);
+    if (v->av->container && v->av->container->out->n > 1) {
+      imprecisions.set_add(v->av->container);
+      backtrack_class_union(v->av->container, imprecisions, v->av->id);  // pyc issues/225
+    }
     // ifa/174: BACKTRACK TO THE LOAD THAT MADE THE UNION. The test above
     // asks only whether the violating AVar is itself a load over a union
     // receiver. The union is usually made upstream and carried here:
@@ -11915,8 +12012,10 @@ static void collect_violation_imprecisions(Vec<ATypeViolation *> &violations, Ve
                   bool have = false;
                   for (AEdge *oe : *m)
                     if (oe && oe->to == home && oe->match == e->match) { have = true; break; }
-                  if (!have) copy_AEdge(e, home);
-                  repaired = 1;
+                  if (!have) {
+                    copy_AEdge(e, home);
+                    repaired = 1;  // only a new edge is a repair; one in place is not
+                  }
                 }
                 spawned = true;
                 break;
