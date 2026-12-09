@@ -1847,19 +1847,26 @@ static int route_new_classes() {
             for (CreationSet *o : gf->sorted) if (!o || o->sym != gf->sorted[0]->sym) return false;
             return true;
           };
-          // Or the edge brings one class only: then its contour holds one
-          // class from it whatever that contour's filter says (a stage-0
-          // product filters on another position), and moving it back to
-          // the class contour undoes that split every pass.
-          Sym *only = nullptr;
-          bool one = true;
-          for (CreationSet *c : t->sorted)
-            if (c && c->sym) {
-              if (!only) only = c->sym;
-              else if (c->sym != only) { one = false; break; }
-            }
-          bool moved = single_class(e->to->filters.get(p)) || (one && only);
-          if (moved && one && only) continue;
+          // Or its contour already holds one class there, whatever that
+          // contour's filter says (a stage-0 product filters on another
+          // position): moving the edge back to the class contour would undo
+          // that split every pass. A contour whose formal holds several
+          // classes is the merge, and its edges move.
+          auto one_class_type = [](AType *x) {
+            Sym *only = nullptr;
+            if (!x) return false;
+            for (CreationSet *c : x->sorted)
+              if (c && c->sym) {
+                if (!only) only = c->sym;
+                else if (c->sym != only) return false;
+              }
+            return only != nullptr;
+          };
+          if (!e->to) continue;  // detached by reroute_uncovered_edges; it rebinds at dispatch
+          AVar *cf = e->to->args.get(p);
+          bool held_one = cf && cf->out && one_class_type(cf->out) && one_class_type(t);
+          if (held_one) continue;
+          bool moved = single_class(e->to->filters.get(p));
           for (CreationSet *c : t->sorted) {
             // Instances and None only: a scalar beside them is an
             // irrepresentable union, a violation for the splitters.
@@ -5417,9 +5424,15 @@ static void collect_type_confluence(AVar *av, Vec<AVar *> &confluences) {
   if (hoist_confluences() && av->contour_is_entry_set && av->in && union_shares_user_ancestor(av->in->type) &&
       !receiver_reads_correlated_field(av)) {
     if (getenv("IFA_DBG_HOIST"))
-      fprintf(stderr, "[hoist] p=%d av=%d %s in %s\n", analysis_pass, av->id,
+    {
+      fprintf(stderr, "[hoist] p=%d av=%d %s in %s es=%d :", analysis_pass, av->id,
               av->var && av->var->sym && av->var->sym->name ? av->var->sym->name : "(anon)",
-              ((EntrySet *)av->contour)->fun->sym->name ? ((EntrySet *)av->contour)->fun->sym->name : "?");
+              ((EntrySet *)av->contour)->fun->sym->name ? ((EntrySet *)av->contour)->fun->sym->name : "?",
+              ((EntrySet *)av->contour)->id);
+      for (CreationSet *c : av->in->type->sorted)
+        if (c && c->sym) fprintf(stderr, " %s#%d", c->sym->name ? c->sym->name : "?", c->id);
+      fprintf(stderr, "\n");
+    }
     return;
   }
   const bool keep_consts = av->var->sym->clone_for_constants || es_wants_constants_at(av);
@@ -10570,6 +10583,38 @@ static const int kStoreWalkStates = 200000;
       // __pyc_generator__.__new__ for generators). Only when higher stages are
       // idle, and over the demanded channels with the call-/receiver-matched
       // walk so callers' writes stay attributed to their own calls.
+      // pyc issues/225: the single creation point sits in a contour shared
+      // by several related classes (a hoisted union: `dict.__init__`'s self
+      // for dict and its subclasses), so every class's instance gets this
+      // one container. Partition that formal by class; each class's
+      // creation point is then its own and route 4 can tell them apart.
+      // Only under the hoist, which is what kept that union merged: without
+      // it stage 0 splits these formals itself, and a class partition there
+      // fights stage 0's split by another argument (logging's callHandlers:
+      // class routing returns every edge stage 0 moves, to the pass limit).
+      // A closure is not such a container: a bound method carrying a
+      // hoisted `self` is the polymorphism the hoist keeps, and its calls
+      // dispatch on that union.
+      if (hoist_confluences() && cs->sym != sym_closure && higher_stages_idle && defs.n == 1 && demanded.set_in(cs) && defs.v[0] && defs.v[0]->contour_is_entry_set &&
+          defs.v[0]->contour != GLOBAL_CONTOUR) {
+        EntrySet *ces = (EntrySet *)defs.v[0]->contour;
+        bool parted = false;
+        for (MPosition *p : ces->fun->positional_arg_positions) {
+          AVar *f = ces->args.get(p);
+          if (!f || !f->out || !union_shares_user_ancestor(f->out)) continue;
+          if (class_partition_at(ces->fun, p)) continue;
+          record_class_partition(f);
+          parted = true;
+          if (dbg)
+            fprintf(stderr, "[csdefsplit] p=%d cs=%d sym=%s single creation point in es=%d %s: partition formal av=%d by class\n",
+                    analysis_pass, cs->id, cs->sym->name ? cs->sym->name : "?", ces->id,
+                    ces->fun->sym->name ? ces->fun->sym->name : "?", f->id);
+        }
+        if (parted) {
+          analyze_again = 1;
+          continue;
+        }
+      }
       if (higher_stages_idle && defs.n == 1 && demanded.set_in(cs) && defs.v[0] && defs.v[0]->contour_is_entry_set &&
           defs.v[0]->contour != GLOBAL_CONTOUR) {
         Vec<AVar *> all_c, dch;
