@@ -174,6 +174,8 @@ bool cg_if_traps_unresolved(FA *fa, PNode *n);
 // reads through a layout that disagrees with the object's own.
 void cg_note_blind_cast_1(Sym *cast_to, Sym *actual, int slot);
 void cg_note_blind_cast(Sym *cast_to, Sym *actual, int slot);
+void cg_note_arm_cast(Sym *cast_to, Sym *actual, int slot);
+int cg_method_slot(Sym *ct, cchar *name, bool fn_only = false);  // the member holding method `name`  // the cast in a class-tag arm
 void cg_check_layout_contract();
 // ifa/206: a field READ or WRITE through `cast_to`'s layout, in function
 // `f`, of the object in `recv`. Unlike a whole-layout cast, the accessed

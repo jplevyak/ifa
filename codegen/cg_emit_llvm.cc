@@ -4786,7 +4786,7 @@ static void emit_send_call_impl(EmitCtx &ctx, PNode *pn) {
         // ifa/200 A1: the receiver is read through classes[ci]'s layout at
         // the method slot -- the obligation cg.cc records at its tag arm.
         if (class_recv_ridx[ci] >= 0 && class_recv_ridx[ci] < pn->rvals.n && pn->rvals[class_recv_ridx[ci]])
-          cg_note_blind_cast(classes[ci], pn->rvals[class_recv_ridx[ci]]->type, slots[ci]);
+          cg_note_arm_cast(classes[ci], pn->rvals[class_recv_ridx[ci]]->type, slots[ci]);
         llvm::StructType *st = sym_to_llvm_struct(classes[ci]);
         // ifa/201: cg_elide_unread_slots counted this read from the same
         // plan, so the slot exists. If the two ever disagree, refuse.

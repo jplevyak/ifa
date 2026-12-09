@@ -5435,6 +5435,31 @@ static bool receiver_reads_correlated_field(AVar *av) {
   if (correlated_receivers_pass != analysis_pass) {
     correlated_receivers.clear();
     correlated_receivers_pass = analysis_pass;
+    // The union may form upstream: a caller that brings all of it passes
+    // its own formal down (array's `__str__(self)` calls `_repr(self)`),
+    // and splitting there cannot separate one edge carrying every class.
+    // Walk back through every predecessor that brings the whole union and
+    // exempt each formal reached.
+    auto exempt = [&](AVar *obj) {
+      Vec<CreationSet *> want;
+      for (CreationSet *c : obj->out->sorted)
+        if (c && c->sym && c->sym != sym_nil_type) want.add(c);
+      AVar *rf = receiver_formal(obj);
+      correlated_receivers.set_add(rf);
+      Vec<AVar *> seen, fw;
+      seen.set_add(rf);
+      fw.add(rf);
+      for (int k = 0; k < fw.n && k < 2000; k++) {
+        AVar *f = fw.v[k];
+        if (f != rf && f->var && f->var->is_formal && f->contour_is_entry_set) correlated_receivers.set_add(f);
+        for (AVar *b : f->backward) {
+          if (!b || !b->out) continue;
+          bool all = true;
+          for (CreationSet *c : want) if (!b->out->in(c)) { all = false; break; }
+          if (all && seen.set_add(b)) fw.add(b);
+        }
+      }
+    };
     for (EntrySet *es : fa->ess) {
       if (!es || !es->fun) continue;
       for (PNode *pn : es->fun->fa_all_PNodes) {
@@ -5462,31 +5487,43 @@ static bool receiver_reads_correlated_field(AVar *av) {
           }
           if (correlated) break;
         }
-        if (correlated) {
-          // The union may form upstream: a caller that brings all of it
-          // passes its own formal down (array's `__str__(self)` calls
-          // `_repr(self)`), and splitting here cannot separate one edge
-          // carrying every class. Walk to the formals that bring the whole
-          // union in, through callers' contours, and exempt each one.
-          Vec<CreationSet *> want;
-          for (CreationSet *c : obj->out->sorted)
-            if (c && c->sym && c->sym != sym_nil_type) want.add(c);
-          AVar *rf = receiver_formal(obj);
-          correlated_receivers.set_add(rf);
-          Vec<AVar *> seen, fw;
-          seen.set_add(rf);
-          fw.add(rf);
-          for (int k = 0; k < fw.n && k < 2000; k++) {
-            AVar *f = fw.v[k];
-            if (f != rf && f->var && f->var->is_formal && f->contour_is_entry_set) correlated_receivers.set_add(f);
-            for (AVar *b : f->backward) {
-              if (!b || !b->out) continue;
-              bool all = true;
-              for (CreationSet *c : want) if (!b->out->in(c)) { all = false; break; }
-              if (all && seen.set_add(b)) fw.add(b);
-            }
-          }
+        if (correlated) exempt(obj);
+      }
+      // pyc issues/225: the method counterpart. A call dispatched on a
+      // receiver of several classes, reaching methods whose results differ
+      // by class, where the result is not itself a union the hoist could
+      // dispatch on (tagged classes and None): pathlib's
+      // `self.__pyc_class__()` returns each class's class object, which
+      // carries no tag, so the call on it has no run-time arm.
+      for (int mi = 0; mi < es->out_edge_map.n; mi++) {
+        PNode *pn = es->out_edge_map.v[mi].key;
+        Vec<AEdge *> *edges = es->out_edge_map.v[mi].value;
+        if (!pn || !edges || edges->n < 2) continue;
+        AType *first = nullptr;
+        bool differ = false, undispatchable = false;
+        for (AEdge *e : *edges) {
+          if (!e || !e->to || !e->fun || !e->fun->rets.n || !es->out_edges.set_in(e)) continue;
+          AVar *r = make_AVar(e->fun->rets[0], e->to);
+          AType *t = r->out ? r->out->type : nullptr;
+          if (!t || !t->n) continue;
+          if (!first) first = t;
+          else if (t != first) differ = true;
+          for (CreationSet *c : t->sorted)
+            if (c && c->sym && c->sym != sym_nil_type && !(c->sym->type_kind == Type_RECORD && cg_has_classtag(c->sym)))
+              undispatchable = true;
         }
+        if (!differ || !undispatchable) continue;
+        // The receiver the call dispatched on: the call's own operand (a
+        // send), or the value a bound method carries.
+        Vec<AVar *> objs;
+        if (pn->rvals.n >= 2) objs.add(make_AVar(pn->rvals[1], es));
+        AVar *callee = pn->rvals.n ? make_AVar(pn->rvals[0], es) : nullptr;
+        if (callee && callee->out)
+          for (CreationSet *c : callee->out->sorted)
+            if (c && c->sym == sym_closure)
+              for (AVar *bv : c->vars) if (bv) objs.set_add(bv);
+        for (AVar *o : objs)
+          if (o && o->out && union_shares_user_ancestor(o->out)) exempt(o);
       }
     }
   }

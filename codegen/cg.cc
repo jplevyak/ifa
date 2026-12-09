@@ -3195,7 +3195,7 @@ class CBackendEmitter : public VirtualCGEmitter {
             // cast like an ordinary call argument.
             std::string fnptr_args, call_args;
             slot_call_args(ci, fnptr_args, call_args);
-            if (ci < recv_types.n) cg_note_blind_cast(classes[ci], recv_types[ci], slots[ci]);
+            if (ci < recv_types.n) cg_note_arm_cast(classes[ci], recv_types[ci], slots[ci]);
             // The classtag dispatch CALLING through the slot -- the read
             // side that makes a method slot necessary at all.
             cg_note_slot_use(classes[ci], slots[ci], 1);

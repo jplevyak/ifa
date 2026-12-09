@@ -565,6 +565,37 @@ void cg_note_slot_use(Sym *t, int i, int is_read) {
 
 static bool clones_same_class(Fun *a, Fun *b);  // ifa/121, below
 Map<Fun *, Vec<PolymorphicSlot> *> cg_new_to_val_map;
+
+// The member of `ct` that holds method `name`'s pointer: the one a
+// constructor stores into (cg_build_new_to_val_map) and a class-tag arm
+// calls through (poly_dispatch_classtag_targets), asked of ONE function so
+// the two cannot disagree. A class can carry two live members of one name,
+// the inherited slot and its own override's: pathlib's MyPath had
+// `__pyc_class_name__` at e65 (inherited, untyped in MyPath) and at e113
+// (its own, typed), and with the two lookups written separately the
+// constructor filled e65 while the dispatch called through e113, which was
+// NULL (issues/225, under the stage-0 hoist). The function-typed member is
+// the one; failing that, the first live one, unless `fn_only`.
+static bool cg_is_fn_sym(Sym *x) { return x && (x->is_fun || x->fun || x->type_kind == Type_FUN); }
+static bool cg_slot_is_fn(Sym *t) {
+  if (!t) return false;
+  if (cg_is_fn_sym(t)) return true;
+  if (t->type_kind == Type_SUM && t->has.n) {
+    for (Sym *x : t->has)
+      if (!cg_is_fn_sym(x)) return false;
+    return true;
+  }
+  return false;
+}
+int cg_method_slot(Sym *ct, cchar *name, bool fn_only) {
+  int first = -1;
+  for (int k = 0; k < ct->has.n; k++) {
+    if (!ct->has[k] || ct->has[k]->name != name || !cg_field_live(ct, k)) continue;
+    if (cg_slot_is_fn(ct->has[k]->type)) return k;
+    if (first < 0) first = k;
+  }
+  return fn_only ? -1 : first;
+}
 Vec<cchar *> poly_names;  // ifa/123: filled by cg_build_new_to_val_map, read by cg_report_slot_use
 
 // See codegen_common.h. For each live function that appears at any
@@ -687,9 +718,7 @@ void cg_build_new_to_val_map(FA *fa) {
           candidates.add(csym);
         }
         for (Sym *ccls : candidates) {
-          int found_k = -1;
-          for (int k = 0; k < ccls->has.n; k++)
-            if (ccls->has[k] && ccls->has[k]->name == method_name && cg_field_live(ccls, k)) { found_k = k; break; }
+          int found_k = cg_method_slot(ccls, method_name);
           if (found_k >= 0) {
             self_cp = cp;
             self_is_union = from_union;
@@ -802,9 +831,7 @@ void cg_build_new_to_val_map(FA *fa) {
         // the dispatch called through NULL. The ancestry test above stays
         // on `cs->sym`: it is about the class, not its layout.
         Sym *ct = cs->type ? cs->type : cs->sym;
-        int slot = -1;
-        for (int k = 0; k < ct->has.n; k++)
-          if (ct->has[k] && ct->has[k]->name == method_name && cg_field_live(ct, k)) { slot = k; break; }
+        int slot = cg_method_slot(ct, method_name);
         if (slot < 0 && !self_is_union) slot = direct_slot;
         if (slot < 0) {
           if (dbg_slot)
@@ -933,9 +960,7 @@ static int arm_plan_counts[3];
 // The clones the constructors of `cs` install in its slot for `method_name`.
 static void installed_slot_clones(CreationSet *cs, cchar *method_name, Vec<Fun *> &out) {
   Sym *ct = cs->type ? cs->type : cs->sym;
-  int slot = -1;
-  for (int k = 0; k < ct->has.n; k++)
-    if (ct->has[k] && ct->has[k]->name == method_name && cg_field_live(ct, k)) { slot = k; break; }
+  int slot = cg_method_slot(ct, method_name);
   static int dbg3 = -1;
   if (dbg3 < 0) { cchar *e = getenv("IFA_DBG_DISPATCHARMS"); dbg3 = e && e[0] == '3'; }
   if (dbg3) {
@@ -1684,26 +1709,12 @@ void poly_dispatch_classtag_targets(Fun *candidate, PNode *pn, Vec<cchar *> &dir
       // candidate keeps using that candidate's own override -- this
       // candidate's (looser, unioned) match must not steal it.
       if (from_union && ccls->name && directly_owned.set_in(ccls->name)) continue;
-      auto is_fn_sym = [](Sym *x) { return x && (x->is_fun || x->fun || x->type_kind == Type_FUN); };
-      auto slot_is_fn = [&](Sym *t) {
-        if (!t) return false;
-        if (is_fn_sym(t)) return true;
-        if (t->type_kind == Type_SUM && t->has.n) {
-          for (Sym *x : t->has)
-            if (!is_fn_sym(x)) return false;
-          return true;
-        }
-        return false;
-      };
-      for (int k = 0; k < ccls->has.n; k++) {
-        if (ccls->has[k] && ccls->has[k]->name == method_name && cg_field_live(ccls, k) &&
-            slot_is_fn(ccls->has[k]->type)) {
-          classes.add(ccls);
-          slots.add(k);
-          rval_idxs.add((int)Position2int(cp->pos[0]) - 1);
-          found = true;
-          break;
-        }
+      int k = cg_method_slot(ccls, method_name, true);
+      if (k >= 0) {
+        classes.add(ccls);
+        slots.add(k);
+        rval_idxs.add((int)Position2int(cp->pos[0]) - 1);
+        found = true;
       }
     }
     if (method_send) break;
@@ -3078,6 +3089,23 @@ void cg_note_blind_cast(Sym *cast_to, Sym *actual, int slot) {
   Vec<Sym *> members;
   cg_cast_members(cast_to, actual, slot, members);
   for (Sym *m : members) cg_note_blind_cast_1(cast_to, m, slot);
+}
+
+// The cast in a class-tag ARM: the arm runs only on objects whose tag is
+// `cast_to`'s family, so of a union receiver it is sound for exactly the
+// members of that family. Asking for every member that has the field
+// (cg_cast_members) reported a subclass's arm against its base class once a
+// receiver held both (pathlib's `{PurePath, MyPath}` under the stage-0
+// hoist, issues/225): a read the tag test already excludes.
+void cg_note_arm_cast(Sym *cast_to, Sym *actual, int slot) {
+  if (!actual || !cast_to) return;
+  if (actual->type_kind != Type_SUM) {
+    cg_note_blind_cast(cast_to, actual, slot);
+    return;
+  }
+  Sym *fam = cg_tag_family(cast_to);
+  for (Sym *m : actual->has)
+    if (m && m != sym_nil_type && cg_tag_family(m) == fam) cg_note_blind_cast_1(cast_to, m, slot);
 }
 
 // ifa/206: is `v` the Var `target` (a formal), or a copy of it through SSU
