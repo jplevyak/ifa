@@ -11996,6 +11996,48 @@ static void collect_violation_imprecisions(Vec<ATypeViolation *> &violations, Ve
                     ((EntrySet *)a->contour)->id);
           break;
         }
+        // pyc issues/225: or a CALL dispatched on a union of classes whose
+        // targets return different parts of the offending union. ctypes'
+        // `pointer(x)` is `x.__pyc_ffi_pointer__()`, with `x` any Structure:
+        // each class returns its own pointer class, so the stage-0 hoist's
+        // merged `x` hands `{P_Point, P_TM}` to a foreign call that takes one.
+        // No field is loaded and no formal forms THIS union; the confluence
+        // is the receiver, which forms the union of classes it dispatched on.
+        if (a->contour_is_entry_set && a->var && a->var->def && v->av->out && v->av->out->type) {
+          EntrySet *aes = (EntrySet *)a->contour;
+          PNode *call = a->var->def;
+          Vec<AEdge *> *edges = aes->out_edge_map.get(call);
+          int parts = 0;
+          AType *first = nullptr;
+          bool differ = false;
+          if (edges)
+            for (AEdge *e : *edges) {
+              if (!e || !e->to || !e->fun || !e->fun->rets.n || !aes->out_edges.set_in(e)) continue;
+              AVar *r = make_AVar(e->fun->rets[0], e->to);
+              AType *t = r->out ? r->out->type : nullptr;
+              if (!t || !t->some_intersection(v->av->out->type->sorted)) continue;
+              parts++;
+              if (!first) first = t;
+              else if (t != first) differ = true;
+            }
+          if (parts > 1 && differ) {
+            Vec<AVar *> objs;
+            if (call->rvals.n >= 2) objs.add(make_AVar(call->rvals[1], aes));
+            AVar *callee = call->rvals.n ? make_AVar(call->rvals[0], aes) : nullptr;
+            if (callee && callee->out)
+              for (CreationSet *c : callee->out->sorted)
+                if (c && c->sym == sym_closure)
+                  for (AVar *bv : c->vars) if (bv) objs.set_add(bv);
+            bool acted = false;
+            for (AVar *o : objs)
+              if (o && o->out && backtrack_class_union(o, imprecisions, v->av->id)) acted = true;
+            if (acted) {
+              if (getenv("IFA_DBG_VIOL"))
+                fprintf(stderr, "[viol-callbt] av=%d -> call result av=%d in es=%d\n", v->av->id, a->id, aes->id);
+              break;
+            }
+          }
+        }
         // Follow every writer that CONTRIBUTES to the offending union, not
         // only writers that are unions themselves: a join of narrowed arms
         // (`assert isinstance(h, ARec)` rejoining its failing arm) has
