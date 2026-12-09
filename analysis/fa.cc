@@ -5462,11 +5462,40 @@ static bool receiver_reads_correlated_field(AVar *av) {
           }
           if (correlated) break;
         }
-        if (correlated) correlated_receivers.set_add(receiver_formal(obj));
+        if (correlated) {
+          // The union may form upstream: a caller that brings all of it
+          // passes its own formal down (array's `__str__(self)` calls
+          // `_repr(self)`), and splitting here cannot separate one edge
+          // carrying every class. Walk to the formals that bring the whole
+          // union in, through callers' contours, and exempt each one.
+          Vec<CreationSet *> want;
+          for (CreationSet *c : obj->out->sorted)
+            if (c && c->sym && c->sym != sym_nil_type) want.add(c);
+          AVar *rf = receiver_formal(obj);
+          correlated_receivers.set_add(rf);
+          Vec<AVar *> seen, fw;
+          seen.set_add(rf);
+          fw.add(rf);
+          for (int k = 0; k < fw.n && k < 2000; k++) {
+            AVar *f = fw.v[k];
+            if (f != rf && f->var && f->var->is_formal && f->contour_is_entry_set) correlated_receivers.set_add(f);
+            for (AVar *b : f->backward) {
+              if (!b || !b->out) continue;
+              bool all = true;
+              for (CreationSet *c : want) if (!b->out->in(c)) { all = false; break; }
+              if (all && seen.set_add(b)) fw.add(b);
+            }
+          }
+        }
       }
     }
   }
-  return correlated_receivers.set_in(av) != nullptr;
+  // The confluence may be a copy of the formal inside the contour (SSU
+  // renames `a` at each definition): ask about the formal it comes from,
+  // which is what the reads above recorded. Asked about the copy, the
+  // exemption never matched (array's `_repr(a)`: `a.data` is an int list
+  // for array and a float list for _floatarray, yet `a` stayed hoisted).
+  return correlated_receivers.set_in(av) != nullptr || correlated_receivers.set_in(receiver_formal(av)) != nullptr;
 }
 
 static int hoist_confluences() {
