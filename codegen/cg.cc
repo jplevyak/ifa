@@ -921,9 +921,10 @@ static int c_prim_setter(FILE *fp, FA *fa, Fun *f, PNode *n) {
           // issues/219: the field is set from now on -- even when its value
           // is not stored (a constant, a field nothing reads): a checked
           // read still tests the bit.
-          if (cg_unset_repr(obj, i) == CG_UNSET_BIT && n->rvals[1]->live && cg_get_string(n->rvals[1]))
+          if ((cg_unset_repr(obj, i) == CG_UNSET_BIT || cg_layout_words_first(obj)) && n->rvals[1]->live &&
+              cg_get_string(n->rvals[1]))
             fprintf(fp, "  ((%s)%s)->__pyc_set[%d] |= 1ull << %d;\n", cg_get_string(obj), cg_get_string(n->rvals[1]),
-                    i / 64, i % 64);
+                    cg_unset_bit(obj, i) / 64, cg_unset_bit(obj, i) % 64);
           // P_prim_setter's analyzer (fa.cc:1781) flows val
           // (rvals[4]) into the lvalue — the lvalue carries
           // val's type, matching Python's chained-assignment
@@ -1037,7 +1038,8 @@ static std::string c_unset_cond(Sym *t, int i, cchar *x) {
       snprintf(b, sizeof(b), "(void *)((%s)(void *)%s)->e%d == (void *)" CG_UNSET_SENTINEL_NAME, ct, x, i);
       break;
     default:
-      snprintf(b, sizeof(b), "!(((%s)(void *)%s)->__pyc_set[%d] & (1ull << %d))", ct, x, i / 64, i % 64);
+      snprintf(b, sizeof(b), "!(((%s)(void *)%s)->__pyc_set[%d] & (1ull << %d))", ct, x, cg_unset_bit(t, i) / 64,
+               cg_unset_bit(t, i) % 64);
       break;
   }
   return b;
@@ -3631,6 +3633,7 @@ static void build_type_strings(FILE *fp, FA *fa, Vec<Var *> &globals) {
 // build builtin map
   cg_name_builtin_types(fa);
   cg_plan_unset_fields(fa);  // issues/219: before any record is laid out
+  cg_plan_shared_layout(fa);  // pyc issues/225: likewise
   // assign functions a C type string
   // Assign each live Fun a cg_string (with /*name*/ annotation, the
   // C-backend convention) and collect their sym->var into globals.
@@ -3685,6 +3688,11 @@ static void build_type_strings(FILE *fp, FA *fa, Vec<Var *> &globals) {
           // FA clones keep working). All other field accesses are
           // by eN member NAME, so the extra leading member is
           // layout-transparent to them.
+          // pyc issues/225: a class in a shared layout (cg_plan_shared_layout)
+          // holds its own prefix in a union padded to the set's one size K;
+          // its shared fields follow, at K in every class of the set.
+          bool shared_layout = cg_layout_planned(s);
+          if (shared_layout) fputs("  union {\n  struct {\n", fp);
           if (cg_has_classtag(s)) fputs("  _CG_TypeObject *__pyc_tag;\n", fp);
           // Issue 026: emit only live fields, keeping the
           // has-index `i` as the eN suffix.  Dead fields
@@ -3694,7 +3702,21 @@ static void build_type_strings(FILE *fp, FA *fa, Vec<Var *> &globals) {
           // elide accesses to dead fields (via
           // cg_field_live).  The struct definition and
           // field-access codegen stay consistent.
-          for (int i = 0; i < s->has.n; i++) {
+          // pyc issues/225: in the shared-offset plan's order
+          // (cg_plan_shared_layout); a pad holds a shared field's place in a
+          // class that lacks it. Access is by name, so only offsets move.
+          if (cg_layout_words_first(s)) fprintf(fp, "  unsigned long long __pyc_set[%d];\n", cg_unset_words(s));
+          for (int k = 0; k < cg_layout_n(s); k++) {
+            Sym *pad = nullptr;
+            int i = cg_layout_entry(s, k, &pad);
+            if (i == -2) {  // the prefix ends: pad it to K
+              fprintf(fp, "  };\n  char __pyc_pfx[%d];\n  };\n  char __pyc_shared[0];\n", cg_layout_tail_bytes(s));
+              continue;
+            }
+            if (i < 0) {  // a moved member's hole, or a shared field this class lacks
+              fprintf(fp, "  %s __pyc_pad%d;\n", c_type(pad), k);
+              continue;
+            }
             // ifa/issues/055: a dead field gets a PLACEHOLDER member
             // rather than a gap. Skipping it entirely relies on every
             // access site eliding the same field by the same test, and
@@ -3736,13 +3758,17 @@ static void build_type_strings(FILE *fp, FA *fa, Vec<Var *> &globals) {
           // issues/219: one "set" bit per field that may be read unset;
           // clear in the prototype (GC_MALLOC zeroes it), and copied with
           // it into each instance. Last, so no field moves.
-          if (int w = cg_unset_words(s)) fprintf(fp, "  unsigned long long __pyc_set[%d];\n", w);
+          if (int w = cg_unset_words(s); w && !cg_layout_words_first(s))
+            fprintf(fp, "  unsigned long long __pyc_set[%d];\n", w);
           if (s->is_vector) {
             fputs("  ", fp);
             fputs(c_type(s->element), fp);
             fprintf(fp, " v[0];");
           }
           fprintf(fp, "};\n");
+          if (shared_layout)
+            fprintf(fp, "_Static_assert(__builtin_offsetof(struct _CG_s%d, __pyc_shared) == %d, \"pyc shared layout\");\n",
+                    s->id, cg_layout_tail_bytes(s));
         }
       }
     }

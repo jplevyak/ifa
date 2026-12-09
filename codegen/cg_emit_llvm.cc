@@ -110,7 +110,36 @@ llvm::StructType *sym_to_llvm_struct(Sym *s) {
     // llvm_fld() so tagged structs shift by one.
     if (cg_has_classtag(s))
       fields.push_back(llvm::PointerType::getUnqual(*TheContext));
-    for (Sym *f : s->has) {
+    // pyc issues/225: in the shared-offset plan's order; llvm_fld maps a
+    // has-index to its entry.
+    for (int k = 0; k < cg_layout_n(s); k++) {
+      Sym *pad = nullptr;
+      int hi = cg_layout_entry(s, k, &pad);
+      if (hi == -2) {
+        // pyc issues/225: the prefix ends; pad it to K bytes, the set's one
+        // size, so the shared fields that follow sit at K in every class.
+        llvm::StructType *tmp = llvm::StructType::get(*TheContext, fields, /*isPacked=*/false);
+        const llvm::DataLayout &dl = TheModule->getDataLayout();
+        uint64_t end = 0;
+        if (!fields.empty()) {
+          const llvm::StructLayout *sl = dl.getStructLayout(tmp);
+          end = sl->getElementOffset((unsigned)fields.size() - 1) + dl.getTypeAllocSize(fields.back());
+        }
+        int K = cg_layout_tail_bytes(s);
+        if ((int64_t)end > K) {
+          fprintf(stderr, "fail: pyc shared layout: prefix of '%s' is %llu bytes, over %d\n", s->name ? s->name : "?",
+                  (unsigned long long)end, K);
+          exit(1);
+        }
+        fields.push_back(llvm::ArrayType::get(llvm::Type::getInt8Ty(*TheContext), (uint64_t)K - end));
+        continue;
+      }
+      if (hi < 0) {
+        llvm::Type *pt = sym_to_llvm_type(pad->type);
+        fields.push_back(pt && !pt->isVoidTy() ? pt : llvm::PointerType::getUnqual(*TheContext));
+        continue;
+      }
+      Sym *f = s->has[hi];
       // ifa/201: a member with no type does not exist (a slot nothing
       // reads, ifa/123; a field no contour typed, issues/055). It keeps
       // its index and takes no space: the C backend's `char eN[0]`, so
@@ -136,7 +165,10 @@ llvm::StructType *sym_to_llvm_struct(Sym *s) {
 
 // ifa/issues/030: translate a has-index into the LLVM struct slot
 // (tagged class records have the classtag at slot 0).
-static inline int llvm_fld(Sym *s, int i) { return cg_has_classtag(s) ? i + 1 : i; }
+static inline int llvm_fld(Sym *s, int i) {
+  int k = cg_layout_pos(s, i);  // pyc issues/225: the shared-offset plan
+  return cg_has_classtag(s) ? k + 1 : k;
+}
 
 // ifa/201: does record `s` have member `i` in its emitted struct? One
 // with no type is a zero-width placeholder: nothing may load or store it.
@@ -1183,7 +1215,7 @@ bool emit_send_setter(EmitCtx &ctx, PNode *pn) {
   bool res_live = pn->lvals.n > 0 && pn->lvals.v[0] && pn->lvals.v[0]->live;
   // issues/219: the set bit is written even when the value is not (a
   // constant, a field nothing reads): a checked read still tests it.
-  bool set_bit = obj_live && cg_unset_repr(obj_sym, field_idx) == CG_UNSET_BIT;
+  bool set_bit = obj_live && (cg_unset_repr(obj_sym, field_idx) == CG_UNSET_BIT || cg_layout_words_first(obj_sym));
   if (!field_live && !res_live && !set_bit) return true;
 
   cg_note_field_access(ctx.fn, pn->rvals.v[1], obj_sym, field_idx);  // ifa/200 A1, as at the read
@@ -1219,7 +1251,7 @@ bool emit_send_setter(EmitCtx &ctx, PNode *pn) {
     llvm::Value *wp = llvm_unset_word(obj_struct, obj_sym, obj, field_idx);
     llvm::Type *i64 = llvm::Type::getInt64Ty(*TheContext);
     llvm::Value *w = Builder->CreateLoad(i64, wp, "set_word");
-    Builder->CreateStore(Builder->CreateOr(w, llvm::ConstantInt::get(i64, 1ull << (field_idx % 64))), wp);
+    Builder->CreateStore(Builder->CreateOr(w, llvm::ConstantInt::get(i64, 1ull << (cg_unset_bit(obj_sym, field_idx) % 64))), wp);
   }
   // Chained-assignment forward into lvals[0].
   if (res_live) {
@@ -1902,7 +1934,7 @@ static void llvm_unset_stamp(Sym *t, llvm::StructType *st, llvm::Value *obj) {
 static llvm::Value *llvm_unset_word(llvm::StructType *st, Sym *s, llvm::Value *obj, int i) {
   llvm::Value *words = Builder->CreateStructGEP(st, obj, llvm_fld(s, s->has.n), "set_words");
   llvm::Type *wty = st->getElementType(llvm_fld(s, s->has.n));
-  return Builder->CreateConstInBoundsGEP2_32(wty, words, 0, i / 64, "set_word_addr");
+  return Builder->CreateConstInBoundsGEP2_32(wty, words, 0, cg_unset_bit(s, i) / 64, "set_word_addr");
 }
 
 // issues/219: before a checked read of `field`, test the field's set bit in
@@ -1926,7 +1958,7 @@ static llvm::Value *llvm_unset_cond(Sym *t, int i, llvm::Value *obj) {
     return Builder->CreateICmpEQ(fv, mark, "unset");
   }
   llvm::Value *w = Builder->CreateLoad(i64, llvm_unset_word(st, t, obj, i), "set_word");
-  llvm::Value *bit = Builder->CreateAnd(w, llvm::ConstantInt::get(i64, 1ull << (i % 64)));
+  llvm::Value *bit = Builder->CreateAnd(w, llvm::ConstantInt::get(i64, 1ull << (cg_unset_bit(t, i) % 64)));
   return Builder->CreateICmpEQ(bit, llvm::ConstantInt::get(i64, 0), "unset");
 }
 
@@ -6155,6 +6187,7 @@ bool cg_emit_llvm(FA *fa, Fun *main_fun) {
   if (!fa || !TheModule) return false;
   reset_state();
   cg_plan_unset_fields(fa);  // issues/219: before any record is laid out
+  cg_plan_shared_layout(fa);  // pyc issues/225: likewise
 
   // ifa/issues/029/030: creator-Fun -> method-slot registrations,
   // consumed by emit_send_clone (slot stores) and emit_send_call

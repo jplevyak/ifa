@@ -1,7 +1,9 @@
 # 213 — slot elision: a truth test on `{None, Base, Sub}` breaks the layout contract
 
-**Status:** open. Filed 2026-11-19, found porting `logging`
-([issues/197](../../issues/197-logging.md)), whose logger chain is exactly
+**Status:** closed 2026-12-08 by pyc
+[issues/225](../../../issues/225-a-visitor-over-a-heterogeneous-tree.md)'s
+shared-offset layout (see "Resolution" at the end). Filed 2026-11-19, found porting `logging`
+([issues/197](../../../issues/197-logging.md)), whose logger chain is exactly
 this shape. Present on the pushed HEAD `ce537989`. A refusal at codegen, not
 a wrong answer: "object layout contract violated".
 
@@ -76,3 +78,21 @@ that tests a logger or handler for truth still hits this.
 
 `tests/truth_test_subclass_union.py` with a `.known_issue` sidecar. It
 flips to PASS when this is fixed.
+
+## Resolution (2026-12-08)
+
+The refusal was a layout that made two classes agree only by has-index
+prefix. `L.__init__` is one clone for `L` and `R` objects, and its
+`self.level`/`self.parent` writes blind-cast `L` to `R`; the elided
+`__bool__` slot at `e0` made the prefixes differ, so the check refused.
+
+pyc issues/225's shared-offset layout (`cg_plan_shared_layout`,
+`codegen_common.cc`) places every field read or written through a value that
+may hold several classes at one offset K after each class's own prefix, so
+such an access no longer depends on the prefixes agreeing at all. With it,
+`tests/truth_test_subclass_union.py` compiles and prints CPython's 7 on both
+backends, with slot elision on; its `.known_issue` sidecar is removed.
+
+What is NOT answered is why elision keeps `__bool__` on `R` and drops it on
+`L`. That asymmetry is now harmless (nothing reads `e0` across the two), so
+it is recorded here rather than chased.

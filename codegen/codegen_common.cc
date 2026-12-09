@@ -1,5 +1,8 @@
 #include <time.h>
 #include <map>
+#include <algorithm>
+#include <climits>
+#include <functional>
 #include <vector>
 #include <set>
 #include <tuple>
@@ -2624,7 +2627,9 @@ bool cg_unset_field(Sym *t, int i) {
 // Family-wide too, so the words sit at one offset in clones that share a tag
 // (their layouts agree field for field; ifa/206 gives any that do not a tag
 // of their own).
+static int cg_layout_shared_words(Sym *t);
 int cg_unset_words(Sym *t) {
+  if (int w = cg_layout_shared_words(t)) return w;  // pyc issues/225
   if (!t || t->type_kind != Type_RECORD || !cg_unset_checked.get(cg_tag_family(t))) return 0;
   cg_unset_family_plan();
   return cg_unset_family_bits.get(cg_tag_family(t)) == 2 ? (t->has.n + 63) / 64 : 0;
@@ -3256,6 +3261,126 @@ static cchar *cg_reaching_types(Fun *f, int pos, Vec<Sym *> *&out) {
   return nullptr;
 }
 
+// pyc issues/225: SHARED-OFFSET LAYOUT. A field read or written through a
+// receiver that holds several classes (a hoisted contour: one
+// `Filterer.__init__` for every Filterer subclass) is one access, so the
+// field must sit at one offset in each of them. Member indices are per class
+// (`filters` is e52 in RootLogger and e46 in StreamHandler), and so are the
+// members before it, so has-index order does not give that.
+//
+// cg_plan_shared_layout groups the (class, member) pairs such accesses join.
+// A class in a connected set of such classes is laid out as
+//
+//   [tag, its members in has order, a moved one leaving a HOLE of its type]
+//   padded to K, one size for the whole set           (the TAIL entry)
+//   [one entry per group, in one order: its member, or a PAD of the type]
+//   [set words, one count for the set]
+//
+// The prefix is unchanged but for holes of the same width, so every blind
+// cast that relied on two classes agreeing up to a slot still does; the
+// groups sit at offset K in every class of the set. A class no such access
+// touches keeps the plain has order. Both backends emit from this plan;
+// access stays by has-index (C names eN; LLVM maps it with llvm_fld).
+enum { CGL_MEMBER, CGL_HOLE, CGL_TAIL, CGL_GPAD };
+struct CGLEntry {
+  int kind, idx;  // idx: has-index for MEMBER/HOLE, group for GPAD
+  Sym *type;      // the member Sym whose type a HOLE/GPAD takes
+};
+static std::map<Sym *, std::vector<CGLEntry>> cg_layout_plan;
+static std::map<Sym *, std::vector<int>> cg_layout_posv;  // has-index -> entry
+static std::map<Sym *, int> cg_layout_K;                  // the TAIL's end, bytes
+static std::map<Sym *, int> cg_layout_bitbase;            // shared fields' first set bit
+static Map<Sym *, int> cg_layout_words;                   // set words, shared count
+
+static int cg_layout_shared_words(Sym *t) { return t ? cg_layout_words.get(t) : 0; }
+bool cg_layout_words_first(Sym *t) { return false; }  // the words stay last
+bool cg_layout_planned(Sym *s) { return s && cg_layout_plan.count(s); }
+
+int cg_layout_n(Sym *s) {
+  auto it = s ? cg_layout_plan.find(s) : cg_layout_plan.end();
+  return it != cg_layout_plan.end() ? (int)it->second.size() : (s ? s->has.n : 0);
+}
+
+int cg_layout_entry(Sym *s, int k, Sym **pad) {
+  *pad = nullptr;
+  auto it = cg_layout_plan.find(s);
+  if (it == cg_layout_plan.end()) return k;
+  CGLEntry &e = it->second[(size_t)k];
+  if (e.kind == CGL_MEMBER) return e.idx;
+  if (e.kind == CGL_TAIL) return -2;
+  *pad = e.type;
+  return -1;
+}
+
+int cg_layout_tail_bytes(Sym *s) {
+  auto it = cg_layout_K.find(s);
+  return it == cg_layout_K.end() ? 0 : it->second;
+}
+
+int cg_layout_pos(Sym *s, int i) {
+  auto it = s ? cg_layout_posv.find(s) : cg_layout_posv.end();
+  if (it == cg_layout_posv.end()) return i;
+  if (i >= s->has.n) return cg_layout_n(s) + (i - s->has.n);  // the set words, after every entry
+  return it->second[(size_t)i];
+}
+
+static bool cg_layout_shared_loc(Sym *s, int i, int *rel);
+// A prefix member keeps its has-index (holes hold the numbering); a shared
+// field's bit is the set's base plus its place in the region, one bit for
+// every class of the set.
+int cg_unset_bit(Sym *t, int i) {
+  int rel;
+  if (!cg_layout_planned(t) || i < 0 || i >= t->has.n || !cg_layout_shared_loc(t, i, &rel)) return i;
+  return cg_layout_bitbase[t] + rel;
+}
+
+// Width of entry `k` of `s`'s layout. A TAIL counts as K, so two TAILs agree
+// exactly when the prefix regions end at the same offset.
+static int cg_entry_width(Sym *s, int k, CGRepr *r = nullptr) {
+  if (k < 0 || k >= cg_layout_n(s)) return -2;
+  Sym *pad;
+  int i = cg_layout_entry(s, k, &pad);
+  if (i >= 0) return cg_member_width(s, i, r);
+  if (i == -2) return cg_layout_tail_bytes(s);
+  CGRepr m = cg_repr(pad->type);
+  if (r) *r = m;
+  return m.width;
+}
+
+static bool cg_entry_is_float(Sym *s, int k) {
+  CGRepr r = {CGRepr::UNTYPED, 8};
+  return cg_entry_width(s, k, &r) > 0 && r.is_float();
+}
+
+// Where `s`'s member `i` lives: in the shared region (true; `*rel` counts
+// entries after the TAIL) or in the prefix (false; `*rel` is its entry).
+static int cg_layout_tail_pos(Sym *s) {
+  auto it = cg_layout_plan.find(s);
+  if (it == cg_layout_plan.end()) return -1;
+  for (size_t k = 0; k < it->second.size(); k++)
+    if (it->second[k].kind == CGL_TAIL) return (int)k;
+  return -1;
+}
+
+static bool cg_layout_shared_loc(Sym *s, int i, int *rel) {
+  int p = cg_layout_pos(s, i), t = cg_layout_tail_pos(s);
+  if (t >= 0 && p > t) {
+    *rel = p - t;
+    return true;
+  }
+  *rel = p;
+  return false;
+}
+
+// The entry of `b` at the place `a`'s member `slot` occupies, or -1.
+static int cg_layout_peer_entry(Sym *a, Sym *b, int slot) {
+  int rel;
+  if (!cg_layout_shared_loc(a, slot, &rel)) return rel;
+  int tb = cg_layout_tail_pos(b);
+  if (tb < 0 || cg_layout_tail_bytes(a) != cg_layout_tail_bytes(b)) return -1;
+  return tb + rel;
+}
+
 // The C type of `s`'s emitted member `i` -- exactly what the struct
 // emitter writes. nullptr means the member is not emitted at all.
 cchar *cg_member_ctype(Sym *s, int i) {
@@ -3275,24 +3400,59 @@ cchar *cg_member_ctype(Sym *s, int i) {
 // ifa/206: at the slot a field access reads or writes, the bits are
 // interpreted as `a`'s member, so equal width is not enough: an int64 read
 // as a float64 is the same 8 bytes and the wrong number.
-static bool cg_member_is_float(Sym *s, int i) {
-  CGRepr r = {CGRepr::UNTYPED, 8};
-  return cg_member_width(s, i, &r) > 0 && r.is_float();
-}
 
 // Why reading `b` through `a`'s layout at `slot` is unsound, or nullptr if
 // it is sound; `*at` is the first disagreeing member.
 cchar *cg_layout_mismatch(Sym *a, Sym *b, int slot, int *at) {
   *at = -1;
   if (cg_has_classtag(a) != cg_has_classtag(b)) return "classtag header present in one and not the other";
-  for (int i = 0; i <= slot; i++) {
-    int wa = cg_member_width(a, i), wb = cg_member_width(b, i);
-    *at = i;
+  if (slot < 0 || slot >= a->has.n) {
+    *at = slot;
+    return "member absent";
+  }
+  // Compared entry by entry in EMITTED order (cg_plan_shared_layout), up to
+  // and including the entry holding `a`'s member `slot`. `*at` names `a`'s
+  // has-index there (or `slot` for a pad). A member in the shared region is
+  // compared from the region's start, K, which the set's classes share.
+  int pa = cg_layout_pos(a, slot);
+  int k0 = 0, dk = 0;
+  int rel;
+  if (cg_layout_shared_loc(a, slot, &rel)) {
+    int pb = cg_layout_peer_entry(a, b, slot);
+    if (pb < 0) {
+      *at = slot;
+      return "member moved to a shared position";
+    }
+    k0 = cg_layout_tail_pos(a) + 1;
+    dk = pb - pa;
+  }
+  for (int k = k0; k <= pa; k++) {
+    int wa = cg_entry_width(a, k), wb = cg_entry_width(b, k + dk);
+    Sym *pad;
+    int ai = cg_layout_entry(a, k, &pad);
+    *at = ai >= 0 ? ai : slot;
     if (wa == -2 || wb == -2) return "member absent";
     if (wa != wb) return "member width differs";
+    Sym *pb;
+    int bi = cg_layout_entry(b, k + dk, &pb);
+    if ((ai == -2) != (bi == -2)) return "member width differs";  // a TAIL against a member
+  }
+  // At the slot itself `b` must hold a member, not a hole or a pad: a field
+  // that moved to the shared region is not where `a` reads it.
+  Sym *pb;
+  if (cg_layout_entry(b, pa + dk, &pb) < 0) {
+    *at = slot;
+    return "member moved to a shared position";
   }
   *at = -1;
   return nullptr;
+}
+
+// Is `b`'s entry at the position of `a`'s member `slot` a float exactly
+// when `a`'s member is?
+bool cg_layout_float_agrees(Sym *a, Sym *b, int slot) {
+  int kb = cg_layout_peer_entry(a, b, slot);
+  return kb >= 0 && cg_entry_is_float(a, cg_layout_pos(a, slot)) == cg_entry_is_float(b, kb);
 }
 
 // ifa/206 step 2. The members of union `recv` that have field `symbol`
@@ -3313,8 +3473,10 @@ static void cg_union_field_members(Sym *recv, cchar *symbol, Vec<Sym *> &members
 // Can objects of `b` be read through `a`'s layout at the field?
 static bool cg_field_compatible(Sym *a, int sa, Sym *b, int sb) {
   int at;
-  if (sa != sb || cg_layout_mismatch(a, b, sa, &at)) return false;
-  return cg_member_is_float(a, sa) == cg_member_is_float(b, sb);
+  int ra, rb;
+  bool shared_a = cg_layout_shared_loc(a, sa, &ra), shared_b = cg_layout_shared_loc(b, sb, &rb);
+  if (shared_a != shared_b || ra != rb || cg_layout_mismatch(a, b, sa, &at)) return false;
+  return cg_layout_float_agrees(a, b, sa);
 }
 
 // Members that can be tag-tested, and that disagree somewhere.
@@ -3334,6 +3496,233 @@ static cchar *cg_period_symbol(PNode *n) {
   if (symbols.n == 1) return symbols[0]->name;
   if (n->rvals[3]->sym->is_symbol) return n->rvals[3]->sym->name;
   return nullptr;
+}
+
+// See cg_layout_plan above.
+void cg_plan_shared_layout(FA *fa) {
+  cg_layout_plan.clear();
+  cg_layout_posv.clear();
+  cg_layout_K.clear();
+  cg_layout_bitbase.clear();
+  cg_layout_words.clear();
+  if (getenv("PYC_SHAREDLAYOUT") && !atoi(getenv("PYC_SHAREDLAYOUT"))) return;
+  bool dbg = getenv("IFA_DBG_LAYOUT") != nullptr;
+  // Classes that may be one value -- any union a live variable holds -- may
+  // be blind-cast to each other (a receiver, a formal, a method slot), so
+  // they form one SET. A field reached through a union in a set is SHARED in
+  // the whole set: every class of the set that has it keeps it in one place,
+  // not only the classes one access happened to see.
+  std::map<int, int> upar;
+  std::map<int, Sym *> usym;
+  std::function<int(int)> ufind = [&](int x) {
+    while (upar[x] != x) x = upar[x] = upar[upar[x]];
+    return x;
+  };
+  auto link_sum = [&](Sym *t) {
+    if (!t || t->type_kind != Type_SUM) return;
+    int first = -1;
+    for (Sym *m : t->has) {
+      if (!m || !cg_has_classtag(m)) continue;
+      if (!upar.count(m->id)) { upar[m->id] = m->id; usym[m->id] = m; }
+      if (first < 0) first = m->id;
+      else upar[ufind(m->id)] = ufind(first);
+    }
+  };
+  // The classes a variable may hold: its codegen type's, and FA's for every
+  // contour it had. A formal codegen types loosely (`_CG_any` self of a
+  // hoisted `Enum.__str__`) still receives exactly the classes FA found.
+  auto classes_of = [&](Var *v, Vec<Sym *> &out) {
+    if (!v) return;
+    if (v->type && v->type->type_kind == Type_SUM) {
+      for (Sym *m : v->type->has)
+        if (m && cg_has_classtag(m)) out.set_add(m);
+    } else if (v->type && cg_has_classtag(v->type))
+      out.set_add(v->type);
+    form_Map(AVarMapElem, x, v->avars) {
+      AVar *av = x->value;
+      if (!av || !av->out) continue;
+      for (CreationSet *cs : av->out->sorted)
+        if (cs && cs->type && cg_has_classtag(cs->type)) out.set_add(cs->type);
+    }
+  };
+  auto link = [&](Vec<Sym *> &cs) {
+    int first = -1;
+    for (Sym *m : cs) {
+      if (!m) continue;
+      if (!upar.count(m->id)) { upar[m->id] = m->id; usym[m->id] = m; }
+      if (first < 0) first = m->id;
+      else upar[ufind(m->id)] = ufind(first);
+    }
+  };
+  std::vector<std::pair<std::vector<Sym *>, cchar *>> accesses;  // (receiver classes, field)
+  for (Fun *f : fa->funs) {
+    if (!f || !f->live) continue;
+    for (PNode *n : f->fa_all_PNodes) {
+      if (!n) continue;
+      // A method call reads its slot through a field read that codegen's
+      // send emission made dead (ifa/184: the send is emitted through the
+      // slot directly), so a dead read still names a slot that is read.
+      if (n->live) {
+        for (Var *v : n->rvals) if (v) link_sum(v->type);
+        for (Var *v : n->lvals) if (v) link_sum(v->type);
+      }
+      if (!n->prim || (n->prim->index != P_prim_period && n->prim->index != P_prim_setter)) continue;
+      if (!n->live && n->prim->index != P_prim_period) continue;
+      if (n->rvals.n < 4 || !n->rvals[1]) continue;
+      Vec<Sym *> rc;
+      classes_of(n->rvals[1], rc);
+      std::vector<Sym *> recv;
+      for (Sym *m : rc) if (m) recv.push_back(m);
+      if (recv.size() < 2) continue;
+      link(rc);
+      if (cchar *sym = cg_period_symbol(n)) accesses.push_back({recv, if1_cannonicalize_string(if1, sym)});
+    }
+  }
+  std::set<std::pair<int, cchar *>> shared;  // (set root, field)
+  for (auto &ac : accesses) {
+    int with = 0;
+    for (Sym *m : ac.first)
+      for (int i = 0; i < m->has.n; i++)
+        // The member codegen resolves the name to: the first live one, as
+        // cg_union_field_members takes it (a class can hold an untyped
+        // member of the same name earlier).
+        if (m->has[i] && m->has[i]->name && if1_cannonicalize_string(if1, m->has[i]->name) == ac.second &&
+            cg_field_live(m, i) && cg_member_width(m, i) > 0) {
+          ++with;
+          break;
+        }
+    if (with >= 2) shared.insert({ufind(ac.first[0]->id), ac.second});
+  }
+  if (shared.empty()) return;
+  std::vector<std::pair<Sym *, int>> keys;
+  struct Group { std::vector<int> nodes; int order; };
+  std::vector<Group> groups;
+  for (auto &sh : shared) {
+    Group g;
+    g.order = INT_MAX;
+    bool ok = true;
+    int w0 = -1;
+    bool f0 = false;
+    for (auto &kv : usym) {
+      if (ufind(kv.first) != sh.first) continue;
+      Sym *c = kv.second;
+      for (int i = 0; i < c->has.n; i++) {
+        if (!c->has[i] || !c->has[i]->name || if1_cannonicalize_string(if1, c->has[i]->name) != sh.second) continue;
+        if (!cg_field_live(c, i)) continue;  // as cg_union_field_members resolves it
+        CGRepr r = {CGRepr::UNTYPED, 8};
+        int w = cg_member_width(c, i, &r);
+        if (w <= 0) continue;
+        if (w0 < 0) { w0 = w; f0 = r.is_float(); }
+        else if (w != w0 || r.is_float() != f0) ok = false;
+        g.nodes.push_back((int)keys.size());
+        keys.push_back({c, i});
+        g.order = std::min(g.order, c->id * 4096 + i);
+        break;
+      }
+    }
+    if (!ok) {
+      if (dbg) fprintf(stderr, "LAYOUT shared field '%s' differs in width by class, left to the check\n", sh.second);
+      continue;
+    }
+    if (g.nodes.size() >= 2) groups.push_back(g);
+  }
+  if (groups.empty()) return;
+  std::sort(groups.begin(), groups.end(), [](const Group &x, const Group &y) { return x.order < y.order; });
+  // Classes connected by any group share one K and one sequence of groups.
+  std::map<int, int> cpar;
+  std::map<int, Sym *> csym;
+  std::function<int(int)> cfind = [&](int x) {
+    while (cpar[x] != x) x = cpar[x] = cpar[cpar[x]];
+    return x;
+  };
+  for (Group &g : groups)
+    for (int n : g.nodes) {
+      Sym *c = keys[(size_t)n].first;
+      if (!cpar.count(c->id)) { cpar[c->id] = c->id; csym[c->id] = c; }
+    }
+  for (Group &g : groups) {
+    int r = cfind(keys[(size_t)g.nodes[0]].first->id);
+    for (int n : g.nodes) cpar[cfind(keys[(size_t)n].first->id)] = r;
+  }
+  // Natural alignment (a power of two, at most 8). The C backend asserts the
+  // result (_Static_assert) and the LLVM backend checks it (DataLayout), so
+  // an error here is a compile failure, never a misread.
+  auto prefix_end = [&](Sym *c, std::set<int> &moved) {
+    int off = cg_has_classtag(c) ? 8 : 0;
+    for (int i = 0; i < c->has.n; i++) {
+      int w = cg_member_width(c, i);
+      if (w <= 0) continue;
+      int al = w >= 8 ? 8 : (w >= 4 ? 4 : (w >= 2 ? 2 : 1));
+      off = (off + al - 1) / al * al + w;
+    }
+    (void)moved;
+    return off;
+  };
+  std::map<int, int> compK, comp_words, comp_bits, comp_groups;
+  for (auto &kv : csym) {
+    int comp = cfind(kv.first);
+    comp_bits[comp] = std::max(comp_bits[comp], kv.second->has.n);
+  }
+  for (Group &g : groups) comp_groups[cfind(keys[(size_t)g.nodes[0]].first->id)]++;
+  for (auto &kv : csym) {
+    std::set<int> none;
+    int e = (prefix_end(kv.second, none) + 7) / 8 * 8;
+    int comp = cfind(kv.first);
+    compK[comp] = std::max(compK[comp], e);
+    if (cg_unset_words(kv.second)) comp_words[comp] = 1;
+  }
+  for (auto &kv : csym) {
+    Sym *c = kv.second;
+    int comp = cfind(c->id);
+    std::vector<int> mine_by_group(groups.size(), -1);
+    std::set<int> moved;
+    for (size_t gi = 0; gi < groups.size(); gi++)
+      for (int n : groups[gi].nodes)
+        if (keys[(size_t)n].first == c) {
+          mine_by_group[gi] = keys[(size_t)n].second;
+          moved.insert(keys[(size_t)n].second);
+        }
+    std::vector<CGLEntry> plan;
+    std::vector<int> pos((size_t)c->has.n, -1);
+    for (int i = 0; i < c->has.n; i++) {
+      if (moved.count(i)) plan.push_back({CGL_HOLE, i, c->has[i]});
+      else {
+        pos[(size_t)i] = (int)plan.size();
+        plan.push_back({CGL_MEMBER, i, nullptr});
+      }
+    }
+    plan.push_back({CGL_TAIL, -1, nullptr});
+    for (size_t gi = 0; gi < groups.size(); gi++) {
+      if (cfind(keys[(size_t)groups[gi].nodes[0]].first->id) != comp) continue;
+      int mine = mine_by_group[gi];
+      if (mine >= 0) {
+        pos[(size_t)mine] = (int)plan.size();
+        plan.push_back({CGL_MEMBER, mine, nullptr});
+      } else {
+        Sym *rep = keys[(size_t)groups[gi].nodes[0]].first->has[keys[(size_t)groups[gi].nodes[0]].second];
+        plan.push_back({CGL_GPAD, (int)gi, rep});
+      }
+    }
+    cg_layout_K[c] = compK[comp];
+    cg_layout_bitbase[c] = comp_bits[comp];
+    if (comp_words.count(comp)) comp_words[comp] = (comp_bits[comp] + comp_groups[comp] + 1 + 63) / 64;
+    cg_layout_plan[c] = plan;
+    cg_layout_posv[c] = pos;
+  }
+  for (auto &kv : csym)
+    if (comp_words.count(cfind(kv.first))) cg_layout_words.put(kv.second, comp_words[cfind(kv.first)]);
+  if (dbg)
+    for (auto &kv : csym) {
+      Sym *c = kv.second;
+      fprintf(stderr, "LAYOUT shared %d %s (K %d, words %d):", c->id, c->name ? c->name : "?", cg_layout_K[c],
+              cg_layout_shared_words(c));
+      for (CGLEntry &e : cg_layout_plan[c])
+        if (e.kind == CGL_MEMBER) fprintf(stderr, " e%d", e.idx);
+        else if (e.kind == CGL_HOLE) fprintf(stderr, " hole%d", e.idx);
+        else if (e.kind == CGL_TAIL) fprintf(stderr, " |K|");
+        else fprintf(stderr, " pad%d", e.idx);
+      fprintf(stderr, "\n");
+    }
 }
 
 // Do two clones of one class hold differently typed values in some member?
@@ -3530,7 +3919,7 @@ void cg_check_layout_contract() {
     int slot = cg_bc_slot.v[k];
     int at = -1;
     cchar *why = a == b ? nullptr : cg_layout_mismatch(a, b, slot, &at);
-    if (!why && cg_bc_field.v[k] && cg_member_is_float(a, slot) != cg_member_is_float(b, slot)) {
+    if (!why && cg_bc_field.v[k] && !cg_layout_float_agrees(a, b, slot)) {
       why = "the accessed member is a float in one and not the other";
       at = slot;
     }

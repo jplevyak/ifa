@@ -5276,9 +5276,106 @@ static void seed_probe(AVar *av) {
   }
 }
 
+// pyc issues/225 EXPERIMENT (PYC_HOISTCONF, off by default): decline a
+// confluence of user classes sharing a user-defined ancestor.
+static void user_ancestors(Sym *c, Vec<Sym *> &out) {
+  Vec<Sym *> work;
+  work.add(c);
+  for (int i = 0; i < work.n; i++)
+    for (Sym *b : work[i]->specializes)
+      if (b && !b->is_builtin && !work.in(b)) work.add(b);
+  for (int i = 1; i < work.n; i++) out.add(work[i]);
+}
+
+static bool union_shares_user_ancestor(AType *t) {
+  if (!t) return false;
+  Vec<Sym *> classes;
+  for (CreationSet *c : t->sorted) {
+    if (!c || !c->sym) return false;
+    if (c->sym == sym_nil_type) continue;
+    Sym *s = c->sym;
+    if (s->is_builtin || s->type_kind != Type_RECORD || s->fun || s->num_kind) return false;
+    if (!classes.in(s)) classes.add(s);
+  }
+  if (classes.n < 2) return false;
+  Vec<Sym *> common;
+  common.add(classes[0]);
+  user_ancestors(classes[0], common);
+  for (int i = 1; i < classes.n && common.n; i++) {
+    Vec<Sym *> mine;
+    mine.add(classes[i]);
+    user_ancestors(classes[i], mine);
+    Vec<Sym *> keep;
+    for (Sym *a : common) if (mine.in(a)) keep.add(a);
+    common.move(keep);
+  }
+  return common.n > 0;
+}
+
+// pyc issues/225: the demand that a hoisted union cannot meet. A load whose
+// receiver holds several record classes reads a field whose (non-method)
+// type differs by class: no one read of a hoisted receiver can produce each
+// class's own field, and codegen's layout check refuses it ('member width
+// differs'). The receiver's formal must be split by class, so stage 0 does
+// not hoist it. Computed once per pass, on the converged types.
+static Vec<AVar *> correlated_receivers;
+static int correlated_receivers_pass = -1;
+static AVar *receiver_formal(AVar *recv);
+static bool receiver_reads_correlated_field(AVar *av) {
+  if (correlated_receivers_pass != analysis_pass) {
+    correlated_receivers.clear();
+    correlated_receivers_pass = analysis_pass;
+    for (EntrySet *es : fa->ess) {
+      if (!es || !es->fun) continue;
+      for (PNode *pn : es->fun->fa_all_PNodes) {
+        if (!pn || !pn->prim || pn->prim->index != P_prim_period || pn->rvals.n < 4) continue;
+        AVar *obj = make_AVar(pn->rvals[1], es);
+        AVar *selector = make_AVar(pn->rvals[3], es);
+        if (!obj->out || obj->out->n < 2 || !selector->out) continue;
+        bool correlated = false;
+        for (CreationSet *sel : selector->out->sorted) {
+          if (!sel || !sel->sym) continue;
+          cchar *symbol = sel->sym->name;
+          if (!symbol) symbol = sel->sym->constant;
+          if (!symbol) symbol = sel->sym->imm.v_string;
+          if (!symbol) continue;
+          AType *first = nullptr;
+          bool have_first = false;
+          for (CreationSet *ocs : obj->out->sorted) {
+            if (!ocs || !ocs->sym || ocs->sym == sym_nil_type || ocs->sym->is_meta_type) continue;
+            AVar *iv = ocs->var_map.get(symbol);
+            AType *t = iv && iv->out ? type_diff(iv->out, fa->type_world.function_type) : nullptr;
+            if (t && !t->n) t = nullptr;
+            if (!iv) continue;  // a method found by dispatch, not a field
+            if (!have_first) { first = t; have_first = true; }
+            else if (t != first) { correlated = true; break; }
+          }
+          if (correlated) break;
+        }
+        if (correlated) correlated_receivers.set_add(receiver_formal(obj));
+      }
+    }
+  }
+  return correlated_receivers.set_in(av) != nullptr;
+}
+
+static int hoist_confluences() {
+  static int on = -1;
+  if (on < 0) { cchar *e = getenv("PYC_HOISTCONF"); on = e ? atoi(e) : 0; }
+  return on;
+}
+
 static void collect_type_confluence(AVar *av, Vec<AVar *> &confluences) {
   dbg_dump_av(av);
   seed_probe(av);
+  if (hoist_confluences() && av->contour_is_entry_set && av->in && union_shares_user_ancestor(av->in->type) &&
+      !receiver_reads_correlated_field(av)) {
+    if (getenv("IFA_DBG_HOIST"))
+      fprintf(stderr, "[hoist] p=%d av=%d %s in %s\n", analysis_pass, av->id,
+              av->var && av->var->sym && av->var->sym->name ? av->var->sym->name : "(anon)",
+              ((EntrySet *)av->contour)->fun->sym->name ? ((EntrySet *)av->contour)->fun->sym->name : "?");
+    return;
+  }
   const bool keep_consts = av->var->sym->clone_for_constants || es_wants_constants_at(av);
   for (AVar *x : av->backward) if (x) {
     if (!x->out->type->n) continue;
@@ -8372,6 +8469,19 @@ static void esblock_note_merge(EntrySet *gone, EntrySet *kept) {
                 kept->id, gone->id, kept->id);
     }
   }
+}
+
+static AVar *receiver_formal(AVar *recv) {
+  Vec<AVar *> s2, w2;
+  s2.set_add(recv);
+  w2.add(recv);
+  for (int j = 0; j < w2.n && j < 200; j++) {
+    AVar *r = w2.v[j];
+    if (r->var && r->var->is_formal) return r;
+    for (AVar *b : r->backward)
+      if (b && b->contour == recv->contour && s2.set_add(b)) w2.add(b);
+  }
+  return recv;
 }
 
 // The contour whose sharing hides the partition: hold its formals terminal
@@ -11537,11 +11647,34 @@ static void collect_violation_imprecisions(Vec<ATypeViolation *> &violations, Ve
       Vec<AVar *> seen, work;
       seen.set_add(v->av);
       work.add(v->av);
+      // The write backtrack is for a union of CLASSES (an object of one
+      // class carrying another's record). A union of numbers is not one
+      // (softrender's int/float residue, ifa/156): splitting its writers
+      // by class removes the numeric coercion it is permitted.
+      int nrec = 0;
+      if (v->av->out && v->av->out->type)
+        for (CreationSet *c : v->av->out->type->sorted)
+          if (c && c->sym && c->sym->type_kind == Type_RECORD && !c->sym->num_kind) ++nrec;
+      bool records_union = nrec >= 2;
       for (int i = 0; i < work.n && i < 2000; i++) {
         AVar *a = work.v[i];
+        if (getenv("IFA_DBG_LOADBT"))
+          fprintf(stderr, "  [loadbt-walk] p=%d av=%d var=%s es=%d prim=%d container=%d(n=%d) back=%d\n", analysis_pass,
+                  a->id, a->var && a->var->sym && a->var->sym->name ? a->var->sym->name : "-",
+                  a->contour_is_entry_set ? ((EntrySet *)a->contour)->id : -1,
+                  a->var && a->var->def && a->var->def->prim ? a->var->def->prim->index : -1,
+                  a->container ? a->container->id : -1, a->container && a->container->out ? a->container->out->n : -1,
+                  a->backward.n);
+        // pyc issues/225: or the WRITE that put a union of classes into a field. A
+        // load whose receiver is already one class can still read a union,
+        // when one writer contour (`Task.__init__`'s `self.handle = r`) is
+        // shared by several classes and stores each one's own record into
+        // all of them. The store's value temporary (a tval, which has no
+        // defining node) has the written object as its container, so the
+        // same step splits the writer by the class of the object it writes.
         if (a != v->av && a->container && a->container->contour_is_entry_set && a->container->out &&
-            a->container->out->n > 1 && a->var && a->var->def && a->var->def->prim &&
-            a->var->def->prim->index == P_prim_period) {
+            a->container->out->n > 1 && a->var &&
+            ((!a->var->def && records_union) || (a->var->def && a->var->def->prim && a->var->def->prim->index == P_prim_period))) {
           // The load's receiver is the in-body (SSU-renamed) `self`; the
           // type splitter acts on the FORMAL it flows from, in the same
           // contour.
@@ -11561,6 +11694,35 @@ static void collect_violation_imprecisions(Vec<ATypeViolation *> &violations, Ve
           if (getenv("IFA_DBG_VIOL"))
             fprintf(stderr, "[viol-loadbt] av=%d -> receiver av=%d of load av=%d in es=%d\n", v->av->id,
                     a->container->id, a->id, ((EntrySet *)a->contour)->id);
+          break;
+        }
+        // pyc issues/225: or a FORMAL that holds the union: one contour shared
+        // by callers that each bring one class (enum's `__pyc_enum_add__(cls,
+        // m)`, for every enum class) returns the union to all of them. That
+        // contour is the confluence; split it by this formal.
+        // Only where the union FORMS: if one caller already brings all of it,
+        // the merge is upstream of that caller and the walk goes on.
+        auto forms_union = [&](AVar *f) {
+          Vec<CreationSet *> want;
+          for (CreationSet *c : f->out->sorted)
+            if (c && v->av->out->type->sorted.in(c)) want.add(c);
+          if (want.n < 2) return false;
+          int sources = 0;
+          for (AVar *b : f->backward) {
+            if (!b || !b->out) continue;
+            bool all = true, some = false;
+            for (CreationSet *c : want) { if (b->out->in(c)) some = true; else all = false; }
+            if (all) return false;
+            if (some) sources++;
+          }
+          return sources > 1;
+        };
+        if (a != v->av && a->var && a->var->is_formal && a->contour_is_entry_set && a->out && a->out->n > 1 &&
+            v->av->out && v->av->out->type && forms_union(a)) {
+          imprecisions.set_add(a);
+          if (getenv("IFA_DBG_VIOL"))
+            fprintf(stderr, "[viol-formalbt] av=%d -> formal av=%d in es=%d\n", v->av->id, a->id,
+                    ((EntrySet *)a->contour)->id);
           break;
         }
         // Follow every writer that CONTRIBUTES to the offending union, not

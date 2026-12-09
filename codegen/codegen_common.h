@@ -199,6 +199,20 @@ cchar *cg_member_ctype(Sym *s, int i);
 // Why reading `b` through `a`'s layout at `slot` is unsound (nullptr if
 // sound); `*at` is the first disagreeing member.
 cchar *cg_layout_mismatch(Sym *a, Sym *b, int slot, int *at);
+// pyc issues/225: the shared-offset layout plan (codegen_common.cc). Both
+// backends emit a record's members in this order: entry k is has-index
+// cg_layout_entry(s, k, &pad), or -1 for a pad of `pad`'s type.
+void cg_plan_shared_layout(FA *fa);
+int cg_layout_n(Sym *s);
+int cg_layout_entry(Sym *s, int k, Sym **pad);
+int cg_layout_pos(Sym *s, int i);
+bool cg_layout_float_agrees(Sym *a, Sym *b, int slot);
+// cg_layout_entry returns -2 for the TAIL: the prefix region ends there, at
+// cg_layout_tail_bytes(s) from the start. Field i's issues/219 bit.
+bool cg_layout_words_first(Sym *t);
+bool cg_layout_planned(Sym *s);
+int cg_layout_tail_bytes(Sym *s);
+int cg_unset_bit(Sym *t, int i);
 
 // ifa/issues/124: `--refuse-imprecise`. Declared here, not in cg.cc, so
 // the LLVM backend can run the same check -- it shares the cg
