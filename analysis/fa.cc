@@ -1770,7 +1770,16 @@ static EntrySet *class_home(Fun *f, MPosition *p, CreationSet *c, AEdge *e, Map<
 
 // Bind `e` to its classes' contours, when its function carries a class
 // partition and the edge's argument there has types yet.
-static bool route_by_class(AEdge *e, Vec<AEdge *> &edges) {
+//
+// `split` is the contour a stage is splitting this edge out of (by some
+// other position). An edge bringing one class there is left to the split:
+// its products copy `split`'s filters, the class filter included, so the
+// edge keeps its class while the split takes effect. Routing it here
+// instead returned it to its class's contour -- usually `split` itself --
+// and the split never landed: stage 0 retried every pass and the edges
+// multiplied to the pass limit (logging's callHandlers, split by `record`).
+// Only an edge bringing several classes still needs the fan-out.
+static bool route_by_class(AEdge *e, Vec<AEdge *> &edges, EntrySet *split = nullptr) {
   Vec<MPosition *> *ps = class_partition_demand.get(e->match->fun);
   if (!ps) return false;
   for (MPosition *p : *ps) {
@@ -1779,6 +1788,16 @@ static bool route_by_class(AEdge *e, Vec<AEdge *> &edges) {
     AType *t = a->out->type;
     if (AType *ff = e->match->formal_filters.get(p)) t = type_intersection(t, ff);
     if (!t->sorted.n) continue;
+    if (split) {
+      Sym *only = nullptr;
+      bool several = false;
+      for (CreationSet *c : t->sorted)
+        if (c && c->sym) {
+          if (!only) only = c->sym;
+          else if (c->sym != only) { several = true; break; }
+        }
+      if (!several) continue;
+    }
     Vec<EntrySet *> targets;
     for (CreationSet *c : t->sorted)
       if (c && c->sym) {
@@ -1894,12 +1913,45 @@ static int route_new_classes() {
   return n;
 }
 
+// Every type `e` brings at a filtered position of `es` passes that filter.
+static bool edge_fits_filters(AEdge *e, EntrySet *es) {
+  if (!es->filters.n) return false;
+  form_MPositionAType(x, es->filters) {
+    if (!x->key || !x->value) continue;
+    AVar *a = e->args.get(x->key);
+    if (!a || !a->out) return false;
+    AType *t = a->out->type;
+    if (AType *ff = e->match->formal_filters.get(x->key)) t = type_intersection(t, ff);
+    if (type_diff(t, x->value) != fa->type_world.bottom_type) return false;
+  }
+  return true;
+}
+
 static void make_entry_set(AEdge *e, Vec<AEdge *> &edges, EntrySet *split = nullptr, EntrySet *preference = 0) {
   if (e->to) {
     edges.add(e);
     return;
   }
-  if (route_by_class(e, edges)) return;
+  if (route_by_class(e, edges, split)) return;
+  // pyc issues/225: an edge a split is rebinding joins a sibling at its own
+  // call (same caller contour, node and match) whose contour already has
+  // exactly its types. Copies a class fan-out made become such duplicates
+  // once the argument narrows to one class; minting each its own product
+  // gave one call several identical contours, which no dispatch can tell
+  // apart (enum_init_methods: four `append` contours for one site).
+  if (split) {
+    Vec<AEdge *> *m = e->from ? e->from->out_edge_map.get(e->pnode) : nullptr;
+    EntrySet *same = nullptr;
+    if (m)
+      for (AEdge *g : *m)
+        if (g && g != e && g->match == e->match && g->to && g->to != split && edge_fits_filters(e, g->to) &&
+            (!same || g->to->id < same->id))
+          same = g->to;
+    if (same) {
+      set_or_copy_AEdge(e, same, edges);
+      return;
+    }
+  }
   // `split` is the ES this edge is being detached from (apply_entry_
   // set_split); routes that would re-bind straight back into it are
   // vetoed -- see check_split's `avoid` comment.
@@ -10589,9 +10641,9 @@ static const int kStoreWalkStates = 200000;
       // one container. Partition that formal by class; each class's
       // creation point is then its own and route 4 can tell them apart.
       // Only under the hoist, which is what kept that union merged: without
-      // it stage 0 splits these formals itself, and a class partition there
-      // fights stage 0's split by another argument (logging's callHandlers:
-      // class routing returns every edge stage 0 moves, to the pass limit).
+      // it stage 0 splits these formals itself, so the partition is redundant
+      // there, and costly: ast_bridge, whose ~40 AST classes share
+      // `__new__`, converges but goes from 47 s to over 900 s.
       // A closure is not such a container: a bound method carrying a
       // hoisted `self` is the polymorphism the hoist keeps, and its calls
       // dispatch on that union.
@@ -10599,7 +10651,13 @@ static const int kStoreWalkStates = 200000;
           defs.v[0]->contour != GLOBAL_CONTOUR) {
         EntrySet *ces = (EntrySet *)defs.v[0]->contour;
         bool parted = false;
-        for (MPosition *p : ces->fun->positional_arg_positions) {
+        // The receiver only (`self`, or `cls` for `__new__`): the instance
+        // the contour works for is what decides whose container this is.
+        // Other formals holding related classes (an AST node's children)
+        // are values stored, not the owner.
+        Vec<MPosition *> &pp = ces->fun->positional_arg_positions;
+        for (int pi = 1; pi < pp.n && pi < 2; pi++) {
+          MPosition *p = pp[pi];
           AVar *f = ces->args.get(p);
           if (!f || !f->out || !union_shares_user_ancestor(f->out)) continue;
           if (class_partition_at(ces->fun, p)) continue;
