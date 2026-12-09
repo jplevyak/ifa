@@ -5400,6 +5400,11 @@ static bool union_shares_user_ancestor(AType *t) {
     if (c->sym == sym_nil_type) continue;
     Sym *s = c->sym;
     if (s->is_builtin || s->type_kind != Type_RECORD || s->fun || s->num_kind) return false;
+    // A hoisted union is dispatched by class tag at run time; a class
+    // without one (a tuple specializer: typing.NamedTuple's `Point`) leaves
+    // its methods indistinguishable, which codegen refuses. Same test as
+    // codegen's dispatch (repr.h), not a restatement of it.
+    if (!cg_has_classtag(s)) return false;
     if (!classes.in(s)) classes.add(s);
   }
   if (classes.n < 2) return false;
