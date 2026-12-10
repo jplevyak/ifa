@@ -1,7 +1,7 @@
 # 213 — slot elision: a truth test on `{None, Base, Sub}` breaks the layout contract
 
 **Status:** closed 2026-12-08 by pyc
-[issues/225](../../../issues/225-a-visitor-over-a-heterogeneous-tree.md)'s
+[issues/225](../../../issues/closed/225-a-visitor-over-a-heterogeneous-tree.md)'s
 shared-offset layout (see "Resolution" at the end). Filed 2026-11-19, found porting `logging`
 ([issues/197](../../../issues/197-logging.md)), whose logger chain is exactly
 this shape. Present on the pushed HEAD `ce537989`. A refusal at codegen, not
