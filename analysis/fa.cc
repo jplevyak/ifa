@@ -1682,6 +1682,8 @@ static bool es_preserves_filters(EntrySet *from, EntrySet *to) {
 // wave split again; the stall guard stopped it first. The demand alone
 // decides WHETHER; the class only names WHICH part.
 static Map<Fun *, Vec<MPosition *> *> class_partition_demand;
+// The functions the analysis has reached so far (the stall guard's baseline).
+static Vec<Fun *> stall_reached_funs;
 
 static bool class_partition_at(Fun *f, MPosition *p) {
   Vec<MPosition *> *ps = class_partition_demand.get(f);
@@ -13557,6 +13559,28 @@ static void probe_invalidation_closure() {
     bool grew = fa->ess.n != fa->prev_ess_n || fa->css.n != fa->prev_css_n;
     fa->prev_ess_n = fa->ess.n;
     fa->prev_css_n = fa->css.n;
+    // pyc issues/225: a violation count is a measure over the code the
+    // analysis has reached, so it compares only across passes over the same
+    // code. A split that makes a function reachable for the FIRST time
+    // brings that function's violations with it: the next wave, not a
+    // regression. ast's visitor reaches 66 new functions at pass 11 (726 ->
+    // 809, violations 3 -> 1054) and 2 more at pass 39. Measured from the
+    // pass-7 best of 3, every later pass was "non-improving" and the guard
+    // stopped at pass 51 with 31 violations; the run converges to 0 at pass
+    // 59. So the baseline restarts when the reached set gains a function.
+    // Bounded: each restart needs a function never reached before.
+    {
+      int fresh = 0;
+      for (EntrySet *e : fa->ess)
+        if (e && e->fun && stall_reached_funs.set_add(e->fun)) fresh++;
+      if (fresh && analysis_pass > 0) {
+        fa->best_violations = INT_MAX;
+        fa->stall_passes = 0;
+        fa->nonimprove_passes = 0;
+        log(LOG_SPLITTING, "STALL GUARD baseline restarted at pass %d: %d functions reached for the first time\n",
+            analysis_pass, fresh);
+      }
+    }
     if (v > 0) {
       fa->zero_viol_stall_passes = 0;
       if (v < fa->best_violations) {
@@ -15516,6 +15540,7 @@ int FA::analyze(Fun *top) {
   if (cchar *sl = getenv("IFA_STALL_LIMIT")) stall_limit = atoi(sl);
   if (cchar *nl = getenv("IFA_NONIMPROVE_LIMIT")) nonimprove_limit = atoi(nl);
   class_partition_demand.clear();  // pyc issues/225: decisions of this analysis only
+  stall_reached_funs.clear();      // pyc issues/225: the stall guard's reached set
   // Probe: cap the outer loop lower, to inspect a run that never ends.
   if (cchar *pl = getenv("IFA_PASS_LIMIT")) pass_limit = atoi(pl);
   if (!global_es) {

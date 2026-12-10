@@ -456,6 +456,10 @@ A dup-aware stall guard (`stall_limit`, `nonimprove_limit`,
 `zero_viol_stall_passes`) and hard cap (`IFA_PASS_LIMIT = 100` in `fa.h`)
 bound pathological inputs. When tripped, `FA::pass_limit_hit` is set and
 remaining violations are reported.
+The guard's baseline (`best_violations` and both counters) restarts when
+a pass reaches a function for the first time: a violation count compares
+only across passes over the same code. Each restart needs a function never
+reached before, so the number of restarts is bounded (pyc issues/225).
 
 ### Splitting bookkeeping
 `record_backedges` propagates `pending_es_backedge_map` so a child ES
