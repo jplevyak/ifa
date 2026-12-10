@@ -9,6 +9,7 @@
 #include "builtin.h"
 #include "fa.h"
 #include "fun.h"
+#include "repr.h"
 #include "if1.h"
 #include "ifa.h"
 #include "ifadefs.h"
@@ -1112,38 +1113,20 @@ static void determine_layouts() {
       });
     for (AVar *iv : ordered) {
       unsigned int size = 0, alignment = 0;
-      // issues/118 (PYC_WIDEN_UNION_FIELD, default OFF -- MEASURED
-      // INSUFFICIENT, kept to record where the wall actually is).
-      //
-      // The theory: a slot mixing a NARROW INTEGER with a pointer-sized
-      // member ought to be representable, since an integer and a pointer
-      // round-trip bit-for-bit -- which is exactly how {None, int64}
-      // already works (see float_ct's note in codegen/cg.cc). {None,
-      // bool} refuses only on WIDTH, so widening the slot to its largest
-      // member should make it work the same way.
-      //
-      // It does get past THIS check. It does not compile: chess then
-      // produces 18 C errors -- `sizeof` applied to an incomplete `void`,
-      // illegal indirection, and casts from pointer to smaller type --
-      // because the C member's declared TYPE is chosen elsewhere and
-      // comes out `void` for such a union. Widening the FA-side layout
-      // is therefore necessary but nowhere near sufficient; the real
-      // work is teaching codegen to pick a common pointer-width integer
-      // representation for the slot and coerce at every access.
-      // A FLOAT member stays a genuine representation failure either way.
-      static int widen = -1;
-      if (widen < 0) widen = getenv("PYC_WIDEN_UNION_FIELD") ? atoi(getenv("PYC_WIDEN_UNION_FIELD")) : 0;
-      bool any_float = false;
-      if (widen)
-        for (CreationSet *x : *iv->out->type) if (x && x->sym) {
-          Sym *t = x->sym->is_constant && x->sym->type ? x->sym->type : x->sym;
-          if (t->num_kind == IF1_NUM_KIND_FLOAT) any_float = true;
-        }
+      // issues/048: `{None, S}` for a numeric S is S and a None flag, one
+      // member laid out as a struct of the two (repr.h, CGRepr::NIL_SCALAR).
+      if (atype_repr(iv->out->type).nil_scalar()) {
+        for (CreationSet *x : *iv->out->type)
+          if (x && x->sym && !repr_is_unit(x->sym) && !repr_is_unit(x->sym->type)) {
+            alignment = x->sym->alignment;
+            size = 2 * x->sym->size;
+          }
+        if (alignment) offset = (offset + alignment - 1) & ~(alignment - 1);
+        iv->ivar_offset = offset;
+        offset += size;
+        continue;
+      }
       for (CreationSet *x : *iv->out->type) if (x) {
-        if (widen && !any_float && size && x->sym->size != size) {
-          if (x->sym->size > size) { size = x->sym->size; alignment = x->sym->alignment; }
-          continue;  // keep the widest member; skip the refusal below
-        }
         if (size && x->sym->size != size) {
           fprintf(stderr, "mismatched field members:");
           for (CreationSet *y : *iv->out->type) if (y)
@@ -1532,6 +1515,50 @@ static int compute_member_types(Vec<CreationSet *> *eqcss) {
       for (CreationSet *x : *av->out->type) if (x) t.set_add(to_concrete_type(x->type ? x->type : x->sym));
     }
     if (!(ss->type = concrete_type_set_to_type(t))) return -1;
+  }
+  // issues/048: a list literal or a tuple is laid out position by position,
+  // and a run-time index reads it as an array of its element. A `{None, S}`
+  // element is wider than either member, so every position takes the
+  // element's type: `[f(), None, 0]` stored a 16-byte, an 8-byte and an
+  // 8-byte field, read back at a 16-byte stride.
+  if (orig_sym->element && sym->has.n > 1) {
+    Sym *scalar = nullptr, *opt = nullptr;
+    bool nil = false, other = false;
+    for (Sym *m : sym->has) {
+      Sym *t = m ? m->type : nullptr;
+      if (!t) continue;
+      if (Sym *sc = cg_nil_scalar(t)) {
+        opt = t;
+        nil = true;
+        if (scalar && scalar != sc) other = true;
+        scalar = sc;
+      } else if (t == sym_nil_type)
+        nil = true;
+      else if (t->num_kind) {
+        if (scalar && scalar != t) other = true;
+        scalar = t;
+      } else
+        other = true;
+    }
+    // A tuple widens only when a position already IS {None, S}. One whose
+    // None and S positions are separate is two 8-byte fields that agree in
+    // width with the other tuples it is unioned with (`yield None, n` beside
+    // `yield (m, m + 1), n + m`), and a run-time index into it is refused
+    // (cg_record_stride_read_refusal) rather than widened.
+    bool tuple = is_tuple_instance_cs(canonical_cs(eqcss));
+    if (nil && scalar && !other && (!tuple || opt)) {
+      if (!opt) {
+        opt = new_sum_type();
+        opt->has.add(sym_nil_type);
+        opt->has.add(scalar);
+        qsort(opt->has.v, opt->has.n, sizeof(opt->has[0]), compar_syms);
+        if (!(opt = if1->callback->make_LUB_type(opt))) return -1;
+        opt = intern_sum(opt);
+        sum_audit_register(opt, "list_literal");
+      }
+      for (Sym *m : sym->has)
+        if (m) m->type = opt;
+    }
   }
   if (getenv("IFA_DBG_MEMBERTYPES")) {
     fprintf(stderr, "MEMBERTYPES sym=%s#%d orig=%s n=%d has.n=%d eqcss=%d cs:", sym->name ? sym->name : "?",

@@ -54,6 +54,26 @@ contour counts included (`sweeps/check__default__eb635d2a.tsv` vs
 with no program refused by the LLVM layout check
 (`compile__PYC_LLVM_1__eb635d2a.tsv` vs `…+4653f5e1.tsv`).
 
+## 3. A global rebound to a tuple of another arity cannot be unpacked (refusal)
+
+Found 2026-12-10 (issues/048's test), independent of `None`:
+
+```python
+t = (1, 2, "s")
+print(t[1])
+ts = [(len(sys.argv), "a", 3, "m"), (2, "b", 4, "n")]
+for t in ts:
+    k, f, ln, m = t         # CPython: 1 a 3 m / 2 b 4 n
+```
+
+```
+ar.py:6:84: error: illegal primitive argument type 'key' illegal: int64
+```
+
+The module-level `t` holds a 3-tuple and the 4-tuples, so the unpack's
+index reads go through a receiver of mixed arity. In a function, or with a
+different loop variable, it compiles. Not yet traced.
+
 ## Verification
 
 A fixture for each; `make test` green on both backends; corpus `check`

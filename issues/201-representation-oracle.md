@@ -35,7 +35,7 @@ AType and nothing else:
 - width and pointer-ness;
 - tagged or untagged;
 - nil-able as a null (`{None, T*}`) or not (`{None, int}`), and the
-  sentinel encodings [118](118-union-field-representation-and-polymorphic-field-offset.md)
+  sentinel encodings [118](closed/118-union-field-representation-and-polymorphic-field-offset.md)
   asks for (`{None, bool}`);
 - fixed arity or header-bearing (closed/054's flag);
 - discriminability of a candidate set over the representation routes

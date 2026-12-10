@@ -215,6 +215,15 @@ static llvm::GlobalVariable *get_classtag_global(Sym *cls) {
                             c ? get_class_object_global(c) : nullptr);
 }
 
+// issues/048: the `{S, i8}` struct of a `{None, S}` value, one per S.
+static Vec<llvm::Type *> g_nil_scalar_types;
+static llvm::Type *nil_scalar_llvm_type(llvm::Type *sc) {
+  llvm::Type *t = llvm::StructType::get(*TheContext, {sc, llvm::Type::getInt8Ty(*TheContext)});
+  g_nil_scalar_types.set_add(t);
+  return t;
+}
+static bool is_nil_scalar_llvm_type(llvm::Type *t) { return t && t->isStructTy() && g_nil_scalar_types.set_in(t); }
+
 llvm::Type *sym_to_llvm_type(Sym *s) {
   if (!s) return llvm::Type::getVoidTy(*TheContext);
   if (llvm::Type *cached = g_sym_to_type.get(s)) return cached;
@@ -255,6 +264,10 @@ llvm::Type *sym_to_llvm_type(Sym *s) {
   // pointer under -b and an int64 in C, and `-x` in the builtin abs()
   // refused it ("op 27 unsupported for operand type _CG_int64",
   // shedskin_examples/pisang).
+  // issues/048: `{None, S}` for a numeric S is S and a None flag, as the C
+  // backend's _CG_opt<S> -- the same layout, `{S, i8}`.
+  if (!t)
+    if (Sym *sc = cg_nil_scalar(s)) t = nil_scalar_llvm_type(sym_to_llvm_type(sc));
   if (!t && s->type_kind == Type_SUM && s->has.n == 2) {
     Sym *other = s->has[0] == sym_nil_type ? s->has[1] : s->has[1] == sym_nil_type ? s->has[0] : nullptr;
     if (other && other != s) t = sym_to_llvm_type(other);
@@ -418,10 +431,39 @@ static llvm::Value *int_width_cast(llvm::Value *v, llvm::Type *want) {
 // the same set of conversions. ifa/200 A5: without the int<->float arms a
 // `{int, float}` MOVE stored an i64's bits into a double slot, so `1`
 // read back as 5e-324 where the C backend prints 1.0.
+static llvm::Value *slot_store_cast(llvm::Value *v, llvm::Type *want);
+
+// issues/048: a value crossing into or out of a `{None, S}` struct. Into it:
+// a scalar is `{S, 0}`; a pointer can only be None, `{0, 1}`. Out of it to a
+// scalar: the value field, which the analysis reads only where the value is
+// not None (a dispatch's scalar arm, an `is None` arm). Null when neither
+// side is such a struct, or for a conversion that has no meaning (to a
+// pointer: a None arm passes null itself), so the caller's own rules apply.
+static llvm::Value *nil_scalar_adapt(llvm::Value *v, llvm::Type *want) {
+  if (!v || !want) return nullptr;
+  llvm::Type *have = v->getType();
+  if (have == want) return nullptr;
+  if (is_nil_scalar_llvm_type(want)) {
+    llvm::StructType *st = llvm::cast<llvm::StructType>(want);
+    llvm::Type *sc = st->getElementType(0), *i8 = st->getElementType(1);
+    if (have->isPointerTy())
+      return llvm::ConstantStruct::get(st, {llvm::Constant::getNullValue(sc), llvm::ConstantInt::get(i8, 1)});
+    if (have->isIntegerTy() || have->isFloatingPointTy()) {
+      llvm::Value *r = Builder->CreateInsertValue(llvm::UndefValue::get(st), slot_store_cast(v, sc), 0);
+      return Builder->CreateInsertValue(r, llvm::ConstantInt::get(i8, 0), 1);
+    }
+    return nullptr;
+  }
+  if (is_nil_scalar_llvm_type(have) && (want->isIntegerTy() || want->isFloatingPointTy()))
+    return slot_store_cast(Builder->CreateExtractValue(v, 0), want);
+  return nullptr;
+}
+
 static llvm::Value *slot_store_cast(llvm::Value *v, llvm::Type *want) {
   if (!v || !want) return v;
   llvm::Type *have = v->getType();
   if (have == want) return v;
+  if (llvm::Value *a = nil_scalar_adapt(v, want)) return a;
   if (have->isPointerTy() && want->isPointerTy()) return v;  // opaque pointers
   if (have->isIntegerTy() && want->isIntegerTy()) return int_width_cast(v, want);
   if (have->isIntegerTy() && want->isFloatingPointTy())
@@ -683,13 +725,24 @@ llvm::Value *value_for_var(EmitCtx &ctx, Var *v) {
   if (Sym *k = get_constant(v))
     if (k->is_meta_type)
       if (Sym *c = cg_class_value_of(k)) return get_class_object_global(c);
+  // The None value itself is a constant, whatever its Var's slot: the C
+  // backend names it `nullptr` before anything else. A Var whose sym is
+  // None can be typed by the union it reaches ({None, int}, issues/048), and
+  // loading it from its zero-initialised global read the int 0.
+  if (v->sym == sym_nil) {
+    llvm::Type *t = llvm::PointerType::getUnqual(*TheContext);
+    return llvm::ConstantPointerNull::get(llvm::cast<llvm::PointerType>(t));
+  }
   // Phi-target Var: load from its alloca slot every time
   // (each read sees the current store, which lets loops
   // re-read updated state).
   if (llvm::AllocaInst *slot = ctx.alloca_map.get(v)) {
     cchar *name = cg_get_string(v);
-    return Builder->CreateLoad(
-        slot->getAllocatedType(), slot, name ? name : "");
+    llvm::Value *ld = Builder->CreateLoad(slot->getAllocatedType(), slot, name ? name : "");
+    // issues/048: a narrowed copy typed S sharing a `{None, S}` slot.
+    if (is_nil_scalar_llvm_type(ld->getType()) && v->type && !cg_nil_scalar(v))
+      if (llvm::Value *a = nil_scalar_adapt(ld, sym_to_llvm_type(v->type))) return a;
+    return ld;
   }
   // Global Var: ALWAYS load from the module-level
   // GlobalVariable.  Checking var_map first would return a
@@ -796,6 +849,10 @@ llvm::Value *value_for_var(EmitCtx &ctx, Var *v) {
 
 void put_result(EmitCtx &ctx, Var *v, llvm::Value *value) {
   if (!v || !value) return;
+  // issues/048: an SSA binding that crosses the `{None, S}` representation
+  // converts, as the C backend's assignment does through _CG_opt.
+  if (v->type && (cg_nil_scalar(v) || is_nil_scalar_llvm_type(value->getType())))
+    if (llvm::Value *a = nil_scalar_adapt(value, sym_to_llvm_type(v->type))) value = a;
   if (v == ctx.watch_result) ctx.watch_result_put = true;
   llvm::AllocaInst *slot = ctx.alloca_map.get(v);
   if (slot) {
@@ -1235,6 +1292,7 @@ bool emit_send_setter(EmitCtx &ctx, PNode *pn) {
     llvm::Value *gep =
         Builder->CreateStructGEP(obj_struct, obj, slot_idx);
     llvm::Type *field_ty = obj_struct->getElementType(slot_idx);
+    if (llvm::Value *a = nil_scalar_adapt(val, field_ty)) val = a;  // issues/048
     if (val->getType() != field_ty) {
       if (val->getType()->isIntegerTy() && field_ty->isPointerTy()) {
         val = Builder->CreateIntToPtr(val, field_ty);
@@ -2208,6 +2266,7 @@ bool emit_send_index_load(EmitCtx &ctx, PNode *pn) {
 
   // List (not vector, not RECORD): GEP through _CG_list_ptr(obj)
   if (t && !t->is_vector && t->type_kind != Type_RECORD) {
+    if (cchar *why = cg_record_stride_read_refusal(t, dst_v->type)) codegen_fail(pn, "%s", why);
     llvm::BasicBlock *oob_bb = nullptr, *join = nullptr;
     bool checked = emit_list_bounds_guard(ctx, pn, obj, idx, &oob_bb, &join);
     llvm::Value *data = load_list_data_ptr(obj);
@@ -2305,6 +2364,7 @@ static llvm::Value *record_field_gep(Sym *t, llvm::Value *obj, llvm::Value *idx,
 static llvm::Value *coerce_slot_value(llvm::Value *v, llvm::Type *to) {
   llvm::Type *from = v->getType();
   if (from == to) return v;
+  if (llvm::Value *a = nil_scalar_adapt(v, to)) return a;  // issues/048
   if (from->isIntegerTy() && to->isIntegerTy()) {
     if (from->isIntegerTy(1)) return Builder->CreateZExt(v, to);
     if (to->isIntegerTy(1)) return Builder->CreateICmpNE(v, llvm::ConstantInt::get(from, 0));
@@ -2500,6 +2560,55 @@ static bool emit_send_is(EmitCtx &ctx, PNode *pn) {
   if (!dst_var || !lhs_var || !rhs_var) return false;
   llvm::Value *lhs = value_for_var(ctx, lhs_var);
   if (!lhs) return false;
+  // issues/048: a `{None, S}` operand is None by its flag.
+  if (is_nil_scalar_llvm_type(lhs->getType()) || cg_nil_scalar(rhs_var)) {
+    auto none_flag = [&](llvm::Value *v) -> llvm::Value * {
+      return Builder->CreateICmpNE(Builder->CreateExtractValue(v, 1), Builder->getInt8(0), "isnone");
+    };
+    llvm::Value *res = nullptr;
+    bool rhs_nil = rhs_var->sym && (rhs_var->sym == sym_nil_type || rhs_var->sym->meta_type == sym_nil_type ||
+                                     rhs_var->sym == sym_nil || rhs_var->type == sym_nil_type);
+    if (pn->prim->index == P_prim_isinstance) {
+      if (!is_nil_scalar_llvm_type(lhs->getType())) return false;
+      if (rhs_nil)
+        res = none_flag(lhs);
+      else {
+        bool nil_test = false, guard_null = false;
+        Vec<Sym *> concrete;
+        int decided = cg_isinstance_plan(pn, nil_test, guard_null, concrete);
+        if (decided >= 0)
+          res = decided ? Builder->getTrue() : Builder->getFalse();
+        else if (nil_test)
+          res = Builder->CreateNot(none_flag(lhs));
+        else
+          codegen_fail(pn, "isinstance on a {None, scalar} value has no plan (issues/048)");
+      }
+    } else {
+      // Identity on a scalar is equality: the flags agree, then the values.
+      llvm::Value *rhs = rhs_nil ? nullptr : value_for_var(ctx, rhs_var);
+      if (!rhs_nil && !rhs) return false;
+      auto parts = [&](llvm::Value *v, bool nil, llvm::Value *&flag, llvm::Value *&val) {
+        if (nil) { flag = Builder->getTrue(); val = nullptr; }
+        else if (is_nil_scalar_llvm_type(v->getType())) { flag = none_flag(v); val = Builder->CreateExtractValue(v, 0); }
+        else { flag = Builder->getFalse(); val = v; }
+      };
+      llvm::Value *fa, *va, *fb, *vb;
+      bool lhs_nil = lhs_var->sym == sym_nil || lhs_var->type == sym_nil_type;
+      parts(lhs, lhs_nil, fa, va);
+      parts(rhs, rhs_nil, fb, vb);
+      llvm::Value *same = Builder->CreateICmpEQ(fa, fb);
+      llvm::Value *eqv = Builder->getFalse();
+      if (va && vb) {
+        if (va->getType() != vb->getType()) vb = slot_store_cast(vb, va->getType());
+        eqv = va->getType()->isFloatingPointTy() ? Builder->CreateFCmpOEQ(va, vb) : Builder->CreateICmpEQ(va, vb);
+      }
+      res = Builder->CreateAnd(same, Builder->CreateOr(fa, eqv), "is");
+    }
+    llvm::Type *dst_ty = sym_to_llvm_type(dst_var->type);
+    if (dst_ty && res->getType() != dst_ty && dst_ty->isIntegerTy()) res = Builder->CreateZExtOrTrunc(res, dst_ty);
+    put_result(ctx, dst_var, res);
+    return true;
+  }
   // issue 011: isinstance against a REAL class -- needed for
   // `except X as e:` matching against the pending-exception slot's
   // whole-program union type, which defeats FA's per-CS constant
@@ -3113,6 +3222,7 @@ bool emit_send_make(EmitCtx &ctx, PNode *pn) {
       if (!val) continue;
       llvm::Value *gep = Builder->CreateStructGEP(
           struct_ty, alloc, field_idx);
+      if (llvm::Value *a = nil_scalar_adapt(val, struct_ty->getElementType(field_idx))) val = a;  // issues/048
       Builder->CreateStore(val, gep);
     }
 
@@ -3180,6 +3290,7 @@ bool emit_send_make(EmitCtx &ctx, PNode *pn) {
     if (!val) continue;
     llvm::Value *idx = llvm::ConstantInt::get(i64, i - 3);
     llvm::Value *gep = Builder->CreateGEP(elem_ty, alloc, idx);
+    if (llvm::Value *a = nil_scalar_adapt(val, elem_ty)) val = a;  // issues/048
     Builder->CreateStore(val, gep);
   }
   return true;
@@ -4149,11 +4260,15 @@ void emit_none_check(EmitCtx &ctx, Var *recv, cchar *sel) {
   // ifa/issues/184: as in cg.cc, a missing receiver is an error, not a
   // reason to skip the check.
   if (!rv) fail("internal error: the None check on the receiver of '%s' has no receiver value (ifa/issues/184)", sel ? sel : "?");
-  if (!rv->getType()->isPointerTy()) return;
+  // issues/048: a {None, S} receiver is None by its flag.
+  bool opt = is_nil_scalar_llvm_type(rv->getType());
+  if (!opt && !rv->getType()->isPointerTy()) return;
   llvm::Function *cur = Builder->GetInsertBlock()->getParent();
   llvm::BasicBlock *null_bb = llvm::BasicBlock::Create(*TheContext, "none.recv", cur);
   llvm::BasicBlock *ok_bb = llvm::BasicBlock::Create(*TheContext, "none.ok", cur);
-  Builder->CreateCondBr(Builder->CreateIsNull(rv), null_bb, ok_bb);
+  llvm::Value *isnone = opt ? Builder->CreateICmpNE(Builder->CreateExtractValue(rv, 1), Builder->getInt8(0))
+                            : Builder->CreateIsNull(rv);
+  Builder->CreateCondBr(isnone, null_bb, ok_bb);
   Builder->SetInsertPoint(null_bb);
   llvm::Type *p_ty = llvm::PointerType::getUnqual(*TheContext);
   llvm::FunctionType *ft = llvm::FunctionType::get(llvm::Type::getVoidTy(*TheContext), {p_ty}, false);
@@ -4570,6 +4685,8 @@ static void emit_send_call_impl(EmitCtx &ctx, PNode *pn) {
             llvm::Type *dat = sym_to_llvm_type(pn->rvals.v[di]->type);
             if (!dft || !dat) { compat = false; break; }
             if (dft == dat) continue;
+            // issues/048: a {None, S} actual reaches this arm only when it is not None.
+            if (is_nil_scalar_llvm_type(dat) && (dft->isIntegerTy() || dft->isFloatingPointTy())) continue;
             bool both_int = dft->isIntegerTy() && dat->isIntegerTy();
             bool int_ptr = (dft->isIntegerTy() && dat->isPointerTy()) || (dft->isPointerTy() && dat->isIntegerTy());
             if (!both_int && !int_ptr) { compat = false; break; }
@@ -4684,6 +4801,7 @@ static void emit_send_call_impl(EmitCtx &ctx, PNode *pn) {
           llvm::Value *aval = value_for_var(ctx, pn->rvals[i]);
           if (!aval) { cargs_ok = false; break; }
           llvm::Type *pt = clft->getParamType(cai);
+          if (llvm::Value *a = nil_scalar_adapt(aval, pt)) aval = a;  // issues/048
           if (aval->getType() != pt) {
             if (aval->getType()->isIntegerTy() && pt->isIntegerTy())
               aval = Builder->CreateSExtOrTrunc(aval, pt);
@@ -4699,6 +4817,7 @@ static void emit_send_call_impl(EmitCtx &ctx, PNode *pn) {
         llvm::Value *callv = Builder->CreateCall(clf, cargs);
         if (res_slot && !callv->getType()->isVoidTy()) {
           llvm::Value *cres = callv;
+          if (llvm::Value *a = nil_scalar_adapt(cres, res_ty)) cres = a;  // issues/048
           if (cres->getType() != res_ty) {
             if (cres->getType()->isIntegerTy() && res_ty->isIntegerTy())
               cres = Builder->CreateSExtOrTrunc(cres, res_ty);
@@ -4716,8 +4835,12 @@ static void emit_send_call_impl(EmitCtx &ctx, PNode *pn) {
         llvm::Function *nlf = TheModule->getFunction(nil_fn->cg_string);
         llvm::BasicBlock *nil_bb = llvm::BasicBlock::Create(*TheContext, "poly.nil", cur_fn);
         llvm::BasicBlock *nonnull_bb = llvm::BasicBlock::Create(*TheContext, "poly.nonnull", cur_fn);
-        llvm::Value *isnull = Builder->CreateICmpEQ(
-            recv, llvm::ConstantPointerNull::get(llvm::cast<llvm::PointerType>(ptr_ty)), "nilcmp");
+        // issues/048: a {None, S} receiver is None by its flag.
+        llvm::Value *isnull =
+            is_nil_scalar_llvm_type(recv->getType())
+                ? Builder->CreateICmpNE(Builder->CreateExtractValue(recv, 1), Builder->getInt8(0), "nilcmp")
+                : Builder->CreateICmpEQ(recv, llvm::ConstantPointerNull::get(llvm::cast<llvm::PointerType>(ptr_ty)),
+                                        "nilcmp");
         Builder->CreateCondBr(isnull, nil_bb, nonnull_bb);
         Builder->SetInsertPoint(nil_bb);
         // Route live non-fun formals from the call-site rvals
@@ -4739,6 +4862,9 @@ static void emit_send_call_impl(EmitCtx &ctx, PNode *pn) {
           llvm::Value *aval = value_for_var(ctx, pn->rvals[i]);
           if (!aval) break;
           llvm::Type *pt = nft->getParamType(nai);
+          // issues/048: on this arm a {None, S} operand is None.
+          if (is_nil_scalar_llvm_type(aval->getType()) && pt->isPointerTy())
+            aval = llvm::ConstantPointerNull::get(llvm::cast<llvm::PointerType>(pt));
           if (aval->getType() != pt) {
             if (aval->getType()->isIntegerTy() && pt->isIntegerTy())
               aval = Builder->CreateSExtOrTrunc(aval, pt);
@@ -4754,6 +4880,7 @@ static void emit_send_call_impl(EmitCtx &ctx, PNode *pn) {
           llvm::Value *ncall = Builder->CreateCall(nlf, nargs);
           if (res_slot && !nlf->getReturnType()->isVoidTy()) {
             llvm::Value *nres = ncall;
+            if (llvm::Value *a = nil_scalar_adapt(nres, res_ty)) nres = a;  // issues/048
             if (nres->getType() != res_ty) {
               if (nres->getType()->isIntegerTy() && res_ty->isIntegerTy())
                 nres = Builder->CreateSExtOrTrunc(nres, res_ty);
@@ -5167,7 +5294,8 @@ static void emit_send_call_impl(EmitCtx &ctx, PNode *pn) {
     if (ai >= (int)args.size()) break;
     llvm::Type *want = fp.getType();
     llvm::Value *have = args[ai];
-    if (have->getType() != want) {
+    if (llvm::Value *a = nil_scalar_adapt(have, want)) args[ai] = a;  // issues/048
+    else if (have->getType() != want) {
       if (have->getType()->isIntegerTy() && want->isIntegerTy()) {
         args[ai] = Builder->CreateSExtOrTrunc(have, want);
       } else if (have->getType()->isPointerTy() && want->isIntegerTy()) {
@@ -5475,6 +5603,7 @@ static void emit_block_terminator_core(EmitCtx &ctx, PNode *closer) {
             rv = value_for_var(ctx, closer->rvals.v[3]);
           }
           if (rv) {
+            if (llvm::Value *a = nil_scalar_adapt(rv, ret_ty)) rv = a;  // issues/048
             if (rv->getType() != ret_ty) {
               if (rv->getType()->isPointerTy() && ret_ty->isPointerTy()) {
                 // opaque ptrs.
@@ -5660,6 +5789,16 @@ void discover_phi_targets(EmitCtx &ctx, Fun *f) {
     llvm::AllocaInst *slot = class_slot.get(root);
     if (!slot) {
       Sym *ty = get_concrete_type(v);
+      // issues/048: a class holding a `{None, S}` member (a formal and its
+      // `is None`-narrowed copies) needs the flag in its slot; a member typed
+      // S reads the value field (value_for_var).
+      for (Var *u : all_vars)
+        if (uf.find(u) == root)
+          if (Sym *ut = get_concrete_type(u))
+            if (cg_nil_scalar(ut)) {
+              ty = ut;
+              break;
+            }
       if (!ty) {
         for (Var *u : phi_targets) {
           if (uf.find(u) == root && (ty = get_concrete_type(u)))

@@ -20,7 +20,7 @@ Four errors, two shapes: a call argument and a record-field store.
 
 Under the flag a `None` global is materialised — `_CG_int64 /* None 101 */
 g1;` — where the default emits none at all. That declaration is *correct*:
-[048](../../../issues/048-none-int-field-pair-runtime-abort.md) records that
+[048](../../../issues/closed/048-none-int-field-pair-runtime-abort.md) records that
 `{None, int64}` IS representable, stored as the scalar and round-tripped
 bit-for-bit, and codegen already casts it that way at plain assignments:
 

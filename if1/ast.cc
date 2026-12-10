@@ -691,6 +691,15 @@ static void compute_type_size(Sym *s) {
     } else if (type->num_kind) {
       s->size = if1_numeric_size(if1, type);
       s->alignment = if1_numeric_alignment(if1, type);
+    } else if (Sym *sc = (type->type_kind == Type_SUM && type->has.n == 2 &&
+                          (type->has[0] == sym_nil_type || type->has[1] == sym_nil_type))
+                             ? (type->has[0] == sym_nil_type ? type->has[1] : type->has[0])
+                             : nullptr;
+               sc && sc->num_kind) {
+      // issues/048: `{None, S}` for a numeric S is S and a None flag, laid
+      // out as a struct of the two (codegen/repr.h, CGRepr::NIL_SCALAR).
+      s->alignment = if1_numeric_alignment(if1, sc);
+      s->size = 2 * if1_numeric_size(if1, sc);
     } else {
       s->size = if1->pointer_size;
       s->alignment = if1->pointer_alignment;

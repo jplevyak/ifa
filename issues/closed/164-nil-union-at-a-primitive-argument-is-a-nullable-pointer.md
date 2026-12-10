@@ -10,7 +10,7 @@
 [140](140-nil-union-needs-a-cast-at-calls-and-field-stores.md) (the
 codegen half, already fixed), [165](../165-none-reaching-an-operation-is-silently-accepted.md)
 (the residual deviation this exposes, still open),
-[../../issues/048](../../../issues/048-none-int-field-pair-runtime-abort.md)
+[../../issues/048](../../../issues/closed/048-none-int-field-pair-runtime-abort.md)
 (the `{None, scalar}` case, deliberately NOT covered here).
 
 ## Symptom

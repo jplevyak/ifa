@@ -148,7 +148,7 @@ variable that genuinely holds either.
    `compile_fail` 3 → 5, `run_fail` 44 → 42, nothing else affected. This
    does not fix anything — it stops pyc emitting a program that lies,
    and it is why the remaining options are worth doing.
-3. **Give unions a representation.** [118](../118-union-field-representation-and-polymorphic-field-offset.md)
+3. **Give unions a representation.** [118](118-union-field-representation-and-polymorphic-field-offset.md)
    is the same family; a union with a tag would make both dispatch and
    field access uniform.
 4. **Stop FA producing the union.** The receiver is only a union because

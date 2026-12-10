@@ -3183,6 +3183,22 @@ static PNode *peel_wrapper_def(Var *v, bool *negated, int max_depth = 6) {
         }
       }
     }
+    // The selector-first form of the same wrapper, `SEND(__not__, x)`:
+    // how pyc lowers `x is not None` (`not isinstance(x, NoneType)`).
+    // Only the bound-method form above was peeled, so `is not None`
+    // narrowed nothing; that went unseen while a {None, T*} needed no
+    // narrowing to be represented (issues/048).
+    if (!advanced && p->code->kind == Code_SEND && p->rvals.n == 2 && p->rvals[0] &&
+        p->rvals[0]->sym && p->rvals[0]->sym->is_symbol) {
+      int polarity = if1->callback->narrowing_wrapper_polarity(p->rvals[0]->sym);
+      Var *recv = p->rvals[1];
+      if (polarity && recv && recv->def && recv->def != p) {
+        if (polarity < 0) *negated = !*negated;
+        cur = recv;
+        p = recv->def;
+        advanced = true;
+      }
+    }
     // issue 059: peel through a guarded_bool-style boolean collapse
     // -- a phi-merge (at the CFG join point after an if/else) with
     // exactly two sources, one of which unconditionally writes
@@ -3559,11 +3575,17 @@ static void add_pnode_constraints(PNode *p, EntrySet *es, Vec<PNode *> &done) {
             Var *x_v = iso_def->rvals[2];
             AVar *self_av = make_AVar(self_v, es);
             AVar *x_av = make_AVar(x_v, es);
-            bool self_is_none = false, x_is_none = false;
-            for (CreationSet *cs : self_av->out->sorted)
-              if (cs->sym->type == sym_nil_type) { self_is_none = true; break; }
-            for (CreationSet *cs : x_av->out->sorted)
-              if (cs->sym->type == sym_nil_type) { x_is_none = true; break; }
+            // The None operand is the one that is ONLY None. Asking whether
+            // an operand MAY be None made `v is not None` with v {None, int}
+            // look like two None operands, and nothing was narrowed
+            // (issues/048).
+            auto only_none = [](AVar *av) {
+              if (!av->out->sorted.n) return false;
+              for (CreationSet *cs : av->out->sorted)
+                if (cs->sym->type != sym_nil_type) return false;
+              return true;
+            };
+            bool self_is_none = only_none(self_av), x_is_none = only_none(x_av);
             // Find the non-None operand for narrowing.
             if (self_is_none && !x_is_none) {
               operand_var = x_v;
@@ -4893,8 +4915,13 @@ static void collect_var_type_violations() {
     // every mode, the None arm was dropped, and None read as 0 where
     // CPython raises TypeError. Every operand is checked: `5 + x` and
     // `x == 0` cannot tell None from 0 either.
+    //
+    // issues/048: `{None, S}` for ONE numeric scalar S now has a
+    // representation, S and a None flag, and its dispatch tests the flag.
+    // What stays refused is None beside several scalars, which has none.
     auto nil_scalar = [](AVar *v) {
       if (!v || !v->out) return false;
+      if (atype_repr(v->out).nil_scalar()) return false;
       bool has_nil = false, has_scalar = false;
       for (CreationSet *cs : v->out->sorted) if (cs && cs->sym) {
         if (cs->sym->type == sym_nil_type) has_nil = true;
@@ -9395,7 +9422,7 @@ static int split_owner_of_demanded(CreationSet *I, bool dbg, bool allow_defs1 = 
   for (AVar *c : all_c) {
     if (!c || !c->out) continue;
     ATypeRepr r = atype_repr(c->out);
-    if (r.irrepresentable() || r.element_irrepresentable() || (r.unit && r.numerics > 0) ||
+    if (r.irrepresentable() || r.element_irrepresentable() || r.nil_numeric_irrepresentable() ||
         (allow_defs1 && sos_dispatch_demanded(c)))
       content.add(c);
   }
@@ -10293,7 +10320,7 @@ static const int kStoreWalkStates = 200000;
             AVar *r = make_AVar(pn->lvals[0], es);
             if (!r->out || r->out->sorted.n < 2) continue;
             ATypeRepr rr = atype_repr(r->out);
-            if (!rr.irrepresentable() && !(rr.unit && rr.numerics > 0)) continue;
+            if (!rr.irrepresentable() && !rr.nil_numeric_irrepresentable()) continue;
             Vec<CreationSet *> amb;
             seed(r, amb);
             Vec<AVar *> brecvs;
@@ -10348,7 +10375,7 @@ static const int kStoreWalkStates = 200000;
     auto member_irrep_or_dispatch = [](AVar *v, bool include_dispatch) {
     if (!v || !v->out) return false;
     ATypeRepr r = atype_repr(v->out);
-    if (r.irrepresentable() || r.element_irrepresentable() || (r.unit && r.numerics > 0)) return true;
+    if (r.irrepresentable() || r.element_irrepresentable() || r.nil_numeric_irrepresentable()) return true;
     if (v->out->type && v->out->type->sorted.n >= 2) {
       int arity0 = -2;
       Vec<CreationSet *> elem_css;
@@ -10369,7 +10396,7 @@ static const int kStoreWalkStates = 200000;
       if (n_cont >= 2 && elem_css.set_count() >= 2) {
         AType *eu = make_AType(elem_css);
         ATypeRepr er = atype_repr(eu);
-        if (er.irrepresentable() || (er.unit && er.numerics > 0) ||
+        if (er.irrepresentable() || er.nil_numeric_irrepresentable() ||
             (include_dispatch && sos_atype_dispatch_demanded(eu)))
           return true;
       }
@@ -15781,11 +15808,14 @@ static int nil_receiver_index(Vec<Var *> &rvals, Fun *fn) {
     Var *actual = rvals[idx];
     Sym *at = actual ? actual->type : nullptr;
     if (!at || at->type_kind != Type_SUM) return -1;
+    // issues/048: `{None, S}` for one numeric S carries a None flag, so it
+    // can be tested; None beside a number in any other union cannot.
+    bool nil_scalar = cg_nil_scalar(at);
     bool has_nil = false;
     for (Sym *m : at->has) {
       if (!m) continue;
       if (m == sym_nil_type) has_nil = true;
-      else if (m->num_kind) return -1;
+      else if (m->num_kind && !nil_scalar) return -1;
     }
     if (!has_nil) return -1;
     Sym *ft = formal->type;

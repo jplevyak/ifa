@@ -32,7 +32,7 @@ with everything. The confluence was DETECTED and could never be split;
 `go`'s list elements and produced ifa/123's blind casts.
 
 **2. A pointer-shaped element type has `size == 0`**
-([118](../118-union-field-representation-and-polymorphic-field-offset.md),
+([118](118-union-field-representation-and-polymorphic-field-offset.md),
 fixed 2026-09-04). `void` and `Type_SUM` element types are emitted as
 `void *` but carry `size == 0`, and `_CG_list_mult_internal` computes
 `size * s1 * l + SIZEOF_LIST_HEADER`. A zero size therefore allocated
@@ -113,7 +113,7 @@ reads returned null/corrupted at runtime with a clean compile"*:
   original guard was record-only and `list` is `Type_PRIMITIVE`.
 
 Plus [124](124-FA-refuse-imprecise-inference.md)'s nil-projects-to-bottom,
-and [118](../118-union-field-representation-and-polymorphic-field-offset.md)'s
+and [118](118-union-field-representation-and-polymorphic-field-offset.md)'s
 zero element size on chess. Five occurrences, four of them silent.
 
 ### Fixed here

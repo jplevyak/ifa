@@ -158,8 +158,10 @@ CGRepr cg_repr(Sym *t) {
   // A function value is a function pointer when its function is emitted. One
   // with no emitted body has no such type: its value is only an identity.
   if (t->fun) return t->fun->live ? pointer : untyped;
-  // `{None, T}` is T: a pointer T takes null for None, and a scalar T has
-  // no None at all (the union is refused where it matters, issues/048).
+  // `{None, T}` is T for a pointer T, which takes null for None. A numeric
+  // scalar T has no spare value, so it is T and a None flag (issues/048),
+  // laid out as a struct of the two: twice T's width with the padding.
+  if (Sym *s = cg_nil_scalar(t)) return {CGRepr::NIL_SCALAR, (unsigned char)(2 * cg_repr(s).width)};
   if (t->type_kind == Type_SUM && t->has.n == 2 && (t->has[0] == sym_nil_type || t->has[1] == sym_nil_type))
     return cg_repr(t->has[0] == sym_nil_type ? t->has[1] : t->has[0]);
   if (t == sym_void || t == sym_void_type || t == sym_any) return untyped;
@@ -172,6 +174,35 @@ CGRepr cg_repr(Sym *t) {
       return untyped;
     default: return untyped;  // any other union: a pointer-sized cell
   }
+}
+
+cchar *cg_record_stride_read_refusal(Sym *t, Sym *e) {
+  if (!t || !e) return nullptr;
+  Vec<Sym *> recs;
+  if (t->type_kind == Type_RECORD)
+    recs.add(t);
+  else if (t->type_kind == Type_SUM)
+    for (Sym *m : t->has)
+      if (m && m->type_kind == Type_RECORD) recs.add(m);
+  if (!recs.n) return nullptr;
+  bool involved = cg_nil_scalar(e) != nullptr;
+  for (Sym *r : recs)
+    for (Sym *f : r->has)
+      if (f && cg_nil_scalar(f->type)) involved = true;
+  if (!involved) return nullptr;
+  int w = cg_repr(e).width;
+  for (Sym *r : recs)
+    for (Sym *f : r->has)
+      if (f && f->type && cg_repr(f->type).width != w)
+        return "a tuple read at a run-time position whose fields differ in width: a {None, number} position "
+               "is wider than the others, so the read cannot address it as an array (ifa/issues/217)";
+  return nullptr;
+}
+
+Sym *cg_nil_scalar(Sym *t) {
+  if (!t || t->type_kind != Type_SUM || t->has.n != 2) return nullptr;
+  Sym *s = t->has[0] == sym_nil_type ? t->has[1] : t->has[1] == sym_nil_type ? t->has[0] : nullptr;
+  return s && s->num_kind ? s : nullptr;
 }
 
 bool cg_voidish(Sym *t) { return t == sym_nil_type || cg_repr(t).untyped(); }
@@ -378,9 +409,16 @@ int cg_isinstance_tag_targets(PNode *pn, Sym *cls_type, Vec<Sym *> &concrete) {
   // implementor set themselves.
   auto is_instance = [&](Sym *m) {
     Sym *fam = cg_tag_family(m);
-    return m == cls_type || fam == cls_type || cls_type->implementors.in(m) ||
-           cls_type->implementors.in(fam) ||
-           (fam && fam->type && cls_type->implementors.in(fam->type));
+    if (m == cls_type || fam == cls_type || cls_type->implementors.in(m) || cls_type->implementors.in(fam) ||
+        (fam && fam->type && cls_type->implementors.in(fam->type)))
+      return true;
+    // A numeric class names its implementors by their alias (`int`), and a
+    // value's concrete type is what the alias stands for (`int64`): reached
+    // by a `{None, int}` operand (issues/048), which FA cannot fold.
+    if (m->num_kind)
+      for (Sym *impl : cls_type->implementors)
+        if (impl && unalias_type(impl) == m) return true;
+    return false;
   };
   int yes = 0, untagged_yes = 0;
   Sym *culprit = nullptr;
@@ -2209,6 +2247,7 @@ Sym *poly_dispatch_nil_scalar_receiver(PNode *pn, Vec<Fun *> *cands, Var *recv_v
     }
   }
   if (!recv_var || !recv_var->type || recv_var->type->type_kind != Type_SUM) return nullptr;
+  if (cg_nil_scalar(recv_var->type)) return nullptr;  // represented with a None flag
   bool has_nil = false;
   Sym *scalar_member = nullptr;
   for (Sym *m : recv_var->type->has) {
@@ -2402,7 +2441,11 @@ void assign_type_cg_strings_pass2(Vec<Sym *> &allsyms) {
     } else if (s->is_symbol) {
       cg_set_string(s, cg_get_string(sym_symbol));
     }
-    if (s->type_kind == Type_SUM && s->has.n == 2) {
+    if (Sym *sc = cg_nil_scalar(s)) {  // issues/048
+      char buf[256];
+      snprintf(buf, sizeof(buf), "_CG_opt<%s>", cg_get_string(sc));
+      cg_set_string(s, dupstr(buf));
+    } else if (s->type_kind == Type_SUM && s->has.n == 2) {
       if (s->has[0] == sym_nil_type)
         cg_set_string(s, cg_get_string(s->has[1]));
       else if (s->has[1] == sym_nil_type)

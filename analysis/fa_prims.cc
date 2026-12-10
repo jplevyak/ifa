@@ -31,6 +31,7 @@
 #include <vector>
 
 #include "fa.h"
+#include "repr.h"
 #include "fa_census.h"
 #include "fa_flags.h"
 #include "fa_internal.h"
@@ -892,7 +893,14 @@ switch (p->prim->index) {
         // check__PYC_SIZEOF_VIOL_{1,2}__e254f017+dcb2b1b0). Deleted by ifa/146.
         for (CreationSet *cs : t->out->sorted) {
           AVar *elem = get_element_avar(cs);
-          if (elem) {
+          // issues/048: a `{None, S}` element is S and a None flag, twice S's
+          // size with the padding (repr.h, CGRepr::NIL_SCALAR).
+          if (elem && atype_repr(elem->out).nil_scalar()) {
+            for (CreationSet *cs2 : elem->out->sorted)
+              if (cs2 && cs2->sym && !repr_is_unit(cs2->sym) && !repr_is_unit(cs2->sym->type))
+                rtype = type_union(rtype, cs2->sym->size ? make_size_constant_type(2 * cs2->sym->size)
+                                                         : fa->type_world.size_type);
+          } else if (elem) {
             for (CreationSet *cs2 : elem->out->sorted) {
               if (cs2->sym->size)
                 rtype = type_union(rtype, make_size_constant_type(cs2->sym->size));
