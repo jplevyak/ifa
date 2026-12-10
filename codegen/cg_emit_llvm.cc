@@ -3455,6 +3455,32 @@ bool emit_send_primitive(EmitCtx &ctx, PNode *pn) {
       return true;
     }
 
+    // A generator's yielded value comes back from _CG_generator_value
+    // (pyc_runtime.c) as the i64 word the yield stored (P_prim_yield):
+    // call it as returning i64, whatever the site's declared type, and
+    // reinterpret the word as that type. Declared as returning a double, the
+    // call read the return register a long long never sets.
+    if (strcmp(fn_name, "_CG_generator_value") == 0) {
+      llvm::Type *i64 = llvm::Type::getInt64Ty(*TheContext);
+      llvm::Function *gfn = get_runtime_helper(fn_name, i64, param_tys);
+      llvm::Value *w = Builder->CreateCall(gfn, args);
+      if (pn->lvals.n > 0 && pn->lvals.v[0] && !ret_ty->isVoidTy()) {
+        llvm::Value *res;
+        if (ret_ty->isPointerTy())
+          res = Builder->CreateIntToPtr(w, ret_ty);
+        else if (ret_ty->isDoubleTy())
+          res = Builder->CreateBitCast(w, ret_ty);
+        else if (ret_ty->isFloatTy())
+          res = Builder->CreateBitCast(Builder->CreateTrunc(w, Builder->getInt32Ty()), ret_ty);
+        else if (ret_ty->isIntegerTy())
+          res = Builder->CreateZExtOrTrunc(w, ret_ty);
+        else
+          return false;
+        put_result(ctx, pn->lvals.v[0], res);
+      }
+      return true;
+    }
+
     llvm::Function *fn = get_runtime_helper(fn_name, ret_ty, param_tys);
     // The function may already be declared with other integer widths: by a
     // helper codegen emits itself (get_div_zero_fn's `exit(i32)`) or by a
@@ -4056,11 +4082,13 @@ class LLVMEmitter : public VirtualCGEmitter {
               yval64 = Builder->CreatePtrToInt(yval, i64);
             else if (yval->getType()->isIntegerTy())
               yval64 = Builder->CreateZExtOrTrunc(yval, i64);
+            else if (yval->getType()->isDoubleTy())
+              // A float keeps its bits; _CG_generator_value's call site
+              // bitcasts them back (emit_c_call).
+              yval64 = Builder->CreateBitCast(yval, i64);
+            else if (yval->getType()->isFloatTy())
+              yval64 = Builder->CreateZExt(Builder->CreateBitCast(yval, Builder->getInt32Ty()), i64);
             else
-              // Today's generator support only exercises int-valued
-              // yields (__pyc_generator__.nextval is int-typed,
-              // 09_generator.py) -- match the C backend's identical
-              // v1 scope rather than guess at a float/other bitcast.
               yval64 = Builder->getInt64(0);
             Builder->CreateStore(yval64, gen_state_field(ctx, GenState_Value));
           }

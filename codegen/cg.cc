@@ -1918,10 +1918,11 @@ static int c_prim_any(FILE *fp, FA *fa, Fun *f, PNode *n) {
       fputs("  ", fp);
       if (n->lvals.n && cg_get_string(n->lvals[0]) && strcmp(cg_get_string(n->lvals[0]), "(null)") != 0) {
         assert(n->lvals.n == 1);
-        fprintf(fp, "%s = (%s)(uintptr_t)(co_yield (void*)(uintptr_t)%s);\n", cg_get_string(n->lvals[0]),
+        fprintf(fp, "%s = (%s)(uintptr_t)(co_yield _CG_gen_word_of(%s));\n", cg_get_string(n->lvals[0]),
                 c_type(n->lvals[0]), cg_get_string(n->rvals[o]));
       } else {
-        fprintf(fp, "co_yield (void*)(uintptr_t)%s;\n", cg_get_string(n->rvals[o]));
+        // _CG_gen_word_of keeps a float's bits (pyc_c_runtime.h).
+        fprintf(fp, "co_yield _CG_gen_word_of(%s);\n", cg_get_string(n->rvals[o]));
       }
       return 1;
     }
@@ -3614,7 +3615,11 @@ static void write_c(FILE *fp, FA *fa, Fun *f, Vec<Var *> *globals = 0) {
     fputs("  });\n", fp);
     fputs("  _CG_Generator __g_1014 = (*__coro_1014)();\n", fp);
     // issues/114: cast to the function's own (FA-inferred) return
-    // type, which is no longer necessarily _CG_int64.
+    // type, which is no longer necessarily _CG_int64. That type may be
+    // too narrow for an address (a bool), so the handle also goes out
+    // whole through _CG_generator_last, which the wrapper's
+    // _CG_generator_handle reads (pyc_c_runtime.h).
+    fputs("  _CG_generator_last = (long long)(uintptr_t)__g_1014.handle.address();\n", fp);
     fprintf(fp, "  return (%s)(uintptr_t)__g_1014.handle.address();\n", c_type(f->rets[0]));
   }
   fputs("}\n", fp);
