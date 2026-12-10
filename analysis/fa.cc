@@ -5381,8 +5381,10 @@ static void seed_probe(AVar *av) {
   }
 }
 
-// pyc issues/225 EXPERIMENT (PYC_HOISTCONF, off by default): decline a
-// confluence of user classes sharing a user-defined ancestor.
+// pyc issues/225: the stage-0 HOIST. Decline a confluence of user classes
+// sharing a user-defined ancestor: that union is legitimate polymorphism,
+// dispatched by class tag at run time (shedskin's virtualvars), not a
+// precision failure. Default since 2026-12-09.
 static void user_ancestors(Sym *c, Vec<Sym *> &out) {
   Vec<Sym *> work;
   work.add(c);
@@ -5535,16 +5537,10 @@ static bool receiver_reads_correlated_field(AVar *av) {
   return correlated_receivers.set_in(av) != nullptr || correlated_receivers.set_in(receiver_formal(av)) != nullptr;
 }
 
-static int hoist_confluences() {
-  static int on = -1;
-  if (on < 0) { cchar *e = getenv("PYC_HOISTCONF"); on = e ? atoi(e) : 0; }
-  return on;
-}
-
 static void collect_type_confluence(AVar *av, Vec<AVar *> &confluences) {
   dbg_dump_av(av);
   seed_probe(av);
-  if (hoist_confluences() && av->contour_is_entry_set && av->in && union_shares_user_ancestor(av->in->type) &&
+  if (av->contour_is_entry_set && av->in && union_shares_user_ancestor(av->in->type) &&
       !receiver_reads_correlated_field(av)) {
     if (getenv("IFA_DBG_HOIST"))
     {
@@ -10711,33 +10707,38 @@ static const int kStoreWalkStates = 200000;
       // for dict and its subclasses), so every class's instance gets this
       // one container. Partition that formal by class; each class's
       // creation point is then its own and route 4 can tell them apart.
-      // Only under the hoist, which is what kept that union merged: without
-      // it stage 0 splits these formals itself, so the partition is redundant
-      // there, and costly: ast_bridge, whose ~40 AST classes share
-      // `__new__`, converges but goes from 47 s to over 900 s.
+      // The hoist is what keeps that union merged. (Before the hoist was the
+      // default this ran only under it: with stage 0 splitting these formals
+      // itself it was redundant, and cost ast_bridge 47 s -> over 900 s.)
       // A closure is not such a container: a bound method carrying a
       // hoisted `self` is the polymorphism the hoist keeps, and its calls
       // dispatch on that union.
-      if (hoist_confluences() && cs->sym != sym_closure && higher_stages_idle && defs.n == 1 && demanded.set_in(cs) && defs.v[0] && defs.v[0]->contour_is_entry_set &&
+      if (cs->sym != sym_closure && higher_stages_idle && defs.n == 1 && demanded.set_in(cs) && defs.v[0] && defs.v[0]->contour_is_entry_set &&
           defs.v[0]->contour != GLOBAL_CONTOUR) {
         EntrySet *ces = (EntrySet *)defs.v[0]->contour;
         bool parted = false;
-        // The receiver only (`self`, or `cls` for `__new__`): the instance
-        // the contour works for is what decides whose container this is.
-        // Other formals holding related classes (an AST node's children)
-        // are values stored, not the owner.
-        Vec<MPosition *> &pp = ces->fun->positional_arg_positions;
-        for (int pi = 1; pi < pp.n && pi < 2; pi++) {
-          MPosition *p = pp[pi];
+        // The receiver only: the method's own `self` (Sym::self), the
+        // instance the contour works for, decides whose container this is.
+        // Not a positional guess: ast's synthesized `__new__` has no self,
+        // and its first formal is the node's first FIELD (BoolOp's `op`,
+        // {And, Or}); partitioning that formal once per node class took
+        // ast_bridge's FA from 36 s to over 1400 s. Other formals holding
+        // related classes are values stored, not the owner.
+        Sym *self_sym = ces->fun->sym ? ces->fun->sym->self : nullptr;
+        for (MPosition *p : ces->fun->positional_arg_positions) {
+          if (!self_sym) break;
+          Var *fv = ces->fun->args.get(p);
+          if (!fv || fv->sym != self_sym) continue;
           AVar *f = ces->args.get(p);
-          if (!f || !f->out || !union_shares_user_ancestor(f->out)) continue;
-          if (class_partition_at(ces->fun, p)) continue;
+          if (!f || !f->out || !union_shares_user_ancestor(f->out)) break;
+          if (class_partition_at(ces->fun, p)) break;
           record_class_partition(f);
           parted = true;
           if (dbg)
             fprintf(stderr, "[csdefsplit] p=%d cs=%d sym=%s single creation point in es=%d %s: partition formal av=%d by class\n",
                     analysis_pass, cs->id, cs->sym->name ? cs->sym->name : "?", ces->id,
                     ces->fun->sym->name ? ces->fun->sym->name : "?", f->id);
+          break;
         }
         if (parted) {
           analyze_again = 1;

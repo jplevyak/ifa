@@ -358,6 +358,20 @@ stage numbering stays stable):
    different base types into an AVar; routes each group through
    `fa->split_ledger` (preserving `es_preserves_filters`, with self-product
    complement eviction) to a durable product ES.
+   **The hoist** (pyc issues/225, default since 2026-12-09): a confluence
+   whose union is user classes sharing a user-defined ancestor, each
+   carrying a class tag (`union_shares_user_ancestor`), is DECLINED. That
+   union is legitimate polymorphism, dispatched by class tag at run time
+   (shedskin's `virtualvars`). It is still split when a demand asks:
+   - a field read whose type differs by class, or a call whose targets
+     return different untagged results by class, exempts the receiver and
+     every formal upstream bringing the whole union
+     (`receiver_reads_correlated_field`);
+   - a violation backtracks through a field load, a field write, a formal
+     forming the union, or a class-dispatched call to the receiver, and
+     partitions it by class (`backtrack_class_union`);
+   - route 4 partitions the `self` of a hoisted contour that is a demanded
+     CreationSet's single creation point (`dict.__init__`'s list).
 
 2. **~~Mark-based ES splitting (`MARK_TYPE`)~~ — REMOVED** (`ifa/146 D`).
    Mark distance is provenance.
