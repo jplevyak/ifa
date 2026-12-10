@@ -460,6 +460,10 @@ The guard's baseline (`best_violations` and both counters) restarts when
 a pass reaches a function for the first time: a violation count compares
 only across passes over the same code. Each restart needs a function never
 reached before, so the number of restarts is bounded (pyc issues/225).
+A pass after a backtrack nomination is not counted as non-improving (the
+split it asked for is still settling, ifa/152), except on a plateau: while
+the violation count has not moved, a pass keeps that grace only if it
+nominates a CreationSet not already nominated on the same plateau.
 
 ### Splitting bookkeeping
 `record_backedges` propagates `pending_es_backedge_map` so a child ES

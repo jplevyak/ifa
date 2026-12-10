@@ -9148,6 +9148,23 @@ static void cs_content_avars_both(CreationSet *cs, Vec<AVar *> &out) {
 // measured 44 -> 325 -> 52"), so it gets the same treatment.
 static int bt_noms_this_pass = 0;
 static int bt_noms_last_pass = 0;
+// pyc issues/225: the nominations themselves, this pass and last. The grace
+// is for a repair in flight, and a repair in flight changes something. A
+// pass that nominates exactly what the previous one did AND leaves the
+// violation count where it was is a fixed point of the splitter, not a
+// settling: ast.walk over every node with `kind(node)` nominated on nearly
+// every pass and sat on plateaus of 3, 166 and 28 violations for 15-40
+// passes each, to the pass cap, with the guard suspended throughout.
+// Repeating a nomination is NOT itself futile: collections_dict_subclasses
+// re-nominates the same ~7 CreationSets each pass while its violations
+// drift (697 -> 750) and then fall to 0 at pass 45.
+static Vec<CreationSet *> bt_noms_set_this, bt_noms_set_last;
+static int bt_noms_prev_v = -1;
+// Everything nominated since the violation count last moved. The repeats
+// are not one set but a CYCLE: on ast.walk's plateaus the nominations
+// alternate between two sets (2 and 5 CreationSets, 3 and 4) with the
+// count unchanged, so comparing with the previous pass alone misses them.
+static Vec<CreationSet *> bt_noms_plateau;
 // The number of creation points that still MAP to `cs`. `cs->defs` keeps
 // entries a finer rung has since routed elsewhere, so its raw count overstates
 // what route 4 has to partition -- the same filter route 4's own loop applies.
@@ -10532,6 +10549,7 @@ static const int kStoreWalkStates = 200000;
             css.set_add(bcs);
             if (demanded.set_in(cs)) demanded.set_add(bcs);
             ++bt_noms_this_pass;
+            bt_noms_set_this.set_add(bcs);
             if (dbg)
               fprintf(stderr, "[csdefsplit] p=%d cs=%d sym=%s BACKTRACKED from cs=%d defs=%d\n", analysis_pass,
                       bcs->id, bcs->sym->name ? bcs->sym->name : "?", cs->id, cs_live_defs(bcs));
@@ -10582,6 +10600,7 @@ static const int kStoreWalkStates = 200000;
                 css.set_add(bcs);
                 demanded.set_add(bcs);
                 if (fresh) ++bt_noms_this_pass;
+                if (fresh) bt_noms_set_this.set_add(bcs);
                 if (dbg)
                   fprintf(stderr, "[csdefsplit] p=%d cs=%d sym=%s VIOLATION-BACKTRACKED from av=%d defs=%d\n",
                           analysis_pass, bcs->id, bcs->sym->name ? bcs->sym->name : "?", v->av->id, cs_live_defs(bcs));
@@ -13601,7 +13620,16 @@ static void probe_invalidation_closure() {
         // ifa/152: ditto for a pass following a BACKTRACK nomination -- the
         // split it made is still settling, so a worse count here is the
         // expected transient and not divergence.
-        if (!(stall_reanalyze && fa->last_pass_reanalyze) && !bt_noms_last_pass) {
+        // While the count has not moved, a pass is still settling only if it
+        // nominated something not nominated earlier on this plateau.
+        bool bt_settling = bt_noms_last_pass > 0;
+        if (bt_settling && v == bt_noms_prev_v) {
+          bool fresh_nom = false;
+          for (CreationSet *c : bt_noms_set_this)
+            if (c && !bt_noms_plateau.set_in(c)) { fresh_nom = true; break; }
+          if (!fresh_nom) bt_settling = false;
+        }
+        if (!(stall_reanalyze && fa->last_pass_reanalyze) && !bt_settling) {
           if (rederived) ++fa->stall_passes;
           ++fa->nonimprove_passes;
         }
@@ -13917,6 +13945,15 @@ static void probe_invalidation_closure() {
   // boundary.
   bt_noms_last_pass = bt_noms_this_pass;
   bt_noms_this_pass = 0;
+  {
+    int vnow = fa->type_violations.set_count();
+    if (vnow != bt_noms_prev_v) bt_noms_plateau.clear();
+    for (CreationSet *c : bt_noms_set_this)
+      if (c) bt_noms_plateau.set_add(c);
+    bt_noms_prev_v = vnow;
+  }
+  bt_noms_set_last.move(bt_noms_set_this);
+  bt_noms_set_this.clear();
   return analyze_again;
 }
 
@@ -15541,6 +15578,10 @@ int FA::analyze(Fun *top) {
   if (cchar *nl = getenv("IFA_NONIMPROVE_LIMIT")) nonimprove_limit = atoi(nl);
   class_partition_demand.clear();  // pyc issues/225: decisions of this analysis only
   stall_reached_funs.clear();      // pyc issues/225: the stall guard's reached set
+  bt_noms_set_this.clear();        // pyc issues/225: the nominations, per analysis
+  bt_noms_set_last.clear();
+  bt_noms_plateau.clear();
+  bt_noms_prev_v = -1;
   // Probe: cap the outer loop lower, to inspect a run that never ends.
   if (cchar *pl = getenv("IFA_PASS_LIMIT")) pass_limit = atoi(pl);
   if (!global_es) {
