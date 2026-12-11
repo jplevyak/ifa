@@ -81,7 +81,6 @@ row are independent of each other.
 | [039](039-FA-uninitialized-local-reads-silent.md) | possibly-unbound locals: analysis, `--safe` fill and DEFINITELY-by-default done; the runtime check is not, so `f(0)` prints `42` with no warning. Item 2 needs a sentinel on the unassigned path. |
 | [165](165-none-reaching-an-operation-is-silently-accepted.md) | a `None` that arrives: the check exits instead of raising a catchable `TypeError`; primitive argument positions other than `strcat` unchecked. |
 | [197](197-tuple-arity-dispatch-leftovers.md) | a `no_static_arity` flip on the final pass leaves a stale dispatch that aborts at run time; same-arity tuples with different element types in one list are refused. |
-| [218](218-an-and-or-value-of-bool-and-int-prints-wrong.md) | the value of `g is not None and g + 1` (`{bool, int}`) prints `5 0` on C and `-1 0` on LLVM where CPython prints `5 False`; `--strict` refuses it. |
 | [025](025-FA-intra-function-union-narrowing.md) | narrowing: branch correlation over a class union (tail duplication, or the permissive `AttributeError`), and composed predicates (`is not None and isinstance`). |
 | [072](072-FA-empty-container-notype-current-mechanism-and-plan.md) | a never-written container's bottom element reaching live code: derive "zero-trip" and "raises" from it. |
 | [191](191-FA-an-always-overwritten-initial-value-stays-in-the-field-type.md) | fields fixed by `overwrite.cc`; open: `[None] * n` with scalar elements (loop coverage). |

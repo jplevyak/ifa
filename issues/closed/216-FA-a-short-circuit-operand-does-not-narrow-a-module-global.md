@@ -71,4 +71,4 @@ must load the cell again. It matches CPython on both backends and under
 
 Found on the way: the VALUE of `g is not None and g + 1`, a `{bool, int}`,
 prints wrong on both backends with or without the reuse
-([218](../218-an-and-or-value-of-bool-and-int-prints-wrong.md)).
+([218](218-an-and-or-value-of-bool-and-int-prints-wrong.md), closed the same day).

@@ -446,6 +446,13 @@ static llvm::Value *nil_scalar_adapt(llvm::Value *v, llvm::Type *want) {
   if (is_nil_scalar_llvm_type(want)) {
     llvm::StructType *st = llvm::cast<llvm::StructType>(want);
     llvm::Type *sc = st->getElementType(0), *i8 = st->getElementType(1);
+    // ifa/218: {None, S} to {None, U}: the flag as it is, the value
+    // converted (the C backend's converting _CG_opt constructor).
+    if (is_nil_scalar_llvm_type(have)) {
+      llvm::Value *val = slot_store_cast(Builder->CreateExtractValue(v, 0), sc);
+      llvm::Value *r = Builder->CreateInsertValue(llvm::UndefValue::get(st), val, 0);
+      return Builder->CreateInsertValue(r, Builder->CreateExtractValue(v, 1), 1);
+    }
     if (have->isPointerTy())
       return llvm::ConstantStruct::get(st, {llvm::Constant::getNullValue(sc), llvm::ConstantInt::get(i8, 1)});
     if (have->isIntegerTy() || have->isFloatingPointTy()) {
@@ -746,6 +753,21 @@ llvm::Value *value_for_var(EmitCtx &ctx, Var *v) {
     // issues/048: a narrowed copy typed S sharing a `{None, S}` slot.
     if (is_nil_scalar_llvm_type(ld->getType()) && v->type && !cg_nil_scalar(v))
       if (llvm::Value *a = nil_scalar_adapt(ld, sym_to_llvm_type(v->type))) return a;
+    // ifa/218: a `{None, S}` member of a `{None, U}` slot widened for a
+    // wider U reads its own representation back.
+    if (is_nil_scalar_llvm_type(ld->getType()) && v->type && cg_nil_scalar(v))
+      if (llvm::Value *a = nil_scalar_adapt(ld, sym_to_llvm_type(v->type))) return a;
+    // ifa/218: a member narrower than its class's numeric slot reads its own
+    // type back, converting as C's assignment to it would.
+    llvm::Type *have = ld->getType();
+    if (v->type && (have->isIntegerTy() || have->isFloatingPointTy()))
+      if (llvm::Type *want = sym_to_llvm_type(v->type))
+        if (want != have && (want->isIntegerTy() || want->isFloatingPointTy())) {
+          if (want->isIntegerTy(1))
+            return have->isIntegerTy() ? Builder->CreateICmpNE(ld, llvm::ConstantInt::get(have, 0))
+                                       : Builder->CreateFCmpUNE(ld, llvm::ConstantFP::get(have, 0.0));
+          return slot_store_cast(ld, want);
+        }
     return ld;
   }
   // Global Var: ALWAYS load from the module-level
@@ -5826,6 +5848,31 @@ void discover_phi_targets(EmitCtx &ctx, Fun *f) {
         }
       }
       llvm::Type *t = sym_to_llvm_type(ty);
+      // ifa/218: members of one class can be different numeric scalars. An
+      // `and` / `or` value moves its bool left operand and its int right
+      // operand into one variable; the permissive coercion types the result
+      // int64 and the operand's copy bool. C declares each with its own type
+      // and converts on assignment. One slot must hold the widest of them, or
+      // `5` stored in an i1 slot reads back as -1.
+      auto wider = [](llvm::Type *a, llvm::Type *b) {
+        if (!a || !b || a == b) return false;
+        if (b->isFloatingPointTy()) return a->isFloatingPointTy() && a->getPrimitiveSizeInBits() > b->getPrimitiveSizeInBits();
+        if (b->isIntegerTy())
+          return a->isFloatingPointTy() || (a->isIntegerTy() && a->getIntegerBitWidth() > b->getIntegerBitWidth());
+        return false;
+      };
+      // A `{None, S}` class compares by S, and stays `{None, S}`: the flag
+      // must have room whichever member is widest.
+      auto scalar_of = [](llvm::Type *x) -> llvm::Type * {
+        return is_nil_scalar_llvm_type(x) ? llvm::cast<llvm::StructType>(x)->getElementType(0) : x;
+      };
+      if (t && (t->isIntegerTy() || t->isFloatingPointTy() || is_nil_scalar_llvm_type(t)))
+        for (Var *u : all_vars)
+          if (uf.find(u) == root)
+            if (Sym *ut = get_concrete_type(u))
+              if (llvm::Type *lt = sym_to_llvm_type(ut))
+                if (is_nil_scalar_llvm_type(lt) == is_nil_scalar_llvm_type(t) && wider(scalar_of(lt), scalar_of(t)))
+                  t = lt;
       if (!t || t->isVoidTy()) t = llvm::PointerType::getUnqual(*TheContext);
       cchar *name = cg_get_string(v);
       slot = Builder->CreateAlloca(t, nullptr, name ? name : "");
