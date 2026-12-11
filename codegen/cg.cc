@@ -141,7 +141,11 @@ static inline bool cg_repr_mismatch(Sym *a, Sym *b) {
 // one only fails later, at a dispatch that has to tell 0 from None.
 // Is a value of type `from` moved into a cell of type `to` across the
 // float/pointer line -- the crossing no C cast expresses?
+// A {None, S} (_CG_opt) is not on either side of that line: it converts
+// a scalar in by value and out by `operator T`, so a float meeting one
+// crosses nothing (issues/196, a `{None, float}` field written a float).
 static inline bool cg_float_crossing(CGRepr to, CGRepr from) {
+  if ((to.nil_scalar() && (from.scalar() || from.nil_scalar())) || (from.nil_scalar() && to.scalar())) return false;
   return to.is_float() != from.is_float() && (!to.scalar() || !from.scalar());
 }
 
@@ -1517,6 +1521,19 @@ static int c_prim_len(FILE *fp, FA *fa, Fun *f, PNode *n) {
   return 1;
 }
 
+// issues/196: after a clone or copy, store again each member the copied
+// bytes cannot be read as through the destination's layout, converted from
+// the source's own member (cg_copy_reconvert_slots).
+static void c_copy_reconvert(FILE *fp, Var *src, Var *dst) {
+  if (!src || !dst || !cg_get_string(src) || !cg_get_string(dst)) return;
+  Vec<int> slots;
+  cg_copy_reconvert_slots(src->type, dst->type, slots);
+  for (int i : slots)
+    fprintf(fp, "  ((%s)%s)->e%d = (%s)((%s)%s)->e%d;  /* %s, issues/196 */\n", cg_get_string(dst->type),
+            cg_get_string(dst), i, c_type(dst->type->has[i]), cg_get_string(src->type), cg_get_string(src), i,
+            dst->type->has[i]->name ? dst->type->has[i]->name : "?");
+}
+
 // The `clone` hook (`copy`, `clone`, `clone_vector`). (ifa/issues/200 D2)
 static int c_prim_clone(FILE *fp, FA *fa, Fun *f, PNode *n) {
   switch (n->prim->index) {
@@ -1560,6 +1577,7 @@ static int c_prim_clone(FILE *fp, FA *fa, Fun *f, PNode *n) {
       if (cg_get_string(n->lvals[0]) && cg_tag_is_concrete(n->lvals[0]->type))
         fprintf(fp, "  ((%s)%s)->__pyc_tag = &%s;  /* ifa/206 */\n", dst_t, cg_get_string(n->lvals[0]),
                 cg_tag_name(n->lvals[0]->type));
+      c_copy_reconvert(fp, n->rvals[n->rvals.n - 1], n->lvals[0]);
       break;
     }
     case P_prim_clone_vector:
@@ -1589,6 +1607,7 @@ static int c_prim_clone(FILE *fp, FA *fa, Fun *f, PNode *n) {
       // issues/219: the clone copies only the prototype's own layout, which
       // may not hold these fields at all.
       if (n->prim->index == P_prim_clone) c_unset_stamp(fp, n->lvals[0]);
+      if (n->prim->index == P_prim_clone && n->rvals.n == 3) c_copy_reconvert(fp, n->rvals[2], n->lvals[0]);
       // After cloning, populate any method pointer slots for polymorphic dispatch.
       if (n->prim->index == P_prim_clone && cg_get_string(n->lvals[0])) {
         Vec<PolymorphicSlot> *pslots = cg_new_to_val_map.get(f);

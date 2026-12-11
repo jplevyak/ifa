@@ -107,6 +107,10 @@ bool cg_tag_is_concrete(Sym *t);
 // its arm's tag is read through the arm's layout, and that cast is recorded
 // as an obligation of the read in `f`.
 bool cg_union_read_arms(Fun *f, Sym *recv, cchar *symbol, Vec<Sym *> &members, Vec<int> &slots);
+// issues/196: the members of `dst` a clone or copy from `src` must store
+// again, converted from `src`'s own member, because the copied bytes are
+// not readable through `dst`'s layout there.
+void cg_copy_reconvert_slots(Sym *src, Sym *dst, Vec<int> &slots);
 // issues/173 #1: decide `isinstance(x, cls)` for a test the analysis did
 // not fold, from the members of x's type. Returns 1 or 0 when every member
 // gives the same answer, else -1 with `concrete` set to the tagged

@@ -15,7 +15,7 @@
 define noundef i64 @_CG_f_83_0(ptr noundef %0) {
 entry:
   %1 = getelementptr inbounds nuw %Box.77, ptr %0, i32 0, i32 1
-  %2 = load i64, ptr %1, align 4
+  %2 = load i64, ptr %1, align 8
   ret i64 %2
 }
 
@@ -30,7 +30,7 @@ entry:                                            ; preds = %main_prelude
   %0 = getelementptr inbounds nuw %Box.77, ptr %new, i32 0, i32 0
   store ptr @_CG_type_Box_77, ptr %0, align 8
   %1 = getelementptr inbounds nuw %Box.77, ptr %new, i32 0, i32 1
-  store i64 5, ptr %1, align 4
+  store i64 5, ptr %1, align 8
   %2 = call i64 @_CG_observe(ptr %new)
   ret ptr null
 }

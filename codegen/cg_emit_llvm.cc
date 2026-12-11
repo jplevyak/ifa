@@ -1151,7 +1151,11 @@ bool emit_send_period(EmitCtx &ctx, PNode *pn) {
         llvm::Type *fty = st->getElementType(si);
         llvm::Value *v = Builder->CreateLoad(fty, Builder->CreateStructGEP(st, obj, si), "uread");
         if (v->getType() != dst_ty) {
-          if (v->getType()->isIntegerTy() && dst_ty->isFloatingPointTy())
+          // issues/196: a clone whose field is only None (a pointer) or a
+          // {None, S} beside one holding {None, S} (SyntaxError's lineno).
+          if (llvm::Value *a = nil_scalar_adapt(v, dst_ty))
+            v = a;
+          else if (v->getType()->isIntegerTy() && dst_ty->isFloatingPointTy())
             v = Builder->CreateSIToFP(v, dst_ty);
           else if (v->getType()->isFloatingPointTy() && dst_ty->isFloatingPointTy())
             v = Builder->CreateFPCast(v, dst_ty);
@@ -3001,6 +3005,21 @@ static bool emit_send_clone(EmitCtx &ctx, PNode *pn) {
     // issues/219: the clone copies only the prototype's own layout, which
     // may not hold these fields at all (cg.cc's c_unset_stamp).
     if (pn->prim->index == P_prim_clone) llvm_unset_stamp(dst_var->type, dst_struct, new_p);
+    // issues/196: a member the copied bytes cannot be read as through the
+    // destination's layout is stored again, converted from the source's
+    // own (cg.cc's c_copy_reconvert).
+    {
+      Vec<int> slots;
+      if (src_struct != dst_struct || src_var->type != dst_var->type)
+        cg_copy_reconvert_slots(src_var->type, dst_var->type, slots);
+      for (int i : slots) {
+        int si = llvm_fld(src_var->type, i), di = llvm_fld(dst_var->type, i);
+        if (si >= (int)src_struct->getNumElements() || di >= (int)dst_struct->getNumElements()) continue;
+        llvm::Value *v = Builder->CreateLoad(src_struct->getElementType(si), Builder->CreateStructGEP(src_struct, src, si));
+        v = slot_store_cast(v, dst_struct->getElementType(di));
+        Builder->CreateStore(v, Builder->CreateStructGEP(dst_struct, new_p, di));
+      }
+    }
     // ifa/issues/029/030: populate method-pointer slots for
     // polymorphic dispatch (mirrors cg.cc's P_prim_clone
     // polymorphic method-pointer installation logic).

@@ -113,15 +113,31 @@ void llvm_codegen_initialize(FA *fa) {
   // Enable PIC for position-independent code generation
   TheModule->setPICLevel(llvm::PICLevel::BigPIC);
   TheModule->setPIELevel(llvm::PIELevel::Default);
-  // Optionally, set data layout
-  // std::string Error;
-  // auto Target = llvm::TargetRegistry::lookupTarget(TargetTriple, Error);
-  // if (Target) {
-  //   auto TM = Target->createTargetMachine(TargetTriple, "generic", "", llvm::TargetOptions(),
-  //   llvm::Optional<llvm::Reloc::Model>()); TheModule->setDataLayout(TM->createDataLayout());
-  // } else {
-  //   fail("Could not lookup target: %s", Error.c_str());
-  // }
+  // The target's data layout, before anything is emitted. Emission sizes
+  // structs with it (a tuple's allocation, a clone's copy) and stamps
+  // alignments; without it those use LLVM's default layout, where an i64
+  // is 4-byte aligned, so a struct holding a {None, int} ({i64, i8}) came
+  // out smaller than the target lays it out, and a 6-tuple of them lost its
+  // last element (issues/196). llvm_optimize_module sets the same layout
+  // again; it does not depend on the CPU.
+  {
+    std::string err;
+#if LLVM_VERSION_MAJOR >= 22
+    const llvm::Target *target = llvm::TargetRegistry::lookupTarget(TheModule->getTargetTriple(), err);
+#else
+    const llvm::Target *target = llvm::TargetRegistry::lookupTarget(TargetTriple, err);
+#endif
+    if (!target) fail("llvm codegen: no target for %s: %s", TargetTriple.c_str(), err.c_str());
+    std::unique_ptr<llvm::TargetMachine> tm(target->createTargetMachine(
+#if LLVM_VERSION_MAJOR >= 22
+        TheModule->getTargetTriple(),
+#else
+        TargetTriple,
+#endif
+        "generic", "", llvm::TargetOptions(), llvm::Reloc::PIC_));
+    if (!tm) fail("llvm codegen: cannot create a target machine for %s", TargetTriple.c_str());
+    TheModule->setDataLayout(tm->createDataLayout());
+  }
 }
 
 // is_closure_var(Var*) — moved to codegen_common.{h,cc}.

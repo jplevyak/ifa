@@ -3983,6 +3983,35 @@ bool cg_union_read_arms(Fun *f, Sym *recv, cchar *symbol, Vec<Sym *> &members, V
   return true;
 }
 
+// issues/196: a clone or copy copies the source's bytes into the
+// destination's layout, which another CreationSet of the same class may
+// have laid out differently: a class default that only ever holds None is
+// a pointer in the prototype, while an instance that also stores an int
+// there holds a {None, int}. A member the destination cannot read through
+// its own layout (cg_field_compatible, as a union read asks) is stored
+// again, converted from the source's member, after the copy. Only when the
+// two are the same field (its selector, as cg_union_field_members finds a
+// field) and the destination's type admits every type the source's member
+// can hold: otherwise the analysis has the copied value never read as the
+// destination's, and there is nothing to convert it to.
+static bool cg_type_admits(Sym *to, Sym *from) {
+  if (to == from) return true;
+  if (to->type_kind != Type_SUM) return false;
+  if (from->type_kind != Type_SUM) return to->has.in(from);
+  for (Sym *m : from->has)
+    if (m && !to->has.in(m)) return false;
+  return true;
+}
+
+void cg_copy_reconvert_slots(Sym *src, Sym *dst, Vec<int> &slots) {
+  if (!src || !dst || src == dst || src->type_kind != Type_RECORD || dst->type_kind != Type_RECORD) return;
+  int n = src->has.n < dst->has.n ? src->has.n : dst->has.n;
+  for (int i = 0; i < n; i++)
+    if (cg_field_live(dst, i) && cg_field_live(src, i) && src->has[i]->name == dst->has[i]->name &&
+        cg_type_admits(dst->has[i]->type, src->has[i]->type) && !cg_field_compatible(dst, i, src, i))
+      slots.add(i);
+}
+
 void cg_check_layout_contract() {
   int violations = 0;
   bool verbose = getenv("IFA_DBG_LAYOUT") != nullptr;
