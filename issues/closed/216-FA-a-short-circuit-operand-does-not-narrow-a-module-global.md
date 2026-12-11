@@ -1,7 +1,7 @@
 # 216 — the right operand of `or` / `and` does not narrow a module global
 
-**Status: open.** Filed 2026-12-10, from
-[issues/048](../../issues/closed/048-none-int-field-pair-runtime-abort.md)'s exact
+**Status: closed 2026-12-10.** Filed the same day, from
+[issues/048](../../../issues/closed/048-none-int-field-pair-runtime-abort.md)'s exact
 `{None, S}`.
 
 ## Repro
@@ -23,7 +23,7 @@ and under `--strict`.
 
 ## Cause
 
-[closed/177](closed/177-FA-narrowing-does-not-reach-a-module-global.md)'s guard
+[closed/177](177-FA-narrowing-does-not-reach-a-module-global.md)'s guard
 reuse (`guard_reuse_begin` in `python_ifa_build_if1.cc`) lets the reads in
 an `if`'s TRUE branch reuse the guard's own load of a module variable, so
 FA narrows them. The right operand of `or` runs on the guard's FALSE edge,
@@ -47,3 +47,28 @@ does not matter, because the operand has been evaluated by then.
 The repro prints `0` on both backends and under `--strict`. Add it to
 `tests/` beside `optional_scalar.py`, whose `lowest` covers the function
 case.
+
+## Resolution (2026-12-10)
+
+Done as proposed, as one helper. `reuse_loads_begin(src, region)` in
+`python_ifa_build_if1.cc` pushes the reuses of `src`'s unconditional loads
+for the reads in `region`, under 177's kill conditions:
+- no function declares the variable `global`;
+- nothing in `region` mentions the name other than as a read;
+- nothing in `src` stores it after the load.
+
+An `if` calls it with its condition and its branch (`guard_reuse_begin`).
+The `and` / `or` lowering calls it for each operand but the last, with
+the later operands as the region, and pops the reuses after the last one.
+A later operand runs only on the earlier one's short-circuit edge (false
+for `or`, true for `and`), so FA's narrowing of the earlier load's temp
+reaches it.
+
+`tests/short_circuit_narrows_module_global.py` covers `or`, `not (... and
+...)`, a three-operand chain, and a `:=` store in a later operand, which
+must load the cell again. It matches CPython on both backends and under
+`--strict`. With `PYC_GUARDREUSE=0` it fails with this issue's error.
+
+Found on the way: the VALUE of `g is not None and g + 1`, a `{bool, int}`,
+prints wrong on both backends with or without the reuse
+([218](../218-an-and-or-value-of-bool-and-int-prints-wrong.md)).
