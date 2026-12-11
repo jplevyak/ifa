@@ -456,6 +456,10 @@ static llvm::Value *nil_scalar_adapt(llvm::Value *v, llvm::Type *want) {
   }
   if (is_nil_scalar_llvm_type(have) && (want->isIntegerTy() || want->isFloatingPointTy()))
     return slot_store_cast(Builder->CreateExtractValue(v, 0), want);
+  // A read the analysis proved None (ifa/217), as the C backend's
+  // `_CG_opt::operator void *`.
+  if (is_nil_scalar_llvm_type(have) && want->isPointerTy())
+    return llvm::ConstantPointerNull::get(llvm::cast<llvm::PointerType>(want));
   return nullptr;
 }
 
@@ -2266,7 +2270,17 @@ bool emit_send_index_load(EmitCtx &ctx, PNode *pn) {
 
   // List (not vector, not RECORD): GEP through _CG_list_ptr(obj)
   if (t && !t->is_vector && t->type_kind != Type_RECORD) {
-    if (cchar *why = cg_record_stride_read_refusal(t, dst_v->type)) codegen_fail(pn, "%s", why);
+    if (cchar *why = cg_record_stride_read_refusal(t, dst_v->type)) {
+      // ifa/217: as cg.cc, a constant index over a union of tuples laid out
+      // alike up to the field is a field read at that offset.
+      Var *iv = pn->rvals.v[o + 1];
+      Sym *rec = iv && iv->sym && iv->sym->constant ? cg_union_record_field_plan(t, atoi(iv->sym->constant)) : nullptr;
+      llvm::Type *field_ty = nullptr;
+      llvm::Value *fgep = rec ? record_field_gep(rec, obj, idx, &field_ty) : nullptr;
+      if (!fgep) codegen_fail(pn, "%s", why);
+      put_result(ctx, dst_v, coerce_slot_value(Builder->CreateLoad(field_ty, fgep), elem_ty));
+      return true;
+    }
     llvm::BasicBlock *oob_bb = nullptr, *join = nullptr;
     bool checked = emit_list_bounds_guard(ctx, pn, obj, idx, &oob_bb, &join);
     llvm::Value *data = load_list_data_ptr(obj);

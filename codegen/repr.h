@@ -51,6 +51,13 @@ static inline Sym *cg_nil_scalar(Var *v) { return cg_nil_scalar(v ? v->type : nu
 // is involved, the one representation wider than its members. Returns the
 // refusal, or nullptr.
 cchar *cg_record_stride_read_refusal(Sym *t, Sym *e);
+// ifa/217: a constant-index read of field `k` over a union of records
+// (tuples) that agree on the layout up to and including it: the same width
+// and alignment at every position through `k`, and one C type at `k` (or
+// pointers only).
+// Returns the member whose struct addresses the field for all of them, or
+// nullptr.
+Sym *cg_union_record_field_plan(Sym *t, int k);
 // Untyped, or None: a pointer cell that names no pointee, so a typed pointer
 // stored into it or read out of it needs a cast in C.
 bool cg_voidish(Sym *type);

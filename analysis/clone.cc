@@ -1060,6 +1060,80 @@ static void apply_prefix_layout(Vec<Vec<Sym *> *> &groups) {
   }
 }
 
+// ifa/217: tuple CreationSets that reach one AVar are read by the same
+// code, so they must agree on each position's representation. Where the
+// union at position i over such a group is {None, S} -- one tuple holds
+// None there, another a number, or one holds {None, S} -- position i is laid
+// out as {None, S} in every member, and a read over the union finds the
+// same field at the same offset in each. A representation decision (what
+// the target can hold), not a split or a merge: every CreationSet keeps
+// its identity and its own types.
+//
+// Keyed by the position's AVar (cs->vars[i]); read by determine_layouts
+// (the size) and compute_member_types (the struct member's type).
+static std::unordered_map<AVar *, Sym *> tuple_position_opt;
+
+static void unify_tuple_positions() {
+  tuple_position_opt.clear();
+  std::unordered_map<CreationSet *, CreationSet *> parent;
+  auto find = [&](CreationSet *c) {
+    while (parent[c] != c) c = parent[c] = parent[parent[c]];
+    return c;
+  };
+  auto visit = [&](AVar *av) {
+    if (!av || !av->out) return;
+    CreationSet *first = nullptr;
+    for (CreationSet *cs : av->out->sorted) {
+      if (!cs || !is_tuple_instance_cs(cs)) continue;
+      if (!parent.count(cs)) parent[cs] = cs;
+      if (!first)
+        first = cs;
+      else {
+        CreationSet *a = find(first), *b = find(cs);
+        if (a != b) parent[b] = a;
+      }
+    }
+  };
+  for (Fun *f : fa->funs)
+    for (Var *v : f->fa_all_Vars)
+      for (int i = 0; i < v->avars.n; i++)
+        if (v->avars[i].key && v->avars[i].value) visit(v->avars[i].value);
+  for (CreationSet *cs : fa->css)
+    if (cs) {
+      for (AVar *iv : cs->vars) visit(iv);
+      visit(get_element_avar(cs));
+    }
+  std::unordered_map<CreationSet *, Vec<CreationSet *>> groups;
+  for (auto &kv : parent) groups[find(kv.first)].add(kv.first);
+  for (auto &g : groups) {
+    Vec<CreationSet *> &members = g.second;
+    if (members.n < 2) continue;
+    int width = 0;
+    for (CreationSet *cs : members) width = std::max(width, cs->vars.n);
+    for (int i = 0; i < width; i++) {
+      Sym *scalar = nullptr;
+      bool nil = false, other = false;
+      for (CreationSet *cs : members) {
+        if (i >= cs->vars.n || !cs->vars[i] || !cs->vars[i]->out) continue;
+        for (CreationSet *x : cs->vars[i]->out->sorted) {
+          if (!x || !x->sym) continue;
+          Sym *t = x->sym->is_constant && x->sym->type ? x->sym->type : x->sym;
+          if (t == sym_nil_type)
+            nil = true;
+          else if (t->num_kind) {
+            if (scalar && scalar != t) other = true;
+            scalar = t;
+          } else
+            other = true;
+        }
+      }
+      if (!nil || !scalar || other) continue;
+      for (CreationSet *cs : members)
+        if (i < cs->vars.n && cs->vars[i]) tuple_position_opt[cs->vars[i]] = scalar;
+    }
+  }
+}
+
 static void determine_layouts() {
   // ifa/issues/123: measure which hierarchies need a common base prefix
   // (probe-only for now -- nothing consumes `prefix_groups` yet).
@@ -1115,6 +1189,16 @@ static void determine_layouts() {
       unsigned int size = 0, alignment = 0;
       // issues/048: `{None, S}` for a numeric S is S and a None flag, one
       // member laid out as a struct of the two (repr.h, CGRepr::NIL_SCALAR).
+      auto forced = tuple_position_opt.find(iv);
+      if (forced != tuple_position_opt.end()) {  // ifa/217
+        Sym *sc = forced->second;
+        alignment = sc->alignment;
+        size = 2 * sc->size;
+        if (alignment) offset = (offset + alignment - 1) & ~(alignment - 1);
+        iv->ivar_offset = offset;
+        offset += size;
+        continue;
+      }
       if (atype_repr(iv->out->type).nil_scalar()) {
         for (CreationSet *x : *iv->out->type)
           if (x && x->sym && !repr_is_unit(x->sym) && !repr_is_unit(x->sym->type)) {
@@ -1454,6 +1538,18 @@ Sym *concrete_type_set_to_type(Vec<Sym *> &t) {
 // CreationSet::id is assigned in analysis order, so it is stable.
 static CreationSet *canonical_cs(Vec<CreationSet *> *eqcss) { return canonical_in_set(*eqcss); }
 
+// issues/048: the `{None, S}` sum for a numeric S, interned.
+static Sym *nil_scalar_sum(Sym *scalar, cchar *site) {
+  Sym *opt = new_sum_type();
+  opt->has.add(sym_nil_type);
+  opt->has.add(scalar);
+  qsort(opt->has.v, opt->has.n, sizeof(opt->has[0]), compar_syms);
+  if (!(opt = if1->callback->make_LUB_type(opt))) return nullptr;
+  opt = intern_sum(opt);
+  sum_audit_register(opt, site);
+  return opt;
+}
+
 static int compute_member_types(Vec<CreationSet *> *eqcss) {
   Sym *sym = canonical_cs(eqcss)->type;
   Sym *orig_sym = canonical_cs(eqcss)->sym;
@@ -1547,19 +1643,26 @@ static int compute_member_types(Vec<CreationSet *> *eqcss) {
     // (cg_record_stride_read_refusal) rather than widened.
     bool tuple = is_tuple_instance_cs(canonical_cs(eqcss));
     if (nil && scalar && !other && (!tuple || opt)) {
-      if (!opt) {
-        opt = new_sum_type();
-        opt->has.add(sym_nil_type);
-        opt->has.add(scalar);
-        qsort(opt->has.v, opt->has.n, sizeof(opt->has[0]), compar_syms);
-        if (!(opt = if1->callback->make_LUB_type(opt))) return -1;
-        opt = intern_sum(opt);
-        sum_audit_register(opt, "list_literal");
-      }
+      if (!opt && !(opt = nil_scalar_sum(scalar, "list_literal"))) return -1;
       for (Sym *m : sym->has)
         if (m) m->type = opt;
     }
   }
+  // ifa/217: a position the tuples it is unioned with need as {None, S}.
+  if (is_tuple_instance_cs(canonical_cs(eqcss)))
+    for (int i = 0; i < sym->has.n; i++) {
+      if (!sym->has[i]) continue;
+      Sym *scalar = nullptr;
+      for (CreationSet *cs : *eqcss)
+        if (cs && i < cs->vars.n && cs->vars[i]) {
+          auto it = tuple_position_opt.find(cs->vars[i]);
+          if (it != tuple_position_opt.end()) scalar = it->second;
+        }
+      if (!scalar || cg_nil_scalar(sym->has[i]->type)) continue;
+      Sym *opt = nil_scalar_sum(scalar, "tuple_union");
+      if (!opt) return -1;
+      sym->has[i]->type = opt;
+    }
   if (getenv("IFA_DBG_MEMBERTYPES")) {
     fprintf(stderr, "MEMBERTYPES sym=%s#%d orig=%s n=%d has.n=%d eqcss=%d cs:", sym->name ? sym->name : "?",
             sym->id, orig_sym->name ? orig_sym->name : "?", n, sym->has.n, eqcss->n);
@@ -2411,6 +2514,7 @@ int clone(FA *afa) {
   dbg_clone_stage("00-initialize");
   dbg_trace_avar("00-initialize");
   { extern void dbg_trace_fa_state(cchar *); dbg_trace_fa_state("00-initialize"); }
+  unify_tuple_positions();  // ifa/217
   determine_layouts();
   dbg_clone_stage("10-layouts");
   dbg_trace_avar("10-layouts");

@@ -1215,7 +1215,17 @@ static int c_prim_index_load(FILE *fp, FA *fa, Fun *f, PNode *n) {
           else
             fprintf(fp, "_CG_int_from_string(%s,%s);\n", cg_get_string(n->rvals[o]), cg_get_string(n->rvals[o + 1]));
         } else {
-          if (cchar *why = cg_record_stride_read_refusal(t, e)) codegen_fail(n, "%s", why);
+          if (cchar *why = cg_record_stride_read_refusal(t, e)) {
+            // ifa/217: over a union of tuples laid out alike up to the
+            // field, a constant index is a field read at that offset.
+            Sym *rec = single_idx && n->rvals[o + 1]->sym->constant
+                           ? cg_union_record_field_plan(t, atoi(n->rvals[o + 1]->sym->constant))
+                           : nullptr;
+            if (!rec) codegen_fail(n, "%s", why);
+            fprintf(fp, "((%s)%s)->e%d;\n", cg_get_string(rec), cg_get_string(n->rvals[o]),
+                    atoi(n->rvals[o + 1]->sym->constant));
+            break;
+          }
           cchar *ety = c_type(e);
           fprintf(fp, "((%s", ety);
           for (int i = o + 1; i < ne; i++) fprintf(fp, "*");

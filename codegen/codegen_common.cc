@@ -199,6 +199,26 @@ cchar *cg_record_stride_read_refusal(Sym *t, Sym *e) {
   return nullptr;
 }
 
+Sym *cg_union_record_field_plan(Sym *t, int k) {
+  if (!t || t->type_kind != Type_SUM || !t->has.n || k < 0) return nullptr;
+  Sym *r0 = t->has[0];
+  for (Sym *m : t->has) {
+    if (!m || m->type_kind != Type_RECORD || m->is_vector || k >= m->has.n) return nullptr;
+    if (cg_has_classtag(m) != cg_has_classtag(r0)) return nullptr;
+    for (int j = 0; j <= k; j++) {
+      Sym *a = m->has[j] ? m->has[j]->type : nullptr, *b = r0->has[j] ? r0->has[j]->type : nullptr;
+      if (!a || !b) return nullptr;
+      if (cg_repr(a).width != cg_repr(b).width || a->alignment != b->alignment) return nullptr;
+      // At `k`, one C type, or two pointers (None beside a str): the read
+      // casts to its destination either way.
+      if (j == k && a != b && !(cg_repr(a).pointer_like() && cg_repr(b).pointer_like()) &&
+          (!a->cg_string || !b->cg_string || strcmp(a->cg_string, b->cg_string)))
+        return nullptr;
+    }
+  }
+  return r0;
+}
+
 Sym *cg_nil_scalar(Sym *t) {
   if (!t || t->type_kind != Type_SUM || t->has.n != 2) return nullptr;
   Sym *s = t->has[0] == sym_nil_type ? t->has[1] : t->has[1] == sym_nil_type ? t->has[0] : nullptr;
@@ -1843,6 +1863,11 @@ bool poly_dispatch_is_nil_receiver(Fun *candidate, PNode *pn, int *rval_idx) {
     np.inc();
     Var *argv = candidate->args.get(cp);
     if (!argv || !argv->type) continue;
+    // The receiver is the method's own `self`, not any formal that is
+    // None: `str.__eq__(self, x)` with x None is a str method, and calling
+    // it the None arm left a {None, str} receiver with two None arms
+    // (a set of `(int, Optional[str])` tuples).
+    if (candidate->sym->self && argv->sym != candidate->sym->self) continue;
     if (argv->type == sym_nil_type) {
       if (rval_idx) *rval_idx = (int)Position2int(cp->pos[0]) - 1;
       return true;
