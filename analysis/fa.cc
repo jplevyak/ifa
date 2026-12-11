@@ -3152,6 +3152,9 @@ static Var *peel_guarded_bool_merge(PNode *p, Var *cur, int max_depth) {
 // none for a list caller, and `l` had no type. It also peeled through
 // `it.__next__()` as if the result were `it`. Only a call the frontend
 // names a truth wrapper (narrowing_wrapper_polarity) is peeled now.
+static void narrow_repeated_reads(PNode *ifp, EntrySet *es, Var *operand, int side, AVarRestrictPred pred, Sym *cls,
+                                  AType *type);  // issues/196
+
 static PNode *peel_wrapper_def(Var *v, bool *negated, int max_depth = 6) {
   *negated = false;
   if (!v || !v->def) return v ? v->def : nullptr;
@@ -3709,6 +3712,8 @@ static void add_pnode_constraints(PNode *p, EntrySet *es, Vec<PNode *> &done) {
               flow_var_type_permit(lv, narrow_true_type);
           }
         }
+        if (narrow_operand)
+          narrow_repeated_reads(p, es, narrow_operand, 0, narrow_true_pred, narrow_pred_cls, narrow_true_type);
         PNode *n = p->cfg_succ[0];
         if (done.set_add(n)) add_pnode_constraints(n, es, done);
       }
@@ -3724,6 +3729,8 @@ static void add_pnode_constraints(PNode *p, EntrySet *es, Vec<PNode *> &done) {
               flow_var_type_permit(lv, narrow_false_type);
           }
         }
+        if (narrow_operand)
+          narrow_repeated_reads(p, es, narrow_operand, 1, narrow_false_pred, narrow_pred_cls, narrow_false_type);
         PNode *n = p->cfg_succ[1];
         if (done.set_add(n)) add_pnode_constraints(n, es, done);
       }
@@ -3735,6 +3742,137 @@ static void add_pnode_constraints(PNode *p, EntrySet *es, Vec<PNode *> &done) {
     for (Var *v : n->lvals) flow_vars(vv, make_AVar(v, es));
   }
   for (PNode *n : p->cfg_succ) if (done.set_add(n)) add_pnode_constraints(n, es, done);
+}
+
+// issues/196: a narrowing reaches a REPEATED read. `x[2] if x[2] is not None
+// else -1` tests one read of `x[2]` and uses another; the test narrows the
+// first (the IF's phy split of its result), and the second was still
+// {None, int}. When both are the same constant-key read -- `m = x.sel;
+// r = m(k)` with one selector, one constant key and the same receiver, the
+// second's reaching the IF's branch only through this IF's phy split -- and
+// the receiver is a tuple, the second read IS the first value: a tuple is
+// immutable and its `__getitem__` is the builtin's. "The same receiver" is
+// one root value (value_root: back through moves and phy splits to a local's
+// single definition or a formal), and the second read must be dominated by
+// the IF's successor on the narrowed side. The second read's result then
+// gets the same restriction.
+//
+// Whether the receiver is a tuple is a property of the converged types, so
+// it is asked at quiescence (verify_repeated_reads, when no stage acted): a
+// site whose receiver turns out to hold anything else is disabled for good
+// and the analysis runs again. Disabling only ever grows, so this ends.
+struct RepeatedRead {
+  EntrySet *es;
+  PNode *read;  // the second read's call
+  Var *recv;    // its receiver
+};
+static Vec<RepeatedRead> repeated_reads;  // installed this pass
+static std::unordered_set<PNode *> repeated_reads_disabled;
+
+// `r = m(k)` with `m = recv.sel` and `k` a constant: the read's parts.
+static bool constant_key_read(PNode *call, Var **recv, Sym **sel, Sym **key) {
+  if (!call || !call->code || call->code->kind != Code_SEND || call->rvals.n != 2 || call->lvals.n != 1) return false;
+  Var *m = call->rvals[0], *k = call->rvals[1];
+  if (!m || !k || !k->sym || !k->sym->is_constant || !m->def) return false;
+  PNode *b = m->def;
+  if (!b->code || b->code->kind != Code_SEND || b->rvals.n != 4 || b->lvals.n != 1 || b->lvals[0] != m) return false;
+  if (b->rvals[0]->sym != sym_operator || b->rvals[2]->sym != sym_period || !b->rvals[3]->sym->is_symbol) return false;
+  *recv = b->rvals[1];
+  *sel = b->rvals[3]->sym;
+  *key = k->sym;
+  return true;
+}
+
+// The value `v` is a copy of: back through moves and phy splits (a phy's
+// copies are the value it splits). In SSU form the root has one definition.
+static Var *value_root(Var *v) {
+  for (int hops = 0; v && hops < 256; hops++) {
+    PNode *d = v->def;
+    if (!d) return v;
+    if (d->code && d->code->kind == Code_MOVE && d->rvals.n == 1 && d->lvals.n == 1 && d->lvals[0] == v) {
+      v = d->rvals[0];
+      continue;
+    }
+    PNode *src = nullptr;
+    for (PNode *y : d->phy)
+      for (Var *l : y->lvals)
+        if (l == v) src = y;
+    if (!src || !src->rvals.n) return v;
+    v = src->rvals[0];
+  }
+  return nullptr;
+}
+
+// Is the root one value for the whole contour? A local's SSU definition is
+// (one def), as is a formal; a global can be stored between two reads, and a
+// local with no def that is not a formal is someone else's cell.
+static bool single_value(Var *root, Fun *f) {
+  if (!root || !root->sym || !root->sym->is_local) return false;
+  if (root->def) return true;
+  for (int i = 0; i < f->args.n; i++)
+    if (f->args.v[i].key && f->args.v[i].value == root) return true;
+  return false;
+}
+
+// Does every path from `f`'s entry to `q` pass through `s`?
+static bool dominated_by(PNode *q, PNode *s, Fun *f) {
+  if (q == s) return true;
+  if (!f->entry || f->entry == s) return f->entry == s;
+  Vec<PNode *> todo;
+  std::unordered_set<PNode *> seen{f->entry, s};
+  todo.add(f->entry);
+  while (todo.n) {
+    PNode *n = todo.pop();
+    if (n == q) return false;
+    for (PNode *m : n->cfg_succ)
+      if (m && seen.insert(m).second) todo.add(m);
+  }
+  return true;
+}
+
+static bool tuple_only(AVar *av) {
+  if (!av || !av->out || !av->out->sorted.n) return false;
+  for (CreationSet *cs : av->out->sorted)
+    if (!cs || !is_tuple_instance_cs(cs) || !(cs->sym == sym_tuple || cs->sym->type == sym_tuple ||
+                                              sym_tuple->specializers.set_in(cs->sym)))
+      return false;
+  return true;
+}
+
+static void narrow_repeated_reads(PNode *ifp, EntrySet *es, Var *operand, int side, AVarRestrictPred pred, Sym *cls,
+                                  AType *type) {
+  if (pred == RP_None && (!type || type == fa->type_world.bottom_type)) return;
+  Var *r = operand;
+  while (r && r->def && r->def->code && r->def->code->kind == Code_MOVE && r->def->rvals.n == 1) r = r->def->rvals[0];
+  Var *x;
+  Sym *sel, *key;
+  if (!r || !r->def || !constant_key_read(r->def, &x, &sel, &key)) return;
+  Var *root = value_root(x);
+  if (!single_value(root, es->fun)) return;
+  for (PNode *q : es->fun->fa_send_PNodes) {
+    if (q == r->def || repeated_reads_disabled.count(q)) continue;
+    Var *x2;
+    Sym *sel2, *key2;
+    if (!constant_key_read(q, &x2, &sel2, &key2) || sel2 != sel || key2 != key) continue;
+    if (!root || value_root(x2) != root) continue;
+    if (side >= ifp->cfg_succ.n || !dominated_by(q, ifp->cfg_succ[side], es->fun)) continue;
+    AVar *lv = make_AVar(q->lvals[0], es);
+    if (pred != RP_None)
+      flow_var_permit_pred(lv, pred, cls);
+    else
+      flow_var_type_permit(lv, type);
+    repeated_reads.add(RepeatedRead{es, q, x2});
+  }
+}
+
+// At quiescence: every installed site whose receiver is not tuple-only is
+// disabled. Returns whether any was, which asks for another pass.
+static bool verify_repeated_reads() {
+  bool bad = false;
+  for (RepeatedRead &rr : repeated_reads)
+    if (!tuple_only(make_AVar(rr.recv, rr.es)) && repeated_reads_disabled.insert(rr.read).second) bad = true;
+  repeated_reads.clear();
+  return bad;
 }
 
 // issues/175: the walk resumes where it was asked to, once the contour has
@@ -15444,6 +15582,7 @@ static void analyze_to_convergence() {
     first_pass = false;
     int arity_epoch_at_start = dispatch_arity_epoch;
     compute_es_can_raise();
+    repeated_reads.clear();  // issues/196: re-recorded by this pass's walk
     initialize_pass();
     // The top edge is enqueued even under selective invalidation, and
     // that is deliberate. Skipping it (seeding only the affected edges)
@@ -15584,6 +15723,14 @@ static void analyze_to_convergence() {
         html_finalize_fa_pass(fa, pass_before_extend);
       }
       loop_again = (ext || rea || fil || ret || ow || raise_grew || arity_flipped);
+      // issues/196: at quiescence, a repeated read narrowed on a receiver
+      // that is not tuple-only is disabled and the analysis runs again.
+      // Asked only here: mid-analysis a receiver can hold a start-merged
+      // CreationSet's union, and disabling on that would be deciding on
+      // transient types (ifa/170). Until then the restriction only removes
+      // None from a value, so it can hide a demand, never make one; the
+      // pass after a disable re-derives without it.
+      if (!loop_again && verify_repeated_reads()) loop_again = true;
     }
   } while (loop_again && (analysis_pass <= fa->pass_limit || settle_pass_pending));
   if (getenv("PYC_DBG_OSC"))
