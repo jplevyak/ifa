@@ -5131,6 +5131,28 @@ static void collect_var_type_violations() {
                 if (ty->num_kind) nums.set_add(ty); else ++others;
               }
           if (nums.set_count() && (others || nums.set_count() > 1)) {
+            // issues/196 probe: PYC_DBG_IDXREC=1 names the record and who made it.
+            if (getenv("PYC_DBG_IDXREC")) {
+              fprintf(stderr, "IDXREC p=%d fn=%s es=%d cs=%d sym=%s fields=%d defs=%d split_origin=%d\n", analysis_pass,
+                      es->fun->sym && es->fun->sym->name ? es->fun->sym->name : "?", es->id, cs->id,
+                      cs->sym->name ? cs->sym->name : "?", cs->vars.n, cs->defs.set_count(),
+                      cs->split_origin ? cs->split_origin->id : -1);
+              for (int k = 0; k < cs->vars.n && k < 6; k++) {
+                fprintf(stderr, "  field %d:", k);
+                if (cs->vars[k] && cs->vars[k]->out)
+                  for (CreationSet *c : cs->vars[k]->out->type->sorted) if (c && c->sym)
+                    fprintf(stderr, " %s", c->sym->name ? c->sym->name : "?");
+                fprintf(stderr, "\n");
+              }
+              int nd = 0;
+              for (AVar *d : cs->defs) if (d && nd++ < 12) {
+                EntrySet *de = d->contour_is_entry_set ? (EntrySet *)d->contour : nullptr;
+                Sym *ds = d->var ? d->var->sym : nullptr;
+                fprintf(stderr, "  def in=%s es=%d at %s:%d\n",
+                        de && de->fun && de->fun->sym && de->fun->sym->name ? de->fun->sym->name : "(cs)", de ? de->id : -1,
+                        ds && ds->ast ? ds->ast->pathname() : "?", ds && ds->ast ? ds->ast->line() : 0);
+              }
+            }
             type_violation(ATypeViolation_kind::PRIMITIVE_ARGUMENT, index, index->out, nullptr, nullptr);
             break;
           }
@@ -13353,6 +13375,26 @@ static bool formal_types_moved(int aa) {
     ess0 = fa->ess.n, css0 = fa->css.n, viol0 = fa->type_violations.set_count();
       census.stage_aes0 = fa->all_entry_sets.n, census.stage_acs0 = fa->all_creation_sets.n;
     collect_type_confluences(confluences);
+    // issues/196 probe: PYC_DBG_CONFLDUMP=1 lists every confluence this
+    // stage is handed -- function, contour, variable, where, and its type
+    // -- on passes where the confluence count changed. Sort and diff two
+    // runs to see which confluences a frontend change added.
+    if (getenv("PYC_DBG_CONFLDUMP")) {
+      static int last_n = -1;
+      if (confluences.n != last_n) {
+        last_n = confluences.n;
+        for (AVar *av : confluences) {
+          EntrySet *es = av->contour_is_entry_set ? (EntrySet *)av->contour : nullptr;
+          Sym *vs = av->var ? av->var->sym : nullptr;
+          fprintf(stderr, "CONFLDUMP p=%d n=%d fn=%s es=%d var=%s formal=%d at %s:%d type:", analysis_pass,
+                  confluences.n, es && es->fun && es->fun->sym && es->fun->sym->name ? es->fun->sym->name : "?",
+                  es ? es->id : -1, vs && vs->name ? vs->name : "?", av->var && av->var->is_formal ? 1 : 0,
+                  vs && vs->ast ? vs->ast->pathname() : "?", vs && vs->ast ? vs->ast->line() : 0);
+          for (CreationSet *c : av->out->type->sorted) fprintf(stderr, " %s", c->sym->name ? c->sym->name : "?");
+          fprintf(stderr, "\n");
+        }
+      }
+    }
     cur_split_stage = (int)FAPassStage::TYPE_CONFLUENCE;
     analyze_again = split_ess_for_type(confluences, SPLIT_EDGES);
     fa->stage_time[(int)FAPassStage::TYPE_CONFLUENCE] += stage_timer.lap();
@@ -15719,6 +15761,50 @@ static void analyze_to_convergence() {
       if (getenv("PYC_DBG_STAGEDELTA"))
         fprintf(stderr, "PASSEND p=%d extend=%d reanalyze=%d fills=%d retract=%d arity=%d viol=%d\n",
                 analysis_pass, ext, rea, fil, ret, arity_flipped ? 1 : 0, fa->type_violations.set_count());
+      // issues/196 probe: PYC_DBG_VIOLLOC=N -- when a pass ends with more than
+      // N violations, a histogram of where they are (function, file:line,
+      // kind), largest first, and the smallest type each place holds.
+      // ... and PYC_DBG_NEWFUNS=1: the live function count each pass, and
+      // the functions with an EntrySet now that had none the pass before.
+      if (getenv("PYC_DBG_NEWFUNS")) {
+        static Vec<Fun *> prev;
+        Vec<Fun *> now;
+        for (EntrySet *e : fa->ess) if (e && e->fun) now.set_add(e->fun);
+        int added = 0;
+        for (Fun *f : now) if (f && !prev.set_in(f)) added++;
+        fprintf(stderr, "NEWFUNS p=%d live=%d new=%d\n", analysis_pass, now.set_count(), added);
+        if (prev.n && added)
+          for (Fun *f : now) if (f && !prev.set_in(f))
+            fprintf(stderr, "  NEWFUN %s %s:%d\n", f->sym && f->sym->name ? f->sym->name : "?",
+                    f->sym && f->sym->ast && f->sym->ast->pathname() ? f->sym->ast->pathname() : "?",
+                    f->sym && f->sym->ast ? f->sym->ast->line() : 0);
+        prev.move(now);
+      }
+      if (cchar *vl = getenv("PYC_DBG_VIOLLOC")) {
+        int lim = atoi(vl);
+        if (fa->type_violations.set_count() > lim) {
+          std::map<std::string, std::pair<int, int>> hist;  // key -> (count, min type size)
+          for (ATypeViolation *v : fa->type_violations) if (v && v->av) {
+            EntrySet *ves = v->av->contour_is_entry_set && v->av->contour != GLOBAL_CONTOUR ? (EntrySet *)v->av->contour : nullptr;
+            Sym *vs = v->av->var ? v->av->var->sym : nullptr;
+            char key[512];
+            snprintf(key, sizeof(key), "%s %s:%d kind=%d",
+                     ves && ves->fun && ves->fun->sym && ves->fun->sym->name ? ves->fun->sym->name : "(global)",
+                     vs && vs->ast && vs->ast->pathname() ? vs->ast->pathname() : "?", vs && vs->ast ? vs->ast->line() : 0,
+                     (int)v->kind);
+            int sz = v->av->out && v->av->out->type ? v->av->out->type->sorted.n : -1;
+            auto &h = hist[key];
+            if (!h.first || sz < h.second) h.second = sz;
+            h.first++;
+          }
+          std::vector<std::pair<int, std::string>> order;
+          for (auto &kv : hist) order.push_back({kv.second.first, kv.first});
+          std::sort(order.rbegin(), order.rend());
+          fprintf(stderr, "VIOLLOC p=%d total=%d places=%d\n", analysis_pass, fa->type_violations.set_count(), (int)order.size());
+          for (int i = 0; i < (int)order.size() && i < 60; i++)
+            fprintf(stderr, "  VIOLLOC %5d mintype=%d %s\n", order[i].first, hist[order[i].second].second, order[i].second.c_str());
+        }
+      }
       if (html_telemetry_on()) {
         html_finalize_fa_pass(fa, pass_before_extend);
       }

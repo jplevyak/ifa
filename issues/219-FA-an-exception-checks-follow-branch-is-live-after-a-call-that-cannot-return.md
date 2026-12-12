@@ -94,11 +94,12 @@ So the common factor is removing the fall-off `None` from
 `parse_file`'s result (both changes do), not the assert. With the None
 gone, TYPE_CONFL finds about 25 more confluences at a clean settle and
 splits about 245 EntrySets at once, and the reanalyze after that split is
-what explodes. Each step in that chain is unexplained: which confluences
-are new, why one stage splits 245 contours for them, and why the
-contours it creates start out violating. **That is the defect to chase
-next**, and it is not in this issue's mechanism: a more precise
-`parse_file` should not make the analysis diverge. Changing when cuts
+what explodes. Explained in issues/196 (2026-12-12): it is not a
+defect. With the None gone, the analysis reaches the demand of shedskin's
+visitor dispatch (`getattr(self, "visit_" + ...)`); CONST_DEMAND splits
+`str.__add__` by constant so the name folds, the dispatch resolves, and
+680 functions (shedskin's inference engine and C++ backend) are analyzed
+for the first time. The violations are that code's first pass. Changing when cuts
 were decided did not help (selective invalidation is irrelevant,
 `ifa_selective` being 0; clearing at inlining; a lfp over the walk; a
 structural lfp), which fits: the cut's timing was never the trigger.
@@ -152,7 +153,8 @@ above is the record; the patch was not kept in the tree.
 
 ## To reopen
 
-First find why TYPE_CONFL's ~245-EntrySet split after the None is gone
-makes the reanalyze diverge (issues/196 tracks it, since shedskin is
-where it shows). Then do the cut again and sweep the corpus with it on and
-off; the measurement this issue lacks is what it buys there.
+The cut on its own merits: it was measured on the corpus (above) and buys
+nothing there past the frontend fix. Reopen it when a program needs one of
+the leaks it closes and the frontend fix does not: an assignment after a
+call that only raises, the fall-through after a failing assert, or a
+method that only raises.
