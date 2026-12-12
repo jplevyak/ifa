@@ -933,10 +933,30 @@ static int c_prim_setter(FILE *fp, FA *fa, Fun *f, PNode *n) {
           // issues/219: the field is set from now on -- even when its value
           // is not stored (a constant, a field nothing reads): a checked
           // read still tests the bit.
-          if ((cg_unset_repr(obj, i) == CG_UNSET_BIT || cg_layout_words_first(obj)) && n->rvals[1]->live &&
-              cg_get_string(n->rvals[1]))
-            fprintf(fp, "  ((%s)%s)->__pyc_set[%d] |= 1ull << %d;\n", cg_get_string(obj), cg_get_string(n->rvals[1]),
-                    cg_unset_bit(obj, i) / 64, cg_unset_bit(obj, i) % 64);
+          // A receiver of several classes (one cast serves them all) is
+          // stamped per class, by its tag, at that class's own bit -- as
+          // c_unset_check reads it. Stamping only the representative's bit
+          // left another class's field reading unset: a shared
+          // `Handler.__init__` set `level` on a StreamHandler's bit and a
+          // Collect raised AttributeError.
+          if (n->rvals[1]->live && cg_get_string(n->rvals[1])) {
+            cchar *x = cg_get_string(n->rvals[1]);
+            Vec<Sym *> cls;
+            Vec<int> idx;
+            bool by_tag = false;
+            if (n->rvals[1]->type != obj) cg_unset_arms(n, symbol, cls, idx, &by_tag);
+            if (cls.n) {
+              for (int k = 0; k < cls.n; k++) {
+                if (cg_unset_repr(cls[k], idx[k]) != CG_UNSET_BIT && !cg_layout_words_first(cls[k])) continue;
+                if (by_tag)
+                  fprintf(fp, "  if (*(_CG_TypeObject **)(void *)%s == &%s) ", x, cg_tag_name(cls[k]));
+                fprintf(fp, "  ((%s)(void *)%s)->__pyc_set[%d] |= 1ull << %d;\n", cg_get_string(cls[k]), x,
+                        cg_unset_bit(cls[k], idx[k]) / 64, cg_unset_bit(cls[k], idx[k]) % 64);
+              }
+            } else if (cg_unset_repr(obj, i) == CG_UNSET_BIT || cg_layout_words_first(obj))
+              fprintf(fp, "  ((%s)%s)->__pyc_set[%d] |= 1ull << %d;\n", cg_get_string(obj), x,
+                      cg_unset_bit(obj, i) / 64, cg_unset_bit(obj, i) % 64);
+          }
           // P_prim_setter's analyzer (fa.cc:1781) flows val
           // (rvals[4]) into the lvalue — the lvalue carries
           // val's type, matching Python's chained-assignment

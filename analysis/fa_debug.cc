@@ -519,6 +519,55 @@ void show_violations_each(FA *fa, ViolationReportFn report, void *ctx) {
       case ATypeViolation_kind::NOTYPE:
         show_name(memfp, v->av);
         fprintf(memfp, "has no type\n");
+        // Where a NOTYPE really is: the function and contour it is in (the
+        // report names the first user frame), and that contour's in-edges
+        // with their call sites and actual types.
+        if (getenv("IFA_DBG_VIOLFUN") && v->av && v->av->contour_is_entry_set && v->av->contour) {
+          EntrySet *es = (EntrySet *)v->av->contour;
+          Fun *f = es->fun;
+          fprintf(memfp, "  [violfun] in %s es=%d (%s:%d)\n", f && f->sym && f->sym->name ? f->sym->name : "?", es->id,
+                  f && f->sym ? f->sym->filename() : "?", f && f->sym ? f->sym->line() : 0);
+          for (AEdge *ee : es->edges) {
+            if (!ee) continue;
+            Code *site = ee->pnode ? ee->pnode->code : nullptr;
+            fprintf(memfp, "    <- from %s es=%d at %s:%d args=",
+                    ee->from && ee->from->fun && ee->from->fun->sym && ee->from->fun->sym->name
+                        ? ee->from->fun->sym->name : "(root)",
+                    ee->from ? ee->from->id : -1, site ? site->filename() : "?", site ? site->line() : 0);
+            form_Map(MapElemMPositionAVarPair, mq, ee->args) {
+              AVar *aa = mq->value;
+              fprintf(memfp, " [");
+              if (aa && aa->out && aa->out->type)
+                for (CreationSet *c : aa->out->type->sorted)
+                  if (c && c->sym) fprintf(memfp, "%s#%d ", c->sym->name ? c->sym->name : "?", c->id);
+              fprintf(memfp, "]");
+            }
+            fprintf(memfp, "\n");
+            // The caller's own formals, each CreationSet with its creation
+            // points: which allocations a merged receiver stands for.
+            EntrySet *fes = ee->from;
+            if (fes && fes->fun) {
+              form_Map(MapElemMPositionVarPair, mp, fes->fun->args) {
+                Var *fv = mp->value;
+                if (!fv || !fv->sym) continue;
+                AVar *fav = make_AVar(fv, fes);
+                if (!fav || !fav->out || !fav->out->type) continue;
+                for (CreationSet *c : fav->out->type->sorted) {
+                  if (!c || !c->sym || c->sym->constant) continue;
+                  fprintf(memfp, "      formal %s cs=%s#%d defs:", fv->sym->name ? fv->sym->name : "?",
+                          c->sym->name ? c->sym->name : "?", c->id);
+                  int k = 0;
+                  for (AVar *d : c->defs) {
+                    if (!d || !d->var || !d->var->def || !d->var->def->code) continue;
+                    if (++k > 40) { fprintf(memfp, " ..."); break; }
+                    fprintf(memfp, " %s:%d", d->var->def->code->filename(), d->var->def->code->line());
+                  }
+                  fprintf(memfp, "\n");
+                }
+              }
+            }
+          }
+        }
         break;
       case ATypeViolation_kind::BOXING:
         show_name(memfp, v->av);
@@ -1288,7 +1337,19 @@ void report_fun_entry_sets() {
   cchar *want = getenv("IFA_DBG_FUNES");
   if (!want) return;
   for (Fun *f : fa->funs) {
-    if (!f || !f->sym || !f->sym->name || strcmp(f->sym->name, want)) continue;
+    if (!f || !f->sym || !f->sym->name) continue;
+    {  // a comma-separated list of names
+      bool hit = false;
+      size_t nl = strlen(f->sym->name);
+      for (cchar *p = want; *p;) {
+        cchar *e = strchr(p, ',');
+        size_t n = e ? (size_t)(e - p) : strlen(p);
+        if (n == nl && !strncmp(p, f->sym->name, n)) { hit = true; break; }
+        if (!e) break;
+        p = e + 1;
+      }
+      if (!hit) continue;
+    }
     int n = 0;
     for (EntrySet *es : fa->ess) if (es && es->fun == f) ++n;
     fprintf(stderr, "FUNES fun=%s contours=%d\n", f->sym->name, n);
@@ -1312,10 +1373,11 @@ void report_fun_entry_sets() {
       // must be answered with data, not assumed.
       for (AEdge *ee : es->edges) {
         if (!ee || !ee->args.n) continue;
-        fprintf(stderr, "    <- edge=%d from=%s es=%d args=", ee->id,
+        Code *site = ee->pnode ? ee->pnode->code : nullptr;
+        fprintf(stderr, "    <- edge=%d from=%s es=%d at %s:%d args=", ee->id,
                 (ee->from && ee->from->fun && ee->from->fun->sym && ee->from->fun->sym->name)
                     ? ee->from->fun->sym->name : "(root)",
-                ee->from ? ee->from->id : -1);
+                ee->from ? ee->from->id : -1, site ? site->filename() : "?", site ? site->line() : 0);
         form_Map(MapElemMPositionAVarPair, mq, ee->args) {
           AVar *aa = mq->value;
           fprintf(stderr, " [");

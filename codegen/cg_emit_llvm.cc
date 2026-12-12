@@ -1302,7 +1302,21 @@ bool emit_send_setter(EmitCtx &ctx, PNode *pn) {
   bool res_live = pn->lvals.n > 0 && pn->lvals.v[0] && pn->lvals.v[0]->live;
   // issues/219: the set bit is written even when the value is not (a
   // constant, a field nothing reads): a checked read still tests it.
-  bool set_bit = obj_live && (cg_unset_repr(obj_sym, field_idx) == CG_UNSET_BIT || cg_layout_words_first(obj_sym));
+  // A receiver of several classes is stamped per class, by its tag, at that
+  // class's own bit (as cg.cc's setter; the read tests it the same way).
+  Vec<Sym *> set_cls;
+  Vec<int> set_idx;
+  bool set_by_tag = false;
+  if (obj_live && pn->rvals.v[1]->type != obj_sym) {
+    Vec<Sym *> cls;
+    Vec<int> idx;
+    cg_unset_arms(pn, symbol, cls, idx, &set_by_tag);
+    for (int k = 0; k < cls.n; k++)
+      if (cg_unset_repr(cls[k], idx[k]) == CG_UNSET_BIT || cg_layout_words_first(cls[k]))
+        set_cls.add(cls[k]), set_idx.add(idx[k]);
+  } else if (obj_live && (cg_unset_repr(obj_sym, field_idx) == CG_UNSET_BIT || cg_layout_words_first(obj_sym)))
+    set_cls.add(obj_sym), set_idx.add(field_idx);
+  bool set_bit = set_cls.n > 0;
   if (!field_live && !res_live && !set_bit) return true;
 
   cg_note_field_access(ctx.fn, pn->rvals.v[1], obj_sym, field_idx);  // ifa/200 A1, as at the read
@@ -1312,7 +1326,10 @@ bool emit_send_setter(EmitCtx &ctx, PNode *pn) {
   if (field_live && (!obj_struct || slot_idx >= (int)obj_struct->getNumElements()))
     return false;
 
-  if (set_bit && (!obj_struct || llvm_fld(obj_sym, obj_sym->has.n) >= (int)obj_struct->getNumElements())) return false;
+  for (Sym *c : set_cls) {
+    llvm::StructType *cst = sym_to_llvm_struct(c);
+    if (!cst || llvm_fld(c, c->has.n) >= (int)cst->getNumElements()) return false;
+  }
   llvm::Value *obj = field_live || set_bit ? value_for_var(ctx, pn->rvals.v[1]) : nullptr;
   llvm::Value *val = value_for_var(ctx, pn->rvals.v[4]);
   if ((field_live || set_bit) && !obj) return false;
@@ -1336,10 +1353,26 @@ bool emit_send_setter(EmitCtx &ctx, PNode *pn) {
   }
   // issues/219: the field is set from now on.
   if (set_bit) {
-    llvm::Value *wp = llvm_unset_word(obj_struct, obj_sym, obj, field_idx);
     llvm::Type *i64 = llvm::Type::getInt64Ty(*TheContext);
-    llvm::Value *w = Builder->CreateLoad(i64, wp, "set_word");
-    Builder->CreateStore(Builder->CreateOr(w, llvm::ConstantInt::get(i64, 1ull << (cg_unset_bit(obj_sym, field_idx) % 64))), wp);
+    llvm::Type *ptr_ty = llvm::PointerType::getUnqual(*TheContext);
+    llvm::Function *fn = Builder->GetInsertBlock()->getParent();
+    llvm::Value *tag = set_by_tag ? Builder->CreateLoad(ptr_ty, obj, "classtag") : nullptr;
+    for (int k = 0; k < set_cls.n; k++) {
+      llvm::BasicBlock *next = nullptr;
+      if (set_by_tag) {
+        llvm::BasicBlock *hit = llvm::BasicBlock::Create(*TheContext, "setbit.class", fn);
+        next = llvm::BasicBlock::Create(*TheContext, "setbit.next", fn);
+        Builder->CreateCondBr(Builder->CreateICmpEQ(tag, get_classtag_global(set_cls[k]), "tagcmp"), hit, next);
+        Builder->SetInsertPoint(hit);
+      }
+      llvm::Value *wp = llvm_unset_word(sym_to_llvm_struct(set_cls[k]), set_cls[k], obj, set_idx[k]);
+      llvm::Value *w = Builder->CreateLoad(i64, wp, "set_word");
+      Builder->CreateStore(Builder->CreateOr(w, llvm::ConstantInt::get(i64, 1ull << (cg_unset_bit(set_cls[k], set_idx[k]) % 64))), wp);
+      if (next) {
+        Builder->CreateBr(next);
+        Builder->SetInsertPoint(next);
+      }
+    }
   }
   // Chained-assignment forward into lvals[0].
   if (res_live) {
