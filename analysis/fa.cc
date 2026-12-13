@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <map>
+#include <chrono>
 #include <unordered_map>
 #include <unordered_set>
 #include <set>
@@ -2612,8 +2613,69 @@ static int partial_application(PNode *p, EntrySet *es, CreationSet *cs, Vec<AVar
   return r;
 }
 
+// issues/196 probe: PYC_DBG_MATCHCOST=1 times every function_dispatch per
+// call site and prints the costliest sites at each pass end
+// (dbg_matchcost_report): calls, time, the widest argument union seen
+// (CreationSets summed over the arguments), the caller and the selector.
+struct MatchCostStat {
+  long calls = 0;
+  double secs = 0;
+  int max_width = 0;
+  EntrySet *es = nullptr;
+  AVar *a0 = nullptr;
+};
+static std::map<PNode *, MatchCostStat> matchcost;
+static int matchcost_on() {
+  static int on = -1;
+  if (on < 0) on = getenv("PYC_DBG_MATCHCOST") ? 1 : 0;
+  return on;
+}
+static void dbg_matchcost_report(bool clear = true) {
+  if (!matchcost_on() || matchcost.empty()) return;
+  std::vector<std::pair<double, PNode *>> order;
+  double total = 0;
+  long calls = 0;
+  for (auto &kv : matchcost) order.push_back({kv.second.secs, kv.first}), total += kv.second.secs, calls += kv.second.calls;
+  std::sort(order.rbegin(), order.rend());
+  fprintf(stderr, "MATCHCOST p=%d%s sites=%d calls=%ld secs=%.2f ess=%d css=%d all_css=%d gc_no=%lu gc_ms=%lu\n",
+          analysis_pass, clear ? "" : " (mid-pass)", (int)order.size(), calls, total, fa->ess.n, fa->css.n,
+          fa->all_creation_sets.n, (unsigned long)GC_get_gc_no(), GC_get_full_gc_total_time());
+  for (int i = 0; i < (int)order.size() && i < 25; i++) {
+    PNode *pn = order[i].second;
+    MatchCostStat &st = matchcost[pn];
+    cchar *sel = "?";
+    if (st.a0 && st.a0->out)
+      for (CreationSet *c : st.a0->out->sorted)
+        if (c && c->sym && c->sym->name) { sel = c->sym->name; break; }
+    Code *c = pn->code;
+    fprintf(stderr, "  MATCHCOST%s %8.2fs calls=%7ld width<=%4d in=%s sel=%s at %s:%d\n", clear ? "" : "-MID", st.secs, st.calls, st.max_width,
+            st.es && st.es->fun && st.es->fun->sym && st.es->fun->sym->name ? st.es->fun->sym->name : "?", sel,
+            c && c->filename() ? c->filename() : "?", c ? c->line() : 0);
+  }
+  if (clear) matchcost.clear();
+}
+static int function_dispatch_(PNode *p, EntrySet *es, AVar *a0, CreationSet *s, Vec<AVar *> &args, Vec<cchar *> &names,
+                              int is_closure, Partial_kind partial, PNode *visibility_point);
 int function_dispatch(PNode *p, EntrySet *es, AVar *a0, CreationSet *s, Vec<AVar *> &args, Vec<cchar *> &names,
                       int is_closure, Partial_kind partial, PNode *visibility_point) {
+  if (!matchcost_on()) return function_dispatch_(p, es, a0, s, args, names, is_closure, partial, visibility_point);
+  auto t0 = std::chrono::steady_clock::now();
+  int r = function_dispatch_(p, es, a0, s, args, names, is_closure, partial, visibility_point);
+  double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  MatchCostStat &st = matchcost[p];
+  st.calls++, st.secs += dt;
+  int w = a0 && a0->out ? a0->out->sorted.n : 0;
+  for (AVar *x : args) if (x && x->out) w += x->out->sorted.n;
+  if (w > st.max_width) st.max_width = w;
+  if (!st.es) st.es = es, st.a0 = a0;
+  // Inside a pass that does not end, a cumulative snapshot every 2 minutes.
+  static auto last = std::chrono::steady_clock::now();
+  auto now = std::chrono::steady_clock::now();
+  if (std::chrono::duration<double>(now - last).count() > 120) last = now, dbg_matchcost_report(false);
+  return r;
+}
+static int function_dispatch_(PNode *p, EntrySet *es, AVar *a0, CreationSet *s, Vec<AVar *> &args, Vec<cchar *> &names,
+                              int is_closure, Partial_kind partial, PNode *visibility_point) {
   if (!visibility_point) visibility_point = p;
   Vec<AVar *> a;
   int partial_result = 0;
@@ -15764,6 +15826,7 @@ static void analyze_to_convergence() {
       // issues/196 probe: PYC_DBG_VIOLLOC=N -- when a pass ends with more than
       // N violations, a histogram of where they are (function, file:line,
       // kind), largest first, and the smallest type each place holds.
+      dbg_matchcost_report();
       // ... and PYC_DBG_NEWFUNS=1: the live function count each pass, and
       // the functions with an EntrySet now that had none the pass before.
       if (getenv("PYC_DBG_NEWFUNS")) {
