@@ -2617,9 +2617,12 @@ static int partial_application(PNode *p, EntrySet *es, CreationSet *cs, Vec<AVar
 // call site and prints the costliest sites at each pass end
 // (dbg_matchcost_report): calls, time, the widest argument union seen
 // (CreationSets summed over the arguments), the caller and the selector.
+// Which path the last function_dispatch_ took: 1 the memo (dispatch_unchanged),
+// 2 its witness rule, 3 the standing path, 4 a full pattern_match.
+static int matchcost_kind = 0;
 struct MatchCostStat {
-  long calls = 0;
-  double secs = 0;
+  long calls = 0, full = 0, full_repeat = 0;
+  double secs = 0, full_secs = 0;
   int max_width = 0;
   EntrySet *es = nullptr;
   AVar *a0 = nullptr;
@@ -2627,9 +2630,17 @@ struct MatchCostStat {
 static std::map<PNode *, MatchCostStat> matchcost;
 static int matchcost_on() {
   static int on = -1;
-  if (on < 0) on = getenv("PYC_DBG_MATCHCOST") ? 1 : 0;
+  if (on < 0) {
+    on = getenv("PYC_DBG_MATCHCOST") ? 1 : 0;
+    if (on) GC_start_performance_measurement();
+  }
   return on;
 }
+// Per pass: dispatches by path, and how often one call site ran a FULL match
+// again in the same pass (its unions grew, or the memo missed).
+static long mc_kind_n[5], mc_kind_ms[5];
+static double mc_kind_secs[5];
+static std::map<PNode *, long> mc_full_per_site;
 static void dbg_matchcost_report(bool clear = true) {
   if (!matchcost_on() || matchcost.empty()) return;
   std::vector<std::pair<double, PNode *>> order;
@@ -2637,6 +2648,22 @@ static void dbg_matchcost_report(bool clear = true) {
   long calls = 0;
   for (auto &kv : matchcost) order.push_back({kv.second.secs, kv.first}), total += kv.second.secs, calls += kv.second.calls;
   std::sort(order.rbegin(), order.rend());
+  {
+    long h[6] = {0, 0, 0, 0, 0, 0};  // full matches per site: 1, 2-5, 6-20, 21-100, 101-1000, >1000
+    long sites = 0, fulls = 0, maxr = 0;
+    for (auto &kv : mc_full_per_site) {
+      long n = kv.second;
+      sites++, fulls += n, maxr = std::max(maxr, n);
+      h[n <= 1 ? 0 : n <= 5 ? 1 : n <= 20 ? 2 : n <= 100 ? 3 : n <= 1000 ? 4 : 5]++;
+    }
+    fprintf(stderr,
+            "MATCHKIND p=%d%s memo=%ld/%.1fs witness=%ld/%.1fs standing=%ld/%.1fs full=%ld/%.1fs | full sites=%ld "
+            "per-site max=%ld hist[1,2-5,6-20,21-100,101-1000,>1000]=%ld,%ld,%ld,%ld,%ld,%ld\n",
+            analysis_pass, clear ? "" : " (mid-pass)", mc_kind_n[1], mc_kind_secs[1], mc_kind_n[2], mc_kind_secs[2],
+            mc_kind_n[3], mc_kind_secs[3], mc_kind_n[4], mc_kind_secs[4], sites, maxr, h[0], h[1], h[2], h[3], h[4],
+            h[5]);
+    (void)fulls;
+  }
   fprintf(stderr, "MATCHCOST p=%d%s sites=%d calls=%ld secs=%.2f ess=%d css=%d all_css=%d gc_no=%lu gc_ms=%lu\n",
           analysis_pass, clear ? "" : " (mid-pass)", (int)order.size(), calls, total, fa->ess.n, fa->css.n,
           fa->all_creation_sets.n, (unsigned long)GC_get_gc_no(), GC_get_full_gc_total_time());
@@ -2648,11 +2675,16 @@ static void dbg_matchcost_report(bool clear = true) {
       for (CreationSet *c : st.a0->out->sorted)
         if (c && c->sym && c->sym->name) { sel = c->sym->name; break; }
     Code *c = pn->code;
-    fprintf(stderr, "  MATCHCOST%s %8.2fs calls=%7ld width<=%4d in=%s sel=%s at %s:%d\n", clear ? "" : "-MID", st.secs, st.calls, st.max_width,
+    fprintf(stderr, "  MATCHCOST%s %8.2fs calls=%7ld full=%6ld (%7.2fs) width<=%4d in=%s sel=%s at %s:%d\n",
+            clear ? "" : "-MID", st.secs, st.calls, st.full, st.full_secs, st.max_width,
             st.es && st.es->fun && st.es->fun->sym && st.es->fun->sym->name ? st.es->fun->sym->name : "?", sel,
             c && c->filename() ? c->filename() : "?", c ? c->line() : 0);
   }
-  if (clear) matchcost.clear();
+  if (clear) {
+    matchcost.clear();
+    mc_full_per_site.clear();
+    for (int k = 0; k < 5; k++) mc_kind_n[k] = 0, mc_kind_secs[k] = 0;
+  }
 }
 static int function_dispatch_(PNode *p, EntrySet *es, AVar *a0, CreationSet *s, Vec<AVar *> &args, Vec<cchar *> &names,
                               int is_closure, Partial_kind partial, PNode *visibility_point);
@@ -2664,6 +2696,12 @@ int function_dispatch(PNode *p, EntrySet *es, AVar *a0, CreationSet *s, Vec<AVar
   double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
   MatchCostStat &st = matchcost[p];
   st.calls++, st.secs += dt;
+  int k = matchcost_kind >= 1 && matchcost_kind <= 4 ? matchcost_kind : 0;
+  mc_kind_n[k]++, mc_kind_secs[k] += dt;
+  if (k == 4) {
+    st.full++, st.full_secs += dt;
+    mc_full_per_site[p]++;
+  }
   int w = a0 && a0->out ? a0->out->sorted.n : 0;
   for (AVar *x : args) if (x && x->out) w += x->out->sorted.n;
   if (w > st.max_width) st.max_width = w;
@@ -2677,6 +2715,7 @@ int function_dispatch(PNode *p, EntrySet *es, AVar *a0, CreationSet *s, Vec<AVar
 static int function_dispatch_(PNode *p, EntrySet *es, AVar *a0, CreationSet *s, Vec<AVar *> &args, Vec<cchar *> &names,
                               int is_closure, Partial_kind partial, PNode *visibility_point) {
   if (!visibility_point) visibility_point = p;
+  matchcost_kind = 0;
   Vec<AVar *> a;
   int partial_result = 0;
   a.add(a0);
@@ -2690,7 +2729,7 @@ static int function_dispatch_(PNode *p, EntrySet *es, AVar *a0, CreationSet *s, 
   if (memo_on) {
     int remembered;
     int r = dispatch_unchanged(a, send, is_closure, partial, visibility_point, &remembered);
-    if (r == 1) return remembered;
+    if (r == 1) return matchcost_kind = 1, remembered;
     if (r == 2) {
       if (memo_on == 2) {
         static long checked = 0, mismatch = 0;
@@ -2704,6 +2743,7 @@ static int function_dispatch_(PNode *p, EntrySet *es, AVar *a0, CreationSet *s, 
         if (!ok && ++mismatch <= 10) fprintf(stderr, "DISPMEMO WITNESS MISMATCH send=%d n=%d\n", send->id, n);
       }
       dispatch_remember(a, send, is_closure, partial, visibility_point, 1, nullptr);
+      matchcost_kind = 2;
       return 1;
     }
   }
@@ -2717,9 +2757,11 @@ static int function_dispatch_(PNode *p, EntrySet *es, AVar *a0, CreationSet *s, 
       for (Match *m : admitted) make_AEdges(m, p, es, a);
       match_timer.stop();
       if (memo_on) dispatch_remember(a, send, is_closure, partial, visibility_point, 0, nullptr);
+      matchcost_kind = 3;
       return 0;
     }
   }
+  matchcost_kind = 4;
   if (pattern_match(a, names, send, is_closure, partial, visibility_point, matches)) {
     for (Match *m : matches) {
       if (!m->is_partial && partial != Partial_ALWAYS)
