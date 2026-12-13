@@ -1,6 +1,6 @@
 # 209 — the compiler's own memory: arenas by lifetime instead of the collector
 
-**Status: open, a design question with one measurement.** Filed 2026-11-12.
+**Status: open, a design question with two measurements** (parallel marking measured 2026-12-12, below). Filed 2026-11-12.
 Nothing is built. This is about the memory of `pyc`/`ifa` themselves, not of
 the programs they generate (see "Not this issue" at the end).
 
@@ -51,6 +51,43 @@ The cheaper alternative for the same 30% is parallel marking
 (`GC_start_mark_threads`, 208 item 4), still unmeasured against the rebuilt
 `libgc`. Measure that first: if it recovers most of othello3's collector
 time, this issue is about leaving bdwgc, not about compile time.
+
+## Parallel marking, measured on shedskin (2026-12-12)
+
+The installed `libgc` (8.x, `/usr/local/lib`) is built with parallel
+marking, but it starts marker threads only on an explicit
+`GC_start_mark_threads()` call. pyc never made that call, so `GC_MARKERS`
+alone did nothing: a single-threaded test program reports
+`GC_get_parallel() == 0` with or without it, and 15 after the call. So the
+"rebuilt `libgc`" in step 1 below was never marking in parallel. An
+experiment gate, `PYC_GC_PARALLEL=1` (`pyc.cc`), makes the call; it gives
+16 threads on this 32-core machine.
+
+On the shedskin probe ([issues/196](../../issues/196-compiling-shedskin-with-pyc.md)),
+where the collector was about 70% of the wall time after the visitor
+split and about 92% an hour later:
+
+| | default | `GC_FREE_SPACE_DIVISOR=1` | `PYC_GC_PARALLEL=1` |
+| --- | --- | --- | --- |
+| collector time to pass 50 | 342 s | 517 s | 100 s |
+| wall time to pass 50 | about 20 min | about 20 min | 10.5 min |
+| one full collection after the split | 3.5 to 8 s | 3.5 to 8 s | 0.8 to 1.2 s |
+| collector share of a 2-minute window after the split | about 70%, rising to 92% | the same | 33%, rising to 55% |
+| dispatch time, the reanalyze pass | 498 s | 503 s | 202 s |
+| the same point in the next pass reached after | | about 57 min | 23 min |
+
+The analysis is unchanged by either setting: dispatch counts and contour
+totals are identical pass for pass. `GC_FREE_SPACE_DIVISOR=1` buys nothing
+(collection counts are noisy run to run, 126 to 169 by pass 50 in two
+default runs, and its 175 is no different).
+
+So parallel marking recovers 3 to 5 times the collector's time and makes
+the whole compile about 2.5 times faster where it matters. That is step
+1's answer, and it is not "most of it": the share climbs back from 33% to
+55% within half an hour as the heap grows (8.5 to 12.8 GB), and the
+collections get more frequent, which says each one frees less — a large
+LIVE heap, not per-pass garbage. Marking faster does not shrink what has
+to be marked; the representation point above is the one that would.
 
 ## Why not `free`
 

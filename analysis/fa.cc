@@ -2317,7 +2317,18 @@ static void make_closure_var(AVar *av, EntrySet *es, CreationSet *cs, AVar *resu
   AVar *iv = unique_AVar(av->var, cs);
   PNode *pn = result->var->def;
   if (!pn->tvals[i]) {
-    pn->tvals[i] = new Var(av->var->sym);
+    // A temporary of es->fun, so its own Sym at es->fun's depth + 1, as
+    // fill_tvals makes one. Borrowing av's Sym gave it av's nesting depth,
+    // and av is often a CreationSet member from an unrelated scope (on
+    // shedskin, a `func` three scopes deep read by `node.func` at depth 1
+    // while `node` was a wide union): make_AVar then read es->display at a
+    // depth es->fun has nothing to do with, past its end (null, the `es`
+    // assertion in unique_AVar; issues/196).
+    Sym *s = new_Sym();
+    s->nesting_depth = es->fun->sym->nesting_depth + 1;
+    s->in = es->fun->sym;
+    pn->tvals[i] = new Var(s);
+    s->var = pn->tvals[i];
     pn->tvals[i]->is_internal = 1;
     es->fun->fa_all_Vars.add(pn->tvals[i]);
     fa_internal_vars.add(pn->tvals[i]);
