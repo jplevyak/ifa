@@ -1414,6 +1414,22 @@ void report_cs_flow_graphs() {
         if (c && c->sym) fprintf(stderr, " %s", c->sym->name ? c->sym->name : "?");
       fprintf(stderr, "  targets=%d path=%d cps=%d\n", g->targets.v[i]->set_count(),
               g->paths.v[i]->set_count(), g->creation_points.v[i]->set_count());
+      // issues/196: WHERE the set's containers are written, so a set every
+      // creation point reaches (a sig bit set on every def) can be named.
+      int shown = 0, ntargets = 0;
+      for (AVar *t : *g->targets.v[i]) if (t) ++ntargets;
+      for (AVar *t : *g->targets.v[i]) {
+        if (!t) continue;
+        if (shown++ >= 8) { fprintf(stderr, "    ... %d more\n", ntargets - 8); break; }
+        EntrySet *tes = t->contour_is_entry_set && t->contour != GLOBAL_CONTOUR ? (EntrySet *)t->contour : nullptr;
+        Sym *ts = t->var ? t->var->sym : nullptr;
+        fprintf(stderr, "    target av=%d var=%s in=%s es=%d at %s:%d\n", t->id,
+                ts && ts->name ? ts->name : "(anon)",
+                tes && tes->fun && tes->fun->sym && tes->fun->sym->name ? tes->fun->sym->name
+                                                                        : (t->contour_is_entry_set ? "(global)" : "(cs)"),
+                tes ? tes->id : -1, ts && ts->ast && ts->ast->pathname() ? ts->ast->pathname() : "?",
+                ts && ts->ast ? ts->ast->line() : 0);
+      }
     }
     // Route 1's predicate: a creation point on exactly one assign set is
     // UNCONFUSED and can be split off cleanly.

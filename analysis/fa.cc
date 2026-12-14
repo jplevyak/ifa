@@ -9538,14 +9538,34 @@ static CreationSet *cs_peel_group(CreationSet *cs, Vec<AVar *> &group, cchar *ro
   return r;
 }
 
+// RELATED: every class shares one user-defined ancestor (shedskin's
+// `lowest_common_parents`), the same intersection the stage-0 hoist takes
+// (`union_shares_user_ancestor`). One pair sharing an ancestor is not enough:
+// that test called shedskin's {AST nodes, int, str, Logger, CNode, ...}
+// element RELATED because `Add` and `Sub` share `ast.operator` (issues/196).
+// A builtin or scalar member makes the set unrelated; None is skipped.
 bool classes_are_related(Vec<Sym *> &classes) {
-  for (Sym *a : classes) if (a)
-    for (Sym *b : classes) if (b && b != a) {
-      if (a->specializes.in(b) || b->specializes.in(a)) return true;
-      for (Sym *pa : a->specializes)
-        if (pa && b->specializes.in(pa) && !pa->is_builtin) return true;
+  Vec<Sym *> common;
+  bool first = true;
+  int n = 0;
+  for (Sym *c : classes) {
+    if (!c || c == sym_nil_type) continue;
+    if (c->is_builtin || c->type_kind != Type_RECORD || c->fun || c->num_kind) return false;
+    ++n;
+    Vec<Sym *> mine;
+    mine.add(c);
+    user_ancestors(c, mine);
+    if (first) {
+      common.move(mine);
+      first = false;
+      continue;
     }
-  return false;
+    Vec<Sym *> keep;
+    for (Sym *a : common) if (mine.in(a)) keep.add(a);
+    common.move(keep);
+    if (!common.n) return false;
+  }
+  return n >= 2 && common.n > 0;
 }
 
 
