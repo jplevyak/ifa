@@ -21,6 +21,10 @@ measurements, and a stale `sym_match_cache` entry that explains the kmeanspp
 difference below, are in
 [208](208-whole-compile-time-where-it-goes.md#2-call-matching-207-done)
 item 2. What is left of matching is 5 s on sunfish and 20 s on othello3.
+**2026-12-14:** incremental matching (`IFA_INCMATCH`) is ON by default, with
+an O(1) base lookup and a candidate prefilter; corpus verdicts and contour
+counts are unchanged, and an 80-class deepcopy bench goes 161 s → 50 s. See
+[the last section](#landed-2026-12-14-incremental-matching-on-by-default).
 Filed 2026-11-08 from
 [203](203-shrink-the-graph-fa-walks.md)'s re-scoping. That measurement
 put FA's time in call matching, not flow, on every program where FA takes
@@ -235,6 +239,10 @@ sub-passes. The pass counts printed today also omit them.
    constant factor is not enough on its own.
 
 ## Prototype, 2026-11-08: incremental matching from the cache (in the tree, off by default)
+
+*On by default since 2026-12-14; see
+[the last section](#landed-2026-12-14-incremental-matching-on-by-default).
+This section describes the 2026-11-08 state.*
 
 **What it is.** `IFA_INCMATCH`, in `pattern_match` (`incmatch_try`). `=1`
 uses it; `=2` computes it, runs the full matcher anyway, and compares the
@@ -1004,3 +1012,111 @@ machine.
   of each (7 of 10 ms).
 - **sunfish and plcfrs** did not move. Their matching is re-matching of
   call sends on growth, which `IFA_STANDING` (off by default) answers.
+
+## Landed 2026-12-14: incremental matching on by default
+
+Found on shedskin ([issues/196](../../issues/196-compiling-shedskin-with-pyc.md)),
+whose matching is dominated by the synthesized per-class `__deepcopy__`
+dispatching over unions of 300 AST classes. Each class has its own method,
+so standing dispatch cannot help: every new member is a new verdict key.
+
+**The receiver grows one member at a time.** A temporary probe, since removed
+(`MATCHCHANGE`, at the per-pass match-cost hook in `fa.cc`) compared each
+full match's arguments with the previous full match at the same (site,
+contour). On a 40-class bench (`N` classes deriving one `Node`, a tree
+built of them, `copy.deepcopy` of it), 45 155 full matches were the
+receiver alone growing by exactly one member. Each re-matched the whole
+union. That is the mechanism the original title names, now measured on the
+program that needs it.
+
+**Three changes.**
+
+1. **An O(1) base.** The delta path needs the cache entry the arguments
+   extend. It used to find one by scanning every entry at the send. Each
+   send's `MatchCache` now keeps `last_by_args`: the entry recorded for the
+   previous argument-AVar tuple (`dispatch_memo_key`). The delta path tries
+   it first: same standing generation, closure/partial/visibility point,
+   arity epoch and selector, every argument a superset. It falls back to the
+   scan otherwise. It hit 351 001 of 351 001 delta runs on the 80-class
+   bench, and eviction clears it.
+2. **A candidate prefilter (`IFA_PREFILTER`, default 1).** With the base
+   found, the delta run matches one new member, and that still cost about
+   67 µs. Phase timers put 17.7 of 18.8 s in `find_all_matches`, nearly all
+   at position 1. The selector admits every function of that name, and
+   position 1 builds a `PMatch` for each of the 80-odd `__deepcopy__`
+   candidates. Position 2 then keeps about 7 of them: 88.1 M `PMatch`es
+   built against 2.3 M kept. `Matcher::prefilter_candidates` intersects
+   the candidate list with what each later position admits (its
+   `visible_at` sets, the walk's own test) BEFORE position 1 runs. At the
+   top level each position keeps exactly the candidates it admits, so the
+   result is the same intersection.
+   - It runs only when there is no aspect and no `*` actual, and the later
+     positions hold at most 16 members.
+   - Function values are never dropped. `pattern_match_sym` re-admits them
+     whatever the list says, so dropping one early would change the
+     `PMatch` it re-enters with.
+   - The per-member intersection is memoised on (selector type, visibility
+     point, position, member Sym). It is cleared with `sym_match_cache`, and
+     not cached for a Sym whose dispatch types are not built (ifa/208).
+   - `IFA_PREFILTER=2` re-matches without it and compares.
+3. **On by default.** `IFA_INCMATCH=0` turns it off. `=2` checks every
+   answer against the full matcher. `PYC_DBG_INCMATCH=1` prints the
+   counters, which are no longer printed by default.
+
+**Measured.**
+
+| 80-class bench | compile |
+| --- | --- |
+| full matching (before) | 161 s |
+| incremental, with `last_by_args`, no prefilter | 60–67 s (with timing probes in) |
+| + prefilter, memoised | 53.5 s (probes in) |
+| default, probes removed | 50.2 s |
+
+- The generated C is byte-identical to full matching.
+- Exactness: `IFA_INCMATCH=2 IFA_PREFILTER=2` over all 716 suite programs
+  and all 77 corpus programs gave 0 mismatches for both, and no timeouts.
+- `make test` is green.
+- The default check sweep (`1337ed7f+a65589cb`) is identical to the
+  previous one (`6a0f901a+7d418bbe`) in every column: verdicts, warnings,
+  EntrySets and CreationSets.
+- The `PYC_LLVM=1` sweep matches in EntrySets, CreationSets and warnings.
+  It differs only in five timeouts, taken at a machine load of about 26
+  from other users:
+  - runs of dijkstra2, kmeanspp, rubik2 and tonyjpegdecoder (72–114 s in
+    the previous sweep, against a 120 s cap);
+  - othello3's compile (350 s before, 400 s cap).
+
+  Re-taken alone, all five pass:
+  - dijkstra2 and tonyjpegdecoder print CPython's output, apart from the
+    filtered timing line;
+  - kmeanspp and rubik2 time out under CPython, so they cannot be compared,
+    before or after;
+  - othello3 compiles in 389 s and prints the same output as before.
+- othello3 alone, C backend, same binary: flow analysis takes 214 s with
+  `IFA_INCMATCH=0 IFA_PREFILTER=0` and 199 s with the defaults.
+- Corpus compile wall time, summed over the sweep, went 1558 s → 1508 s.
+  Most of it is sunfish (85 → 69 s) and othello3 (269 → 256 s); every
+  other program moved by ±3 s, which is noise for a parallel sweep.
+- shedskin (4 h cap, `IFA_INCMATCH=1`, before the prefilter): pass 57
+  against pass 55 before. Matching per pass is about 1 100–1 200 s, against
+  2 345 s at pass 53 before. It did not finish. The analysis keeps growing:
+
+  | | pass 52 | pass 57 |
+  | --- | --- | --- |
+  | EntrySets | 6.5 k | 16.6 k |
+  | CreationSets | 38 k | 64 k |
+  | violations | 17.8 k | 57.5 k |
+
+  The collector took about 970 s in pass 57 alone. That is the next
+  blocker, and it is not matching.
+
+**Negative result: skipping re-matches whose arguments did not change.** An
+experiment (`IFA_INCSKIP`) skipped the match, and the edge rebuild, for a
+send whose argument types were identical to its last match. It measured no
+gain on the bench, because the match cache already answers those with a
+hit. Removed.
+
+**What is left on the bench.** The delta's single-member match is about
+11 s. Merging its result into a copy of the base entry's matches is about
+8 s: a linear search per Match and a fresh `AType` per merged filter.
+

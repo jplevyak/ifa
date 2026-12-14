@@ -117,14 +117,17 @@ class MatchCacheEntry : public Vec<Match *> {
   // issues/196: the pass (mc_pass_epoch) this entry was made in and last
   // answered a lookup in; match_cache_evict drops the ones gone idle.
   int made_epoch, hit_epoch;
+  // ifa/207: the flow run (standing_generation) that recorded it.
+  int generation;
 
   MatchCacheEntry(int ais_closure, Partial_kind apartial, PNode *avp);
 };
 
 int mc_pass_epoch = 0;
+extern int standing_generation;
 MatchCacheEntry::MatchCacheEntry(int ais_closure, Partial_kind apartial, PNode *avp)
     : is_closure(ais_closure), partial(apartial), visibility_point(avp), made_epoch(mc_pass_epoch),
-      hit_epoch(mc_pass_epoch) {}
+      hit_epoch(mc_pass_epoch), generation(standing_generation) {}
 
 class StandingDispatch;  // ifa/207 step 2
 // ifa/207: what the last dispatch of one argument tuple at a send saw and
@@ -155,6 +158,11 @@ class MatchCache : public Vec<MatchCacheEntry *> {
   // averaged 2 921 entries a lookup, scanned linearly.
   Map<void *, Vec<MatchCacheEntry *> *> index;
   Map<void *, DispatchMemo *> memo;
+  // ifa/207: the last entry recorded for each argument-AVar tuple
+  // (dispatch_memo_key). Within a pass that tuple's types only grow, so it is
+  // the closest superset an incremental match can extend; incmatch_try looks
+  // here before scanning the entries.
+  Map<void *, MatchCacheEntry *> last_by_args;
   void insert(MatchCacheEntry *e);
 };
 static inline uint64_t mc_mix(uint64_t h, uint64_t x) {
@@ -184,6 +192,9 @@ class Matcher {
 
   // C++'s manditory redundant declarations, tedious++
   int pattern_match_sym(Sym *, MPosition *, Vec<Fun *> *, Vec<Fun *> &, int);
+  void prefilter_candidates(Vec<AVar *> &args, Vec<Fun *> **partial_matches);
+  Vec<Fun *> *prefilter_admitted(AType *sel, PNode *vp, MPosition *acp, Sym *member, Vec<Fun *> *init);
+  PNode *visibility_point_ = nullptr;
   void pattern_match_sym_internal(Sym *, MPosition *, Vec<Fun *> &, Vec<Sym *> &);
   Vec<Fun *> *visible_at(Sym *, MPosition *);
   void pattern_match_arg(Sym *, MPosition *, Vec<Fun *> &, Vec<Fun *> &, int);
@@ -274,11 +285,13 @@ static bool is_star_actual(MPosition *acpp) {
          (int)Position2int(acpp->pos[0]) == match_star_at;
 }
 
+static void prefilter_memo_clear();
 // Reset pattern.cc module-level state. Called by ifa_reset().
 void pattern_reset() {
   cannonical_mposition.clear();
   varargs_funs.clear();
   sym_match_cache.clear();
+  prefilter_memo_clear();
   signature_cache.clear();
   call_site_default_cache.clear();
   unpack_cache.clear();
@@ -746,6 +759,123 @@ void Matcher::build_positional_map(MPosition &app, int nactuals, Vec<Fun *> **fu
   }
 }
 
+// ifa/207: before the first position builds a PMatch for every candidate it
+// admits, drop the candidates some later position admits for none of its
+// members. At the top level each position leaves exactly the candidates it
+// admits (find_arg_matches), so the result is the intersection either way;
+// this only skips the PMatches the later positions would have thrown away.
+// It pays where the first position is a selector naming many functions and
+// the rest are narrow: a member read on a wide receiver, matched again for
+// each new member (incremental matching's delta runs), built 251 PMatches
+// for ~7 survivors on a deepcopy bench. The test per position is the
+// walk's own (visible_at, what pattern_match_sym reads), so only the simple
+// case is taken: no aspect, no `*` actual, and at most 16 members after the
+// first position. A function value is never dropped: pattern_match_sym adds
+// the function values a position admits whatever the candidate list, so one
+// can re-enter after an earlier position dropped it, and dropping it sooner
+// would change the PMatch it re-enters with. An ordinary candidate a position
+// rejects cannot re-enter. IFA_PREFILTER=0 turns it off; =2
+// matches again without it and compares.
+static int prefilter_mode() {
+  static int e = -1;
+  if (e < 0) e = getenv("IFA_PREFILTER") ? atoi(getenv("IFA_PREFILTER")) : 1;
+  return e;
+}
+static int prefilter_force = -1;  // the check mode's second run sets 0
+// The candidate list a position starts from is find_visible_functions's,
+// a function of the selector's type and the visibility point alone; so its
+// intersection with what one member admits at one position is memoised on
+// those four. Cleared with sym_match_cache when the dispatch tables change.
+class PrefilterMemo : public gc {
+ public:
+  AType *sel;
+  PNode *vp;
+  MPosition *acp;
+  Sym *member;
+  Vec<Fun *> funs;
+};
+static Map<void *, Vec<PrefilterMemo *> *> prefilter_memo;
+static void prefilter_memo_clear() {
+  prefilter_memo.clear();
+  for (auto &x : prefilter_memo.e) x = {};
+}
+static long prefilter_used = 0, prefilter_why[5];
+Vec<Fun *> *Matcher::prefilter_admitted(AType *sel, PNode *vp, MPosition *acp, Sym *member, Vec<Fun *> *init) {
+  uint64_t h = mc_mix(mc_mix(mc_mix(mc_mix(1469598103934665603ULL, (uintptr_t)sel), (uintptr_t)vp), (uintptr_t)acp),
+                      (uintptr_t)member);
+  void *k = mc_key(h);
+  Vec<PrefilterMemo *> *b = prefilter_memo.get(k);
+  if (!b) prefilter_memo.put(k, (b = new Vec<PrefilterMemo *>));
+  for (PrefilterMemo *m : *b)
+    if (m->sel == sel && m->vp == vp && m->acp == acp && m->member == member) return &m->funs;
+  PrefilterMemo *m = new PrefilterMemo;
+  m->sel = sel, m->vp = vp, m->acp = acp, m->member = member;
+  Vec<Fun *> *v = visible_at(member, acp);
+  Vec<Fun *> *small = init->n < v->n ? init : v, *large = small == init ? v : init;
+  for (Fun *f : *small) if (f && large->set_in(f)) m->funs.set_add(f);
+  // visible_at's answer for a type without its dispatch types yet is not
+  // final (ifa/208), so neither is this.
+  if (member->dispatch_types_built) b->add(m);
+  return &m->funs;
+}
+
+void Matcher::prefilter_candidates(Vec<AVar *> &args, Vec<Fun *> **partial_matches) {
+  int mode = prefilter_force >= 0 ? prefilter_force : prefilter_mode();
+  if (!mode) return;
+  if (args.n < 2) return (void)++prefilter_why[0];
+  if (match_star_at) return (void)++prefilter_why[2];
+  int width = 0;
+  for (int i = 1; i < args.n; i++) {
+    if (!args[i] || args[i]->var->sym->aspect) return (void)++prefilter_why[3];
+    width += args[i]->out->sorted.n;
+  }
+  if (width > 16) return (void)++prefilter_why[4];
+  // Intersect from the small side: the candidate list (a set, or null for
+  // "every function") and each later position's admitted set, one member's
+  // being visible_at's cached set as it is.
+  Vec<Fun *> *init = *partial_matches;
+  Vec<Fun *> cur;
+  bool have = false;
+  MPosition p;
+  p.push(1);
+  p.inc();
+  for (int i = 1; i < args.n; i++, p.inc()) {
+    MPosition *acp = cannonicalize_mposition(p);
+    if (!acp) return;
+    Vec<Fun *> uni, *admitted = nullptr;
+    int nm = 0;
+    for (CreationSet *c : args[i]->out->sorted) if (c) {
+      Vec<Fun *> *v = init ? prefilter_admitted(args[0]->out, visibility_point_, acp, c->sym, init) : visible_at(c->sym, acp);
+      if (!nm++)
+        admitted = v;
+      else {
+        if (nm == 2) uni.set_union(*admitted);
+        uni.set_union(*v);
+        admitted = &uni;
+      }
+    }
+    Vec<Fun *> empty, next;
+    if (!admitted) admitted = &empty;
+    Vec<Fun *> *other = have ? &cur : init;
+    if (!other) {
+      for (Fun *f : *admitted) if (f) next.set_add(f);
+    } else {
+      Vec<Fun *> *small = other->n < admitted->n ? other : admitted, *large = small == other ? admitted : other;
+      for (Fun *f : *small) if (f && large->set_in(f)) next.set_add(f);
+    }
+    cur.move(next);
+    have = true;
+  }
+  // The function values on the list stay (see above).
+  if (init)
+    for (Fun *f : function_values) if (f && init->set_in(f)) cur.set_add(f);
+  ++prefilter_used;
+  if (init)
+    init->move(cur);
+  else
+    *partial_matches = new Vec<Fun *>(cur);
+}
+
 void Matcher::find_all_matches(CreationSet *cs, Vec<AVar *> &args, Vec<cchar *> &names, Vec<Fun *> **partial_matches,
                                MPosition &app, int out_of_position) {
   // determine named arguments
@@ -772,6 +902,7 @@ void Matcher::find_all_matches(CreationSet *cs, Vec<AVar *> &args, Vec<cchar *> 
   // build positional map
   app.pop();
   if (some_named) build_positional_map(app, args.n, partial_matches);
+  if (!cs && !some_named && !out_of_position) prefilter_candidates(args, partial_matches);
   // match all arguments
   app.push(1);
   for (AVar *av : args) {
@@ -2239,6 +2370,7 @@ static Match *intern_cached_match(Match *m) {
   return c;
 }
 
+static void *dispatch_memo_key(Vec<AVar *> &args);
 void Matcher::cannonicalize_matches(Vec<Fun *> &partial_matches, int is_closure, Partial_kind partial,
                                     Vec<Match *> &matches, PNode *visibility_point, Vec<AVar *> &args) {
   partial_matches.set_to_vec();
@@ -2258,6 +2390,7 @@ void Matcher::cannonicalize_matches(Vec<Fun *> &partial_matches, int is_closure,
     e->all_args.copy(all_args);
     for (AVar *a : args) e->top_out.add(a->out);
     mc->insert(e);
+    mc->last_by_args.put(dispatch_memo_key(args), e);
     for (Match *m : matches) e->add(intern_cached_match(m));
     if (uses_dispatch_arity) e->arity_epoch = dispatch_arity_epoch;
   }
@@ -2471,6 +2604,10 @@ void match_cache_census(AVar *send, long *n, long *bytes) {
 long match_cache_evict(AVar *send, int min_epoch) {
   MatchCache *mc = send->match_cache;
   if (!mc) return 0;
+  // A base for incremental matching is only good within one flow run; and a
+  // dropped entry must not stay reachable through this map.
+  mc->last_by_args.clear();
+  for (auto &x : mc->last_by_args.e) x = {};
   long dropped = 0;
   for (MatchCacheEntry *e : *mc) if (e && e->hit_epoch < min_epoch) dropped++;
   if (!dropped) return 0;
@@ -2627,12 +2764,14 @@ void dispatch_remember(Vec<AVar *> &args, AVar *send, int is_closure, Partial_ki
   }
 }
 
-// ifa/207 PROTOTYPE, off by default: incremental matching (IFA_INCMATCH=1
-// use, =2 check against the full matcher on every dispatch it answers). It is
-// exact (0 mismatches in 494 249 checked dispatches over the corpus and suite)
-// and buys 11-17% of matching, because the delta runs below still walk the
-// full width of every position they do not restrict. Kept as the reference
-// the redesign is checked against; see 207 for the measurements and plan.
+// ifa/207: incremental matching, ON by default since 2026-12-14
+// (IFA_INCMATCH=0 off, =2 check against the full matcher on every dispatch
+// it answers; PYC_DBG_INCMATCH=1 prints its counters). A receiver widens one
+// member at a time, and each widening used to re-match the whole union; the
+// delta path below matches only the new members against the entry for the
+// previous arguments (found in O(1) by last_by_args) and merges. Exact: 0
+// mismatches over the suite and corpus with =2. With the candidate prefilter
+// (IFA_PREFILTER) it takes an 80-class deepcopy bench from 161 s to 53 s.
 //
 // A miss whose arguments EXTEND an existing cache entry E -- every argument
 // type a superset of E's, the selector unchanged -- where every new
@@ -2648,7 +2787,7 @@ void dispatch_remember(Vec<AVar *> &args, AVar *send, int is_closure, Partial_ki
 // in" names the formals of this argument only.
 static int incmatch_mode() {
   static int e = -1;
-  if (e < 0) e = getenv("IFA_INCMATCH") ? atoi(getenv("IFA_INCMATCH")) : 0;
+  if (e < 0) e = getenv("IFA_INCMATCH") ? atoi(getenv("IFA_INCMATCH")) : 1;
   return e;
 }
 bool incmatch_no_record = false;
@@ -2659,15 +2798,15 @@ static int pattern_match_full(Vec<AVar *> &args, Vec<cchar *> &names, AVar *send
 static long incmatch_stat[IM_N];
 #include <chrono>
 static double incmatch_t[4];  // fast ok, fast failed, full after a failed try, full with no try
-static long incmatch_entries_scanned = 0;
+static long incmatch_entries_scanned = 0, incmatch_last_by_args = 0;
 static int incmatch_last_reason = 0;
 static int incmatch_path = 0;  // 1 twin, 2 delta
 static double incmatch_reason_t[16];
 static long incmatch_reason_w[16];
 static double im_now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 static void incmatch_report() {
-  fprintf(stderr, "INCMATCH-TIME fast_ok=%.2f fast_fail=%.2f full_after_fail=%.2f entries_scanned=%ld\n", incmatch_t[0],
-          incmatch_t[1], incmatch_t[2], incmatch_entries_scanned);
+  fprintf(stderr, "INCMATCH-TIME fast_ok=%.2f fast_fail=%.2f full_after_fail=%.2f entries_scanned=%ld last_by_args=%ld\n",
+          incmatch_t[0], incmatch_t[1], incmatch_t[2], incmatch_entries_scanned, incmatch_last_by_args);
   static cchar *rn[IM_N] = {"tried", "used", "no_entry", "nested", "selector", "not_superset", "no_twin",
                             "twin_shared", "checked", "MISMATCH", "delta_used", "delta_multipos"};
   for (int i = 0; i < IM_N; i++)
@@ -2693,7 +2832,24 @@ static int incmatch_try(Vec<AVar *> &args, Vec<cchar *> &names, AVar *send, int 
   if (!mc || !mc->n) return incmatch_last_reason = IM_NO_ENTRY, ++incmatch_stat[IM_NO_ENTRY], 0;
   int reason = IM_NO_ENTRY;
   MatchCacheEntry *delta_e = nullptr;  // a superset entry whose new members lack twins
-  for (MatchCacheEntry *e : *mc) {
+  // The last entry for this argument tuple, if it is a superset base: then it
+  // is the base, found without scanning (the scan was most of this path's
+  // cost, 113 M entries on a 60-class deepcopy bench).
+  if (MatchCacheEntry *b = mc->last_by_args.get(dispatch_memo_key(args))) {
+    bool ok = b->generation == standing_generation && b->is_closure == is_closure && b->partial == partial && b->visibility_point == visibility_point &&
+              b->top_out.n == args.n && (b->arity_epoch < 0 || b->arity_epoch == dispatch_arity_epoch) &&
+              b->top_out.v[0] == args.v[0]->out;
+    form_MPositionAType(x, b->all_args) if (x->key->pos.n != 1) ok = false;
+    bool grew = false;
+    for (int i = 1; ok && i < args.n; i++) {
+      AType *o = b->top_out.v[i], *n = args.v[i]->out;
+      if (o == n) continue;
+      grew = true;
+      for (CreationSet *c : o->sorted) if (c && !n->in(c)) { ok = false; break; }
+    }
+    if (ok && grew) delta_e = b, ++incmatch_last_by_args;
+  }
+  if (!delta_e) for (MatchCacheEntry *e : *mc) {
     ++incmatch_entries_scanned;
     if (e->is_closure != is_closure || e->partial != partial || e->visibility_point != visibility_point) continue;
     if (e->top_out.n != args.n) continue;
@@ -2767,6 +2923,7 @@ static int incmatch_try(Vec<AVar *> &args, Vec<cchar *> &names, AVar *send, int 
       for (AVar *a : args) ne->top_out.add(a->out);
       for (Match *m : matches) ne->add(intern_cached_match(m));
       mc->insert(ne);
+      mc->last_by_args.put(dispatch_memo_key(args), ne);
     }
     return 1;
   }
@@ -2837,6 +2994,7 @@ static int incmatch_try(Vec<AVar *> &args, Vec<cchar *> &names, AVar *send, int 
         for (AVar *a : args) ne->top_out.add(a->out);
         for (Match *m : matches) ne->add(intern_cached_match(m));
         mc->insert(ne);
+        mc->last_by_args.put(dispatch_memo_key(args), ne);
       }
       ++incmatch_stat[IM_DELTA_USED];
       incmatch_path = 2;
@@ -3431,7 +3589,10 @@ int pattern_match(Vec<AVar *> &args, Vec<cchar *> &names, AVar *send, int is_clo
   int mode = star_actual_at(args, names) ? 0 : incmatch_mode();
   if (mode) {
     static bool reg = false;
-    if (!reg) reg = true, atexit(incmatch_report);
+    if (!reg) {
+      reg = true;
+      if (mode == 2 || getenv("PYC_DBG_INCMATCH")) atexit(incmatch_report);
+    }
     if (mode == 1) {
       double t0 = im_now();
       if (incmatch_try(args, names, send, is_closure, partial, visibility_point, matches, true)) {
@@ -3504,6 +3665,22 @@ static int pattern_match_full(Vec<AVar *> &args, Vec<cchar *> &names, AVar *send
         refuse_unpacking(send, "'**' unpacking binds only a '**kw' parameter; into named parameters (a "
                          "forwarding decorator's `fn(*a, **kw)`, or `f(**d)`) it is not supported (issues/189)");
     }
+  if (prefilter_mode() == 2) {
+    static long checked = 0, mismatch = 0;
+    static bool reg = false;
+    if (!reg) reg = true, atexit([] { fprintf(stderr, "PREFILTER used=%ld checked=%ld MISMATCH=%ld | declined: args<2=%ld fnvalues=%ld star=%ld aspect=%ld wide=%ld\n", prefilter_used, checked, mismatch, prefilter_why[0], prefilter_why[1], prefilter_why[2], prefilter_why[3], prefilter_why[4]); });
+    Vec<Match *> chk;
+    bool saved = incmatch_no_record;
+    incmatch_no_record = true;
+    prefilter_force = 0;
+    int r2 = pattern_match_full_(args, names, send, is_closure, partial, visibility_point, chk);
+    prefilter_force = -1;
+    incmatch_no_record = saved;
+    checked++;
+    if ((r2 != r || !incmatch_same(matches, chk)) && ++mismatch <= 10)
+      fprintf(stderr, "PREFILTER MISMATCH send=%d line=%d with=%d without=%d\n", send->id, send->var->sym->source_line(),
+              matches.n, chk.n);
+  }
   if (vkcollapse_mode() == 2) {
     static long checked = 0, mismatch = 0;
     static bool reg = false;
@@ -3525,6 +3702,7 @@ static int pattern_match_full(Vec<AVar *> &args, Vec<cchar *> &names, AVar *send
 static int pattern_match_full_(Vec<AVar *> &args, Vec<cchar *> &names, AVar *send, int is_closure, Partial_kind partial,
                                PNode *visibility_point, Vec<Match *> &matches) {
   Matcher matcher(send, args[0], is_closure, partial);
+  matcher.visibility_point_ = visibility_point;
   match_star_at = star_actual_at(args, names);
   struct ClearStar { ~ClearStar() { match_star_at = 0; } } clear_star;
   Vec<Fun *> *partial_matches = 0;
@@ -3599,7 +3777,6 @@ static int pattern_match_full_(Vec<AVar *> &args, Vec<cchar *> &names, AVar *sen
     partial_matches->move(keep);
   }
   if (!partial_matches || !partial_matches->n) return 0;
-
   {
     MPosition app;
     Vec<CreationSet *> csargs;
@@ -3666,7 +3843,7 @@ static void build_patterns(FA *fa, Fun *f, int add) {
   p.push(1);
   insert_fun(fa, f, f->sym, f->sym, p);
   for (Sym *a : f->sym->has) build_arg(fa, f, a, p);
-  if (add) sym_match_cache.clear(), vk_clear();
+  if (add) sym_match_cache.clear(), vk_clear(), prefilter_memo_clear();
 }
 
 void add_patterns(FA *fa, Fun *f) { build_patterns(fa, f, 1); }
