@@ -1202,8 +1202,13 @@ void report_cs_defs() {
 void report_cs_vars() {
   cchar *want = getenv("IFA_DBG_CSVARS");
   if (!want) return;
+  // A sym name (`list`) selects every CreationSet of it; a number selects
+  // the one CreationSet with that id (issues/196: one list among thousands).
+  bool by_id = *want && strspn(want, "0123456789") == strlen(want);
+  int want_id = by_id ? atoi(want) : -1;
   for (CreationSet *cs : fa->css) {
-    if (!cs || !cs->sym || !cs->sym->name || strcmp(cs->sym->name, want)) continue;
+    if (!cs || !cs->sym || !cs->sym->name) continue;
+    if (by_id ? cs->id != want_id : strcmp(cs->sym->name, want) != 0) continue;
     fprintf(stderr, "CSVARS cs=%d sym=%s vars=%d defs=%d arity=%d no_arity=%d elem=", cs->id, cs->sym->name,
             cs->vars.n, cs->defs.set_count(), cs->static_arity, cs->no_static_arity ? 1 : 0);
     // The ELEMENT channel, which is where a list-layout container's content
