@@ -524,7 +524,7 @@ int ChainHash<C, AHashFns, A>::get_bag(C c, Vec<C> &v) {
   MapElem<uintptr_t, List<C, A>> *x = this->set_in(e);
   if (!x) return 0;
   List<C, A> *l = &x->value;
-  forc_List(C, x, *l) if (AHashFns::equal(c, x->car)) v.add(x->car);
+  forc_List(ChainCons, x, *l) if (AHashFns::equal(c, x->car)) v.add(x->car);
   return v.n;
 }
 
@@ -532,7 +532,7 @@ template <class C, class AHashFns, class A>
 void ChainHash<C, AHashFns, A>::get_elements(Vec<C> &elements) {
   for (int i = 0; i < n; i++) {
     List<C, A> *l = &v[i].value;
-    forc_List(C, x, *l) elements.add(x);
+    forc_List(ChainCons, x, *l) elements.add(x->car);
   }
 }
 

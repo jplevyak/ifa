@@ -7,6 +7,7 @@
 #include <unordered_set>
 #include <set>
 #include <vector>
+#include <gc/gc_mark.h>
 #include "fa.h"
 #include "fa_flags.h"
 #include "fa_census.h"
@@ -2696,6 +2697,162 @@ static void dbg_matchcost_report(bool clear = true) {
     mc_full_per_site.clear();
     for (int k = 0; k < 5; k++) mc_kind_n[k] = 0, mc_kind_secs[k] = 0;
   }
+}
+// issues/196 probe: PYC_DBG_HEAPLIVE=1 -- at each pass end, a full collection
+// and then the live heap and the bytes each structure that survives a pass
+// holds, so the growth from pass to pass can be attributed. Sizes are GC
+// object sizes (GC_size), so they are what the collector traces.
+extern size_t gc_obj_bytes(const void *p);
+extern std::unordered_map<void *, int> *hl_known;
+extern int hl_cat;
+extern void match_cache_census(AVar *send, long *n, long *bytes);
+extern int mc_pass_epoch;
+extern long match_cache_evict(AVar *send, int min_epoch);
+extern long mc_age_n[5], mc_age_matches[5], mc_sample_n;
+extern std::unordered_map<uint64_t, int> *mc_sample_distinct;
+template <class V>
+static size_t hl_vec_bytes(V &v) {
+  return v.v != v.e ? gc_obj_bytes(v.v) : 0;
+}
+static void foreach_var(void (*pfn)(Var *));
+static long hl_n_avar, hl_b_avar, hl_mc_n[4], hl_mc_b[4];
+static Vec<AVar *> *hl_seen;
+static void hl_avar(AVar *av) {
+  for (; av; av = av->lvalue) {
+    if (hl_seen->set_in(av)) return;
+    hl_seen->set_add(av);
+    hl_n_avar++;
+    hl_b_avar += gc_obj_bytes(av) + hl_vec_bytes(av->backward) + hl_vec_bytes(av->forward) +
+                 hl_vec_bytes(av->arg_of_send.asset) + hl_vec_bytes(av->arg_of_send.asvec);
+    if (av->cs_map) hl_b_avar += gc_obj_bytes(av->cs_map) + hl_vec_bytes(*av->cs_map);
+    match_cache_census(av, hl_mc_n, hl_mc_b);
+  }
+}
+static void hl_var(Var *v) {
+  hl_b_avar += hl_vec_bytes(v->avars);
+  for (int i = 0; i < v->avars.n; i++)
+    if (v->avars[i].key) hl_avar(v->avars[i].value);
+}
+static void dbg_heaplive_report() {
+  static int on = -1;
+  if (on < 0) on = getenv("PYC_DBG_HEAPLIVE") ? 1 : 0;
+  if (!on) return;
+  auto t0 = std::chrono::steady_clock::now();
+  GC_gcollect();
+  double gc_secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  size_t heap = GC_get_heap_size(), freeb = GC_get_free_bytes(), unm = GC_get_unmapped_bytes();
+  size_t live = heap - freeb - unm;
+  std::unordered_map<void *, int> known;
+  known.reserve(1 << 22);
+  hl_known = &known;
+  Vec<AVar *> seen;
+  hl_seen = &seen;
+  hl_n_avar = hl_b_avar = 0;
+  for (int k = 0; k < 4; k++) hl_mc_n[k] = hl_mc_b[k] = 0;
+  for (int k = 0; k < 5; k++) mc_age_n[k] = mc_age_matches[k] = 0;
+  mc_sample_n = 0;
+  std::unordered_map<uint64_t, int> distinct;
+  mc_sample_distinct = &distinct;
+  hl_cat = 1;
+  foreach_var(hl_var);
+  for (CreationSet *cs : fa->all_creation_sets)
+    if (cs) for (AVar *v : cs->vars) hl_avar(v);
+  for (AEdge *e : fa->all_aedges)
+    if (e) form_MPositionAVar(x, e->filtered_args) hl_avar(x->value);
+  // Canonical ATypes and the operation caches hung on them, which nothing clears.
+  Vec<AType *> ats;
+  fa->type_world.cannonical_atypes.get_elements(ats);
+  long n_at = 0, b_at = 0, n_opc = 0, b_opc = 0;
+  for (AType *t : ats) {
+    if (!t) continue;
+    n_at++;
+    hl_cat = 2;
+    b_at += gc_obj_bytes(t) + hl_vec_bytes(*t) + hl_vec_bytes(t->sorted);
+    n_opc += t->union_map.count() + t->intersection_map.count() + t->diff_map.count() + t->coerce_map.count();
+    hl_cat = 3;
+    b_opc += hl_vec_bytes(t->union_map) + hl_vec_bytes(t->intersection_map) + hl_vec_bytes(t->diff_map) +
+             hl_vec_bytes(t->coerce_map);
+  }
+  hl_cat = 2;
+  b_at += hl_vec_bytes(fa->type_world.cannonical_atypes);
+  Vec<ATypeFold *> folds;
+  fa->type_world.type_fold_cache.get_elements(folds);
+  long n_e = 0, b_e = 0;
+  hl_cat = 4;
+  for (AEdge *e : fa->all_aedges)
+    if (e) n_e++, b_e += gc_obj_bytes(e) + hl_vec_bytes(e->args) + hl_vec_bytes(e->rets) + hl_vec_bytes(e->filtered_args);
+  long b_es = 0, b_cs = 0;
+  hl_cat = 5;
+  for (EntrySet *es : fa->all_entry_sets)
+    if (es)
+      b_es += gc_obj_bytes(es) + hl_vec_bytes(es->args) + hl_vec_bytes(es->filters) + hl_vec_bytes(es->type_key) +
+              hl_vec_bytes(es->edges) + hl_vec_bytes(es->out_edge_map) + hl_vec_bytes(es->display);
+  hl_cat = 6;
+  for (CreationSet *cs : fa->all_creation_sets)
+    if (cs) b_cs += gc_obj_bytes(cs) + hl_vec_bytes(cs->vars) + hl_vec_bytes(cs->defs);
+  const double M = 1 << 20;
+  fprintf(stderr,
+          "HEAPLIVE p=%d live=%.0fM heap=%.0fM gc=%.1fs | avars=%ld/%.0fM mc_entries=%ld/%.0fM mc_matches=%ld/%.0fM "
+          "memos=%ld/%.0fM mc_index=%ld/%.0fM | atypes=%ld/%.0fM atype_opcache=%ld/%.0fM folds=%d | aedges=%ld/%.0fM "
+          "ess=%d/%.0fM css=%d/%.0fM\n",
+          analysis_pass, live / M, heap / M, gc_secs, hl_n_avar, hl_b_avar / M, hl_mc_n[0], hl_mc_b[0] / M, hl_mc_n[1],
+          hl_mc_b[1] / M, hl_mc_n[2], hl_mc_b[2] / M, hl_mc_n[3], hl_mc_b[3] / M, n_at, b_at / M, n_opc, b_opc / M,
+          folds.n, n_e, b_e / M, fa->all_entry_sets.n, b_es / M, fa->all_creation_sets.n, b_cs / M);
+  mc_sample_distinct = nullptr;
+  // Exact: every object the collection just marked, by size class, and the
+  // largest single objects (a big Vec or hash table shows up here).
+  struct Reach {
+    size_t n = 0, bytes = 0, hn[12] = {}, hb[12] = {};
+    std::unordered_map<void *, int> *known;
+    size_t cat_b[16] = {}, cat_n[16] = {};
+    size_t un_n[12] = {}, un_b[12] = {};
+    std::pair<size_t, void *> top[8] = {};
+  } reach;
+  reach.known = &known;
+  GC_alloc_lock();
+  GC_enumerate_reachable_objects_inner(
+      [](void *obj, size_t sz, void *cd) {
+        Reach *r = (Reach *)cd;
+        r->n++, r->bytes += sz;
+        static const size_t lim[11] = {16, 32, 48, 64, 96, 128, 256, 512, 4096, 65536, 1 << 20};
+        int k = 0;
+        while (k < 11 && sz > lim[k]) k++;
+        r->hn[k]++, r->hb[k] += sz;
+        auto it = r->known->find(obj);
+        int c = it == r->known->end() ? 0 : it->second;
+        if (c >= 10) c -= 3;  // 10..13 -> 7..10
+        r->cat_n[c]++, r->cat_b[c] += sz;
+        if (!c) r->un_n[k]++, r->un_b[k] += sz;
+        if (sz > r->top[7].first) {
+          int i = 7;
+          for (; i > 0 && sz > r->top[i - 1].first; i--) r->top[i] = r->top[i - 1];
+          r->top[i] = {sz, obj};
+        }
+      },
+      &reach);
+  GC_alloc_unlock();
+  hl_known = nullptr;
+  {
+    static const char *cn[11] = {"UNACCOUNTED", "avar", "atype", "atype-opcache", "aedge", "es",
+                                 "cs", "mc-entry", "match", "memo", "mc-index"};
+    fprintf(stderr, "HEAPCLASS p=%d", analysis_pass);
+    for (int c = 0; c < 11; c++) fprintf(stderr, " %s=%zu/%.0fM", cn[c], reach.cat_n[c], reach.cat_b[c] / (double)(1 << 20));
+    fprintf(stderr, " | unaccounted by size <=16,32,48,64,96,128,256,512,4K,64K,1M,>1M:");
+    for (int k = 0; k < 12; k++) fprintf(stderr, " %zu/%.0fM", reach.un_n[k], reach.un_b[k] / (double)(1 << 20));
+    fprintf(stderr, "\n");
+  }
+  fprintf(stderr,
+          "MCAGE e=%d entries/matches: made-now=%ld/%ld hit-now=%ld/%ld idle1=%ld/%ld idle2-4=%ld/%ld idle5+=%ld/%ld | "
+          "match sample %ld, distinct %zu\n",
+          mc_pass_epoch, mc_age_n[0], mc_age_matches[0], mc_age_n[1], mc_age_matches[1], mc_age_n[2],
+          mc_age_matches[2], mc_age_n[3], mc_age_matches[3], mc_age_n[4], mc_age_matches[4], mc_sample_n,
+          distinct.size());
+  fprintf(stderr, "HEAPREACH p=%d objs=%zu bytes=%.0fM | by size <=16,32,48,64,96,128,256,512,4K,64K,1M,>1M:",
+          analysis_pass, reach.n, reach.bytes / M);
+  for (int k = 0; k < 12; k++) fprintf(stderr, " %zu/%.0fM", reach.hn[k], reach.hb[k] / M);
+  fprintf(stderr, " | largest:");
+  for (auto &t : reach.top) if (t.first) fprintf(stderr, " %.1fM", t.first / M);
+  fprintf(stderr, "\n");
 }
 static int function_dispatch_(PNode *p, EntrySet *es, AVar *a0, CreationSet *s, Vec<AVar *> &args, Vec<cchar *> &names,
                               int is_closure, Partial_kind partial, PNode *visibility_point);
@@ -7439,6 +7596,9 @@ static ESSplitDecision *decide_entry_set_split(AVar *av, int fsetters, int fmark
 //
 // Non-null means selective: clear only AVars in the set.
 static Vec<AVar *> *fa_clear_only = nullptr;
+// issues/196: PYC_MC_EVICT=K (default 2), see match_cache_evict.
+static int mc_evict_k = -1;
+static long mc_evicted = 0;
 
 static void clear_avar(AVar *av) {
   if (fa_clear_only && !fa_clear_only->set_in(av)) {
@@ -7454,6 +7614,7 @@ static void clear_avar(AVar *av) {
     if (av->lvalue) clear_avar(av->lvalue);
     return;
   }
+  if (av->match_cache && mc_evict_k > 0) mc_evicted += match_cache_evict(av, mc_pass_epoch - mc_evict_k);
   av->gen = 0;
   av->in = fa->type_world.bottom_type;
   av->out = fa->type_world.bottom_type;
@@ -15735,7 +15896,12 @@ static void analyze_to_convergence() {
     // reset would keep; those values are only ever widened, never re-asked,
     // so the pass after the bit grows starts from bottom everywhere.
     if (raise_flipped) fa_selective_armed = false;
+    ++mc_pass_epoch;
+    if (mc_evict_k < 0) mc_evict_k = getenv("PYC_MC_EVICT") ? atoi(getenv("PYC_MC_EVICT")) : 2;
+    mc_evicted = 0;
     if ((!first_pass || analysis_pass > 0) && !clear_results_selective()) clear_results();
+    if (mc_evict_k > 0 && getenv("PYC_DBG_HEAPLIVE"))
+      fprintf(stderr, "MCEVICT e=%d dropped=%ld\n", mc_pass_epoch, mc_evicted);
     first_pass = false;
     int arity_epoch_at_start = dispatch_arity_epoch;
     compute_es_can_raise();
@@ -15880,6 +16046,7 @@ static void analyze_to_convergence() {
       // N violations, a histogram of where they are (function, file:line,
       // kind), largest first, and the smallest type each place holds.
       dbg_matchcost_report();
+      dbg_heaplive_report();
       // ... and PYC_DBG_NEWFUNS=1: the live function count each pass, and
       // the functions with an EntrySet now that had none the pass before.
       if (getenv("PYC_DBG_NEWFUNS")) {

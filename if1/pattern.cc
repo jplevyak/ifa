@@ -114,10 +114,17 @@ class MatchCacheEntry : public Vec<Match *> {
   // ifa/185: dispatch_arity_epoch when built, or -1 if no candidate had an
   // arity-constrained formal (then a lost static arity cannot change it).
   int arity_epoch = -1;
+  // issues/196: the pass (mc_pass_epoch) this entry was made in and last
+  // answered a lookup in; match_cache_evict drops the ones gone idle.
+  int made_epoch, hit_epoch;
 
-  MatchCacheEntry(int ais_closure, Partial_kind apartial, PNode *avp)
-      : is_closure(ais_closure), partial(apartial), visibility_point(avp) {}
+  MatchCacheEntry(int ais_closure, Partial_kind apartial, PNode *avp);
 };
+
+int mc_pass_epoch = 0;
+MatchCacheEntry::MatchCacheEntry(int ais_closure, Partial_kind apartial, PNode *avp)
+    : is_closure(ais_closure), partial(apartial), visibility_point(avp), made_epoch(mc_pass_epoch),
+      hit_epoch(mc_pass_epoch) {}
 
 class StandingDispatch;  // ifa/207 step 2
 // ifa/207: what the last dispatch of one argument tuple at a send saw and
@@ -2202,6 +2209,36 @@ void Matcher::find_best_matches(Vec<AVar *> &args, Vec<CreationSet *> &csargs, V
   }
 }
 
+// issues/196: a match cache entry's Matches, interned. A send keeps one entry
+// per type state it has dispatched on, for the whole convergence, and each
+// held its own copy of every Match: on shedskin 47.8 M copies, 7.3 GB of the
+// live heap, of which a sample was ~160x duplicates (othello3: 862 distinct
+// in 137 K). The stored Matches are read-only -- every path that hands one out
+// or extends it copies first -- so entries can share one per content.
+// visibility_points is left empty: nothing reads it (it is only copied and
+// merged). The table is a plib Map, so the collector sees the Matches it holds.
+static Map<void *, Vec<Match *> *> cached_match_table;
+static bool same_cached_match(Match *a, Match *b) {
+  if (a->fun != b->fun || a->is_partial != b->is_partial) return false;
+  if (a->formal_filters.count() != b->formal_filters.count()) return false;
+  form_MPositionAType(x, a->formal_filters) if (b->formal_filters.get(x->key) != x->value) return false;
+  return true;
+}
+static Match *intern_cached_match(Match *m) {
+  uint64_t h = 0;
+  form_MPositionAType(x, m->formal_filters) h += mc_mix(mc_mix(7, (uintptr_t)x->key), (uintptr_t)x->value);
+  h = mc_mix(mc_mix(h, (uintptr_t)m->fun), m->is_partial);
+  void *k = mc_key(h);
+  Vec<Match *> *b = cached_match_table.get(k);
+  if (!b) cached_match_table.put(k, (b = new Vec<Match *>));
+  for (Match *c : *b) if (same_cached_match(c, m)) return c;
+  Match *c = new Match(m->fun);
+  c->is_partial = m->is_partial;
+  c->formal_filters.copy(m->formal_filters);
+  b->add(c);
+  return c;
+}
+
 void Matcher::cannonicalize_matches(Vec<Fun *> &partial_matches, int is_closure, Partial_kind partial,
                                     Vec<Match *> &matches, PNode *visibility_point, Vec<AVar *> &args) {
   partial_matches.set_to_vec();
@@ -2221,7 +2258,7 @@ void Matcher::cannonicalize_matches(Vec<Fun *> &partial_matches, int is_closure,
     e->all_args.copy(all_args);
     for (AVar *a : args) e->top_out.add(a->out);
     mc->insert(e);
-    for (Match *m : matches) e->add(new Match(*m));
+    for (Match *m : matches) e->add(intern_cached_match(m));
     if (uses_dispatch_arity) e->arity_epoch = dispatch_arity_epoch;
   }
 }
@@ -2353,6 +2390,104 @@ void MatchCache::insert(MatchCacheEntry *e) {
   b->add(e);
 }
 
+// issues/196 probe (PYC_DBG_HEAPLIVE): what one send's match cache holds,
+// added into n[] (counts) and bytes[] (GC object sizes):
+//   [0] entries  [1] Match copies  [2] 207 memos  [3] index buckets + the cache itself
+// With hl_known set, every object sized is recorded under the category hl_cat
+// (the first category to claim it wins), and an object already claimed counts
+// 0, so shared objects are not counted twice.
+std::unordered_map<void *, int> *hl_known = nullptr;
+int hl_cat = 0;
+size_t gc_obj_bytes(const void *p) {
+  if (!p || GC_base((void *)p) != p) return 0;
+  if (hl_known && !hl_known->emplace((void *)p, hl_cat).second) return 0;
+  return GC_size((void *)p);
+}
+template <class V>
+static size_t vec_bytes(V &v) {
+  return v.v != v.e ? gc_obj_bytes(v.v) : 0;
+}
+// Entries by age at this census: [0] made this pass, [1] older and hit this
+// pass, [2] last hit 1 pass ago, [3] 2-4 ago, [4] 5+ ago; with their Matches.
+long mc_age_n[5], mc_age_matches[5];
+// Matches sampled 1 in 16 by content hash (fun, filters, partial), and how
+// many distinct contents the sample holds: the interning ratio.
+long mc_sample_n;
+std::unordered_map<uint64_t, int> *mc_sample_distinct;
+void match_cache_census(AVar *send, long *n, long *bytes) {
+  MatchCache *mc = send->match_cache;
+  if (!mc) return;
+  int saved_cat = hl_cat;
+  for (MatchCacheEntry *e : *mc) {
+    if (!e) continue;
+    int age = e->made_epoch == mc_pass_epoch ? 0 : e->hit_epoch == mc_pass_epoch ? 1
+              : mc_pass_epoch - e->hit_epoch == 1 ? 2 : mc_pass_epoch - e->hit_epoch <= 4 ? 3 : 4;
+    mc_age_n[age]++, mc_age_matches[age] += e->n;
+    if (mc_sample_distinct)
+      for (Match *m : *e) {
+        if (!m) continue;
+        uint64_t h = mc_mix(mc_mix(1469598103934665603ULL, (uintptr_t)m->fun), m->is_partial);
+        form_MPositionAType(x, m->formal_filters) h = mc_mix(mc_mix(h, (uintptr_t)x->key), (uintptr_t)x->value);
+        if ((h >> 7) % 16) continue;
+        mc_sample_n++;
+        (*mc_sample_distinct)[h]++;
+      }
+    n[0]++;
+    hl_cat = 10;
+    bytes[0] += gc_obj_bytes(e) + vec_bytes(*e) + vec_bytes(e->all_args) + vec_bytes(e->top_out);
+    for (Match *m : *e) {
+      if (!m) continue;
+      n[1]++;
+      hl_cat = 11;
+      bytes[1] += gc_obj_bytes(m) + vec_bytes(m->formal_filters) + vec_bytes(m->visibility_points);
+    }
+  }
+  for (auto &me : mc->memo) {
+    if (!me.key || !me.value) continue;
+    n[2]++;
+    hl_cat = 12;
+    bytes[2] += gc_obj_bytes(me.value) + vec_bytes(me.value->args) + vec_bytes(me.value->outs);
+  }
+  hl_cat = 12;
+  bytes[2] += vec_bytes(mc->memo);
+  hl_cat = 13;
+  for (auto &ie : mc->index) {
+    if (!ie.key || !ie.value) continue;
+    n[3]++;
+    bytes[3] += gc_obj_bytes(ie.value) + vec_bytes(*ie.value);
+  }
+  bytes[3] += gc_obj_bytes(mc) + vec_bytes(*mc) + vec_bytes(mc->index);
+  hl_cat = saved_cat;
+}
+
+// issues/196: drop the entries of one send that were neither made nor hit in
+// the last K passes (K = 2 by default; PYC_MC_EVICT=K, 0 keeps everything, as
+// issue 033 S4-E did). The cache never lies (a stale entry misses), so this
+// changes time, never results. Measured: on othello3's last pass 88% of
+// entries, and on shedskin before its split 95%, had not answered a lookup in
+// 5 or more passes; a pass repeats the previous pass's type-growth sequence,
+// so what it hits was made or hit one pass before, and K = 2 cost othello3 no
+// time while dropping 299 K entries.
+long match_cache_evict(AVar *send, int min_epoch) {
+  MatchCache *mc = send->match_cache;
+  if (!mc) return 0;
+  long dropped = 0;
+  for (MatchCacheEntry *e : *mc) if (e && e->hit_epoch < min_epoch) dropped++;
+  if (!dropped) return 0;
+  Vec<MatchCacheEntry *> keep;
+  for (MatchCacheEntry *e : *mc) if (e && e->hit_epoch >= min_epoch) keep.add(e);
+  mc->clear();
+  mc->index.clear();
+  // Vec::clear leaves the inline e[] slots as they were, and the collector
+  // scans them: a send with at most VEC_INTEGRAL_SIZE entries kept every
+  // dropped one alive (othello3: +300 K reachable 256-byte objects, more
+  // than the eviction saved).
+  for (auto &x : mc->e) x = nullptr;
+  for (auto &x : mc->index.e) x = {};
+  for (MatchCacheEntry *e : keep) mc->insert(e);
+  return dropped;
+}
+
 static int match_cache_hit(Vec<AVar *> &args, AVar *send, int is_closure, Partial_kind partial, PNode *visibility_point,
                            Vec<Match *> &matches) {
   MatchCache *m = send->match_cache;
@@ -2395,6 +2530,7 @@ static int match_cache_hit(Vec<AVar *> &args, AVar *send, int is_closure, Partia
   for (MatchCacheEntry *e : entries) {
     form_MPositionAType(x, e->all_args) if (x->value != all_args.get(x->key)) goto Lfail;
     log(LOG_DISPATCH, "%d- pass: %d hits: %d\n", send->var->sym->id, analysis_pass, e->n);
+    e->hit_epoch = mc_pass_epoch;
     form_MPositionAType(x, e->all_args) all_avars.get(x->key)->arg_of_send.add(send);
     for (Match *mm : *e) {
       log(LOG_DISPATCH, "%d- hit: %d\n", send->var->sym->id, mm->fun->sym->id);
@@ -2629,7 +2765,7 @@ static int incmatch_try(Vec<AVar *> &args, Vec<cchar *> &names, AVar *send, int 
         ne->all_args.put(x->key, i >= 0 && i < args.n ? args.v[i]->out : x->value);
       }
       for (AVar *a : args) ne->top_out.add(a->out);
-      for (Match *m : matches) ne->add(new Match(*m));
+      for (Match *m : matches) ne->add(intern_cached_match(m));
       mc->insert(ne);
     }
     return 1;
@@ -2699,7 +2835,7 @@ static int incmatch_try(Vec<AVar *> &args, Vec<cchar *> &names, AVar *send, int 
           ne->all_args.put(x->key, i >= 0 && i < args.n ? args.v[i]->out : x->value);
         }
         for (AVar *a : args) ne->top_out.add(a->out);
-        for (Match *m : matches) ne->add(new Match(*m));
+        for (Match *m : matches) ne->add(intern_cached_match(m));
         mc->insert(ne);
       }
       ++incmatch_stat[IM_DELTA_USED];
