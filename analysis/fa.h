@@ -347,6 +347,10 @@ enum AVarRestrictPred {
   RP_MayLackMember,  // keep cs if cs_has_member(cs, sel) != CS_MEMBER_YES
   RP_FrontendTest,     // keep cs if callback->narrowing_test_holds(restrict_pred_cls, cs)
   RP_NotFrontendTest,  // keep cs if !callback->narrowing_test_holds(restrict_pred_cls, cs)
+  // pyc issues/226: a disjunction of isinstance tests on one operand
+  // (`isinstance(x, (A, B))`); restrict_pred_classes holds the class values.
+  RP_IsInstanceOfAny,   // keep cs if some class in restrict_pred_classes implements cs's type
+  RP_NotInstanceOfAny,  // keep cs if none does
 };
 
 class AVar : public gc {
@@ -367,6 +371,7 @@ class AVar : public gc {
   AType *restrict;
   AVarRestrictPred restrict_pred;
   Sym *restrict_pred_cls;
+  AType *restrict_pred_classes = nullptr;  // RP_(Not)InstanceOfAny: the class values (canonical)
   AVar *container;
   CSMap *cs_map;
   MatchCache *match_cache;
@@ -391,6 +396,9 @@ class AVar : public gc {
   uint live : 1;
   uint live_arg : 1;
   uint is_if_arg : 1;
+  // pyc issues/226: the operand of an isinstance disjunction an IF narrows
+  // on; a side with nothing on it is not walked, so a change resumes the IF.
+  uint gates_narrowed_if : 1;
   // ifa/178: this is the result of a send that cannot complete (gate_send
   // in fa.cc), so the walk did not go past it. Lifted, and the contour
   // re-walked, when the result gets a type or a callee reaches its reply.
@@ -964,7 +972,7 @@ int fa_split_numeric_confluences();  // ifa/issues/156
 // re-installing the same predicate is a no-op; installing a
 // different one is currently treated as a no-op (composing
 // predicates isn't needed by today's narrowing sites).
-void flow_var_permit_pred(AVar *v, AVarRestrictPred pred, Sym *cls = nullptr);
+void flow_var_permit_pred(AVar *v, AVarRestrictPred pred, Sym *cls = nullptr, AType *classes = nullptr);
 CreationSet *creation_point(AVar *v, Sym *s, int arity = -1);
 void prim_make_constraints(PNode *p, EntrySet *es);
 bool make_kind_is_value(PNode *p);  // issues/220: `make(cls, ...)` with cls a class value

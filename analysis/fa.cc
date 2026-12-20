@@ -350,6 +350,17 @@ static inline bool restrict_pred_keeps(AVar *v, CreationSet *cs) {
       return cs && if1->callback->narrowing_test_holds(v->restrict_pred_cls, cs);
     case RP_NotFrontendTest:
       return cs && !if1->callback->narrowing_test_holds(v->restrict_pred_cls, cs);
+    case RP_IsInstanceOfAny:
+    case RP_NotInstanceOfAny: {
+      if (!cs || !cs->sym || !v->restrict_pred_classes) return true;
+      bool any = false;
+      for (CreationSet *c2 : v->restrict_pred_classes->sorted)
+        if (c2 && c2->sym && c2->sym->meta_type && c2->sym->meta_type->implementors.in(cs->sym->type)) {
+          any = true;
+          break;
+        }
+      return v->restrict_pred == RP_IsInstanceOfAny ? any : !any;
+    }
     default:
       return true;
   }
@@ -369,6 +380,8 @@ static AType *apply_restrict_pred(AVar *v, AType *t) {
 // lifted by re-walking that contour, which re-asks the question.
 static void resume_walk(EntrySet *es, PNode *p);
 static Vec<PNode *> *ifs_testing(Fun *f, Var *v);
+// pyc issues/226: the IFs each disjunction operand gates (gates_narrowed_if).
+static Map<AVar *, Vec<PNode *> *> narrowed_if_gates;
 static void release_gate(AVar *v) {
   v->gates_flow = 0;
   resume_walk((EntrySet *)v->contour, v->var ? v->var->def : nullptr);
@@ -403,6 +416,9 @@ static void propagate_out_change(AVar *v) {
   }
   // The gated send produced a value: resume the walk past it.
   if (v->gates_flow && v->out != fa->type_world.bottom_type) release_gate(v);
+  if (v->gates_narrowed_if)
+    if (Vec<PNode *> *ps = narrowed_if_gates.get(v))
+      for (PNode *p : *ps) resume_walk((EntrySet *)v->contour, p);
   if (v->is_if_arg) {
     // A global AVar can be an if-arg too (e.g. the `True`
     // constant conditioning a top-level `while True:` —
@@ -2118,12 +2134,13 @@ void flow_var_type_permit(AVar *v, AType *t) {
   }
 }
 
-void flow_var_permit_pred(AVar *v, AVarRestrictPred pred, Sym *cls) {
+void flow_var_permit_pred(AVar *v, AVarRestrictPred pred, Sym *cls, AType *classes) {
   if (pred == RP_None) return;
   if (v->restrict_pred == RP_None) {
     v->restrict_pred = pred;
     v->restrict_pred_cls = cls;
-  } else if (v->restrict_pred != pred || v->restrict_pred_cls != cls) {
+    v->restrict_pred_classes = classes;
+  } else if (v->restrict_pred != pred || v->restrict_pred_cls != cls || v->restrict_pred_classes != classes) {
     return;  // composition not implemented; bail (survey S1 notes
              // the precision loss for chained predicates)
   }
@@ -3619,10 +3636,80 @@ static Var *peel_guarded_bool_merge(PNode *p, Var *cur, int max_depth) {
 // `it.__next__()` as if the result were `it`. Only a call the frontend
 // names a truth wrapper (narrowing_wrapper_polarity) is peeled now.
 static void narrow_repeated_reads(PNode *ifp, EntrySet *es, Var *operand, int side, AVarRestrictPred pred, Sym *cls,
-                                  AType *type);  // issues/196
+                                  AType *type, AType *classes = nullptr);  // issues/196
+static Var *value_root(Var *v);
 
-static PNode *peel_wrapper_def(Var *v, bool *negated, int max_depth = 6) {
+// pyc issues/226: the value `v` is, back through moves, phy splits, and a
+// phi that merges copies of ONE value (a variable live across an if/else is
+// split and re-merged in SSU form though it never changes).
+static Var *value_root_through_merges(Var *v) {
+  for (int hops = 0; v && hops < 64; hops++) {
+    Var *r = value_root(v);
+    if (!r || !r->def) return r;
+    Var *common = nullptr;
+    bool one = false;
+    for (PNode *ph : r->def->phi) {
+      if (ph->lvals.n != 1 || ph->lvals[0] != r || !ph->rvals.n) continue;
+      one = true;
+      for (Var *x : ph->rvals) {
+        Var *xr = value_root(x);
+        if (!xr || (common && xr != common)) { one = false; break; }
+        common = xr;
+      }
+    }
+    if (!one || !common || common == r) return r;
+    v = common;
+  }
+  return v;
+}
+
+// pyc issues/226: is `v` a disjunction of isinstance tests on one operand?
+// `isinstance(x, (A, B))` is lowered to `t0 = isinstance(x, A); t1 =
+// isinstance(x, B); r = t0 if t0 else t1` (python_ifa_build_if1.cc), so the
+// condition an `if` tests is a phi of the tests' values. Collects each
+// leaf's class value and the operand. A true result implies some leaf was
+// true whatever the merge's shape; *exact says a false one implies every
+// leaf was false, which holds when each merge is `c if c else rest` (the
+// merge's own condition is the value of its true side).
+static bool isinstance_disjunction(Var *v, Var **operand, Vec<Var *> &class_vars, bool *exact, int depth = 0) {
+  if (depth > 32) return false;
+  Var *r = value_root(v);
+  if (!r || !r->def) return false;
+  PNode *d = r->def;
+  if (d->prim && d->prim->index == P_prim_isinstance && d->rvals.n >= 2 && d->lvals.n && d->lvals[0] == r) {
+    Var *o = value_root_through_merges(d->rvals[d->rvals.n - 2]);
+    if (!o || (*operand && *operand != o)) return false;
+    *operand = o;
+    class_vars.add(d->rvals[d->rvals.n - 1]);
+    return true;
+  }
+  for (PNode *ph : d->phi) {
+    if (ph->lvals.n != 1 || ph->lvals[0] != r || ph->rvals.n < 2) continue;
+    // The merge's gating IF and whether its condition is one of the sides.
+    PNode *gate = nullptr;
+    bool cond_is_side = false;
+    for (Var *x : ph->rvals) {
+      PNode *w = x ? x->def : nullptr;
+      PNode *g = w ? find_gating_if(w, 8) : nullptr;
+      if (!g || (gate && g != gate)) { gate = nullptr; break; }
+      gate = g;
+    }
+    if (gate && gate->rvals.n) {
+      Var *c = value_root(gate->rvals[0]);
+      for (Var *x : ph->rvals)
+        if (value_root(x) == c) cond_is_side = true;
+    }
+    if (!cond_is_side) *exact = false;
+    for (Var *x : ph->rvals)
+      if (!isinstance_disjunction(x, operand, class_vars, exact, depth + 1)) return false;
+    return true;
+  }
+  return false;
+}
+
+static PNode *peel_wrapper_def(Var *v, bool *negated, int max_depth = 6, Var **peeled = nullptr) {
   *negated = false;
+  if (peeled) *peeled = v;
   if (!v || !v->def) return v ? v->def : nullptr;
   Var *cur = v;
   PNode *p = v->def;
@@ -3682,6 +3769,7 @@ static PNode *peel_wrapper_def(Var *v, bool *negated, int max_depth = 6) {
     }
     if (!advanced) break;
   }
+  if (peeled) *peeled = cur;
   return p;
 }
 
@@ -3981,7 +4069,12 @@ static void add_pnode_constraints(PNode *p, EntrySet *es, Vec<PNode *> &done) {
       // nullptr and the apply sites below fall through to
       // the unnarrowed flow_vars.
       bool negated = false;
-      PNode *iso_def = ifa_narrow ? peel_wrapper_def(p->rvals.v[0], &negated) : nullptr;
+      Var *peeled_cond = nullptr;
+      PNode *iso_def = ifa_narrow ? peel_wrapper_def(p->rvals.v[0], &negated, 6, &peeled_cond) : nullptr;
+      // pyc issues/226: `isinstance(x, (A, B))`, a disjunction of tests.
+      AType *narrow_classes = nullptr;
+      bool narrow_any_exact = true;
+      Var *any_operand = nullptr;
       Var *operand_var = nullptr;
       Var *type_var = nullptr;
       bool is_none_check = false;   // narrowing target: nil_type
@@ -4068,6 +4161,25 @@ static void add_pnode_constraints(PNode *p, EntrySet *es, Vec<PNode *> &done) {
           }
         }
       }
+      if (iso_def && !operand_var && iso_def->phi.n && peeled_cond) {
+        Vec<Var *> class_vars;
+        if (isinstance_disjunction(peeled_cond, &any_operand, class_vars, &narrow_any_exact) && any_operand &&
+            class_vars.n >= 2) {
+          AType *cls = fa->type_world.bottom_type;
+          bool known = true;
+          for (Var *cv : class_vars) {
+            AVar *ca = make_AVar(cv, es);
+            if (!ca->out || !ca->out->sorted.n) { known = false; break; }
+            for (CreationSet *c2 : ca->out->sorted)
+              if (!c2 || !c2->sym || !c2->sym->meta_type) known = false;
+            cls = type_union(cls, ca->out);
+          }
+          if (known) {
+            narrow_classes = cls;
+            operand_var = any_operand;
+          }
+        }
+      }
       // A frontend's own test (IFACallbacks::narrowing_test).
       Sym *frontend_arg = nullptr;
       if (iso_def && !operand_var) {
@@ -4080,7 +4192,21 @@ static void add_pnode_constraints(PNode *p, EntrySet *es, Vec<PNode *> &done) {
         AVar *operand_av = make_AVar(operand_var, es);
         AType *tt = fa->type_world.bottom_type;
         AType *ft = fa->type_world.bottom_type;
-        if (has_attr_sel) {
+        if (narrow_classes) {
+          operand_av->gates_narrowed_if = 1;
+          Vec<PNode *> *gp = narrowed_if_gates.get(operand_av);
+          if (!gp) narrowed_if_gates.put(operand_av, (gp = new Vec<PNode *>));
+          if (!gp->in(p)) gp->add(p);
+          narrow_true_pred = RP_IsInstanceOfAny;
+          narrow_false_pred = narrow_any_exact ? RP_NotInstanceOfAny : RP_None;
+          for (CreationSet *cs1 : operand_av->out->sorted) {
+            bool any = false;
+            for (CreationSet *c2 : narrow_classes->sorted)
+              if (c2->sym->meta_type->implementors.in(cs1->sym->type)) any = true;
+            if (any) tt = type_union(tt, make_AType(cs1));
+            else if (narrow_any_exact) ft = type_union(ft, make_AType(cs1));
+          }
+        } else if (has_attr_sel) {
           // issues/219: the true branch keeps the receivers that may have
           // the attribute, the false branch those that may lack it (a
           // field the class may leave unset is in both).
@@ -4166,37 +4292,46 @@ static void add_pnode_constraints(PNode *p, EntrySet *es, Vec<PNode *> &done) {
         }
       }
 
-      if (type_intersection(b, fa->type_world.true_type) != fa->type_world.bottom_type) {
+      // pyc issues/226: an exact isinstance disjunction decides a side the
+      // condition's bool cannot: one with nothing on it is not walked (yet;
+      // the operand's next type resumes this IF). `if not isinstance(node,
+      // (A, B)): raise` with only A and B reaching it never raises.
+      bool skip_true = narrow_classes && narrow_true_pred != RP_None && narrow_true_type == fa->type_world.bottom_type;
+      bool skip_false =
+          narrow_classes && narrow_false_pred != RP_None && narrow_false_type == fa->type_world.bottom_type;
+      if (!skip_true && type_intersection(b, fa->type_world.true_type) != fa->type_world.bottom_type) {
         for (PNode *n : p->phy) {
           AVar *vv = make_AVar(n->rvals[0], es);
           AVar *lv = make_AVar(n->lvals.v[0], es);
           flow_vars(vv, lv);
-          if (narrow_operand && n->rvals[0] == narrow_operand) {
+          if (narrow_operand && (n->rvals[0] == narrow_operand ||
+                                 (narrow_classes && value_root_through_merges(n->rvals[0]) == narrow_operand))) {
             if (narrow_true_pred != RP_None)
-              flow_var_permit_pred(lv, narrow_true_pred, narrow_pred_cls);
+              flow_var_permit_pred(lv, narrow_true_pred, narrow_pred_cls, narrow_classes);
             else if (narrow_true_type && narrow_true_type != fa->type_world.bottom_type)
               flow_var_type_permit(lv, narrow_true_type);
           }
         }
         if (narrow_operand)
-          narrow_repeated_reads(p, es, narrow_operand, 0, narrow_true_pred, narrow_pred_cls, narrow_true_type);
+          narrow_repeated_reads(p, es, narrow_operand, 0, narrow_true_pred, narrow_pred_cls, narrow_true_type, narrow_classes);
         PNode *n = p->cfg_succ[0];
         if (done.set_add(n)) add_pnode_constraints(n, es, done);
       }
-      if (type_intersection(b, fa->type_world.false_type) != fa->type_world.bottom_type) {
+      if (!skip_false && type_intersection(b, fa->type_world.false_type) != fa->type_world.bottom_type) {
         for (PNode *n : p->phy) {
           AVar *vv = make_AVar(n->rvals[0], es);
           AVar *lv = make_AVar(n->lvals.v[1], es);
           flow_vars(vv, lv);
-          if (narrow_operand && n->rvals[0] == narrow_operand) {
+          if (narrow_operand && (n->rvals[0] == narrow_operand ||
+                                 (narrow_classes && value_root_through_merges(n->rvals[0]) == narrow_operand))) {
             if (narrow_false_pred != RP_None)
-              flow_var_permit_pred(lv, narrow_false_pred, narrow_pred_cls);
+              flow_var_permit_pred(lv, narrow_false_pred, narrow_pred_cls, narrow_classes);
             else if (narrow_false_type && narrow_false_type != fa->type_world.bottom_type)
               flow_var_type_permit(lv, narrow_false_type);
           }
         }
         if (narrow_operand)
-          narrow_repeated_reads(p, es, narrow_operand, 1, narrow_false_pred, narrow_pred_cls, narrow_false_type);
+          narrow_repeated_reads(p, es, narrow_operand, 1, narrow_false_pred, narrow_pred_cls, narrow_false_type, narrow_classes);
         PNode *n = p->cfg_succ[1];
         if (done.set_add(n)) add_pnode_constraints(n, es, done);
       }
@@ -4306,7 +4441,7 @@ static bool tuple_only(AVar *av) {
 }
 
 static void narrow_repeated_reads(PNode *ifp, EntrySet *es, Var *operand, int side, AVarRestrictPred pred, Sym *cls,
-                                  AType *type) {
+                                  AType *type, AType *classes) {
   if (pred == RP_None && (!type || type == fa->type_world.bottom_type)) return;
   Var *r = operand;
   while (r && r->def && r->def->code && r->def->code->kind == Code_MOVE && r->def->rvals.n == 1) r = r->def->rvals[0];
@@ -4324,7 +4459,7 @@ static void narrow_repeated_reads(PNode *ifp, EntrySet *es, Var *operand, int si
     if (side >= ifp->cfg_succ.n || !dominated_by(q, ifp->cfg_succ[side], es->fun)) continue;
     AVar *lv = make_AVar(q->lvals[0], es);
     if (pred != RP_None)
-      flow_var_permit_pred(lv, pred, cls);
+      flow_var_permit_pred(lv, pred, cls, classes);
     else
       flow_var_type_permit(lv, type);
     repeated_reads.add(RepeatedRead{es, q, x2});
@@ -6445,6 +6580,13 @@ static bool cs_slot_sig_equal(CreationSet *a, CreationSet *b) {
 // softrender (-1 warning, -1 EntrySet); shedskin's ungated run 903 -> 44
 // errors.
 static bool split_edges_one_step = false;
+// pyc issues/226: when set, split_edges gives each of these CreationSets its
+// own part and puts every other CreationSet of the formal in one rest part.
+// The untagged backtrack sets it for a formal of several classes where the
+// demand's feeders are several CreationSets of ONE of them (a Constant read
+// over everything ast.walk yields): the demand decides WHETHER, the feeders
+// WHICH parts, and the rest stays together (hoisted, as stage 0 left it).
+static Vec<CreationSet *> *split_edges_named = nullptr;
 
 [[nodiscard]] static int split_edges(AVar *av, int fsetters, int fmark) {
   int again = 0;
@@ -6629,6 +6771,38 @@ static bool split_edges_one_step = false;
     }
   }
   if (by_class) {
+  } else if (split_edges_named) {
+    Vec<CreationSet *> rest;
+    for (CreationSet *cs : parts)
+      if (!split_edges_named->set_in(cs)) rest.add(cs);
+    if (nil_rides) rest.add(nil_cs);
+    EntrySet *rest_es = nullptr;
+    if (rest.n) {
+      Map<MPosition *, AType *> fr;
+      fr.copy(es->filters);
+      fr.put(p, make_AType(rest));
+      rest_es = find_or_make_filtered_entry_set(es, fr);
+    }
+    int own = 0;
+    for (CreationSet *cs : parts) {
+      if (!split_edges_named->set_in(cs)) {
+        cs_es_map.put(cs, rest_es);
+        continue;
+      }
+      Vec<CreationSet *> part;
+      part.add(cs);
+      if (nil_rides) part.add(nil_cs);
+      Map<MPosition *, AType *> f;
+      f.copy(es->filters);
+      f.put(p, make_AType(part));
+      cs_es_map.put(cs, find_or_make_filtered_entry_set(es, f));
+      ++own;
+    }
+    if (nil_rides && rest_es) cs_es_map.put(nil_cs, rest_es);
+    if (getenv("IFA_DBG_SPLITEDGES"))
+      fprintf(stderr, "[splitedges] p=%d es=%d fun=%s recv spans=%d -> %d named part(s) + rest of %d\n",
+              analysis_pass, es->id, (es->fun && es->fun->sym && es->fun->sym->name) ? es->fun->sym->name : "?",
+              rcs.n, own, rest.n);
   } else if (parts.n > 2 && !split_edges_one_step) {
     Vec<CreationSet *> g0, g1;
     g0.add(parts.v[0]);
@@ -7829,6 +8003,7 @@ static void clear_avar(AVar *av) {
   av->restrict = 0;
   av->restrict_pred = RP_None;
   av->restrict_pred_cls = nullptr;
+  av->restrict_pred_classes = nullptr;
   av->backward.clear();
   av->forward.clear();
   av->arg_of_send.clear();
@@ -10809,6 +10984,9 @@ static const int kStoreWalkStates = 200000;
   // primitive). quameon: es=701 compute_en_value got self = {coulomb_pot
   // #1960, #3451}, whose `charges` are an int-list and a float-list.
   Vec<AVar *> per_cs_formals;
+  // pyc issues/226: a formal of several classes named with the feeders
+  // that get their own parts (split_edges_named); absent for one class.
+  Map<AVar *, Vec<CreationSet *> *> per_cs_named;
   static int dbg_ut = getenv("IFA_DBG_UNTAGGED") ? atoi(getenv("IFA_DBG_UNTAGGED")) : 0;
   if (higher_stages_idle) {
     static std::set<std::pair<int, int>> reported_ut;  // (es id, pnode id), once per analysis
@@ -10891,6 +11069,36 @@ static const int kStoreWalkStates = 200000;
             if (feeders.set_in(c)) ++fed;
           }
           if (one_class && fed >= 2 && per_cs_formals.set_add(fv)) ++named;
+          if (one_class || per_cs_formals.set_in(fv)) continue;
+          // Several classes besides None: `{None, C#1, C#2}` is the one-class
+          // shape with a None beside it, not this one (plcfrs' `__eq__(self,
+          // other)`, whose `other` split three ways left `x == y` over the
+          // union three ChartItem.__eq__ contours to choose between).
+          {
+            Vec<Sym *> classes;
+            for (CreationSet *c : fv->out->type->sorted)
+              if (c && c->sym && c->sym != sym_nil_type && c->sym->type != sym_nil_type) classes.set_add(c->sym);
+            if (classes.set_count() < 2) continue;
+          }
+          // pyc issues/226: several classes, and two or more of the
+          // feeders are CreationSets of ONE of them: those get their own
+          // contours and the rest stay together. One call edge bringing
+          // every node class plus the Constants it reads `value` from is
+          // the shape; a by-class split cannot separate the Constants and
+          // a split of every CreationSet is no longer demand-shaped.
+          std::map<Sym *, Vec<CreationSet *>> fed_by_class;
+          for (CreationSet *c : fv->out->type->sorted)
+            if (c && c->sym && c->sym->type_kind == Type_RECORD && feeders.set_in(c)) fed_by_class[c->sym].add(c);
+          Vec<CreationSet *> *pick = nullptr;
+          for (auto &kv : fed_by_class)
+            if (kv.second.n >= 2 && (!pick || kv.second.n > pick->n)) pick = &kv.second;
+          if (!pick || pick->n == fv->out->type->sorted.n) continue;
+          if (per_cs_formals.set_add(fv)) {
+            Vec<CreationSet *> *v = new Vec<CreationSet *>;
+            for (CreationSet *c : *pick) v->set_add(c);
+            per_cs_named.put(fv, v);
+            ++named;
+          }
         }
       }
       if (dbg_ut && reported_ut.insert({es->id, pn->id}).second)
@@ -11163,7 +11371,9 @@ static const int kStoreWalkStates = 200000;
   for (AVar *fv : per_cs_formals) {
     cur_split_subkind = "UNTAGGED_DISPATCH";
     split_edges_one_step = true;
+    split_edges_named = fv ? per_cs_named.get(fv) : nullptr;
     int r = fv ? split_edges(fv, 0, 0) : 0;
+    split_edges_named = nullptr;
     split_edges_one_step = false;
     cur_split_subkind = nullptr;
     if (r) {

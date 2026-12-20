@@ -110,6 +110,7 @@ AVar::AVar(Var *v, void *acontour)
       live(0),
       live_arg(0),
       is_if_arg(0),
+      gates_narrowed_if(0),
       gates_flow(0),
       widen_constants(0),
       escape(ES_Escape),  // Phase 1: conservative top
