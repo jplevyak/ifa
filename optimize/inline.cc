@@ -141,7 +141,8 @@ static int is_period_prim(PNode *n) { return (n->prim && n->prim->index == P_pri
 static int is_closure_call(PNode *n) {
   if (n->code->kind != Code_SEND) return 0;
   Sym *t = n->rvals[0]->type;
-  if (!t || t->type_kind != Type_FUN || t->fun || !t->has.n) return 0;
+  if (!t || t->type_kind != Type_FUN || t->fun) return 0;
+  if (!t->has.n && !bound_site_marker_type(t)) return 0;  // ifa/221: a marker has no fields
   return 1;
 }
 

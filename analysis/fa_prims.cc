@@ -149,6 +149,217 @@ cchar *selector_cs_name(CreationSet *sel) {
   return nullptr;
 }
 
+// ifa/221 step 1: what `obj.sel` binds to in contour `es`. Flows the data-valued
+// part of the read into `result` (as the period prim always has) and returns
+// the method values with the receiver each binds to: `funs[i]` bound to
+// `recvs[i]`. Returns whether some receiver may lack the field (issues/219).
+static bool period_bindings(PNode *p, EntrySet *es, AVar *result, Vec<AVar *> &funs, Vec<AVar *> &recvs) {
+  AVar *obj = make_AVar(p->rvals[1], es);
+  AVar *selector = make_AVar(p->rvals[3], es);
+  Vec<AVar *> methods;
+  bool may_unset = false;  // issues/219: some receiver may lack the field
+  set_container(result, obj);
+  bool partial = p->code->partial != Partial_NEVER;
+  // issues/184: a receiver that is a CLASS VALUE (`cls` in a
+  // @classmethod, bound to the class's meta type) holds no members:
+  // a class's attributes live on its prototype (`Sym::self`), which
+  // is where `C.attr` on the class by name reads them. Read the
+  // prototype's members for each such receiver, so a `cls` bound to
+  // several classes reads each class's own. A function found there is
+  // bound to the class value only if it is a @classmethod; any other
+  // function is the plain function, as `C.f` is in CPython.
+  Vec<CreationSet *> meta_answered;
+  auto proto_css = [&](CreationSet *cs, Vec<CreationSet *> &out) {
+    if (!cs || !cs->sym || !cs->sym->is_meta_type) return false;
+    Sym *cls = cs->sym->meta_type;
+    if (!cls || !cls->self || cls->self == cls || !cls->self->var) return false;
+    AVar *pav = make_AVar(cls->self->var, es);
+    pav->arg_of_send.add(result);
+    for (CreationSet *pcs : pav->out->sorted)
+      if (pcs) out.add(pcs);
+    return true;
+  };
+  // Is there a function dispatched on selector `sel` whose receiver is
+  // the class value `ocs` (a meta-typed receiver formal)? Such
+  // functions are specializers of their selector symbol
+  // (build_type_hierarchy).
+  auto has_meta_method = [&](Sym *sel, CreationSet *ocs) {
+    if (!sel || !ocs || !ocs->sym || !ocs->sym->is_meta_type) return false;
+    for (Sym *f : sel->specializers) {
+      if (!f || !f->is_fun || f->has.n < 2 || f->has[0]->must_specialize != sel) continue;
+      Sym *r = f->has[1]->must_specialize;
+      if (r && r->is_meta_type && r->specializers.set_in(ocs->sym)) return true;
+    }
+    return false;
+  };
+  for (CreationSet *sel : selector->out->sorted) {
+    cchar *symbol = sel->sym->name;
+    if (!symbol) symbol = sel->sym->constant;
+    if (!symbol) symbol = sel->sym->imm.v_string;
+    assert(symbol);
+    for (CreationSet *ocs : obj->out->sorted) {
+      Vec<CreationSet *> protos;
+      // A method of the receiver's META type (a function whose
+      // receiver formal specializes a meta type the class value has)
+      // answers before the prototype, as a metaclass's method answers
+      // `len(C)` in Python: what the prototype holds of that name is
+      // the class's attribute for its INSTANCES. Left to the selector
+      // dispatch below.
+      if (has_meta_method(sel->sym, ocs)) continue;
+      // issues/220: an instance of a tuple subclass holds only its
+      // elements; its class's attributes stay on the prototype, as
+      // CPython's do. DATA found there answers the read (and shadows
+      // an inherited method, ifa/130 A1); a method is left to the
+      // selector dispatch below, which binds it to the instance.
+      if (ocs && ocs->sym != sym_tuple && is_tuple_instance_cs(ocs) && ocs->sym->self &&
+          ocs->sym->self != ocs->sym && ocs->sym->self->var) {
+        AVar *pav = make_AVar(ocs->sym->self->var, es);
+        pav->arg_of_send.add(result);
+        for (CreationSet *pcs : pav->out->sorted) {
+          AVar *iv = pcs ? pcs->var_map.get(symbol) : nullptr;
+          if (!iv) continue;
+          iv->arg_of_send.add(result);
+          if (iv->out->n && type_intersection(iv->out, fa->type_world.function_type) == fa->type_world.bottom_type) {
+            meta_answered.set_add(ocs);
+            flow_vars(iv, result);
+          }
+        }
+        continue;
+      }
+      if (proto_css(ocs, protos)) {
+        for (CreationSet *pcs : protos) {
+          AVar *iv = pcs->var_map.get(symbol);
+          if (!iv) continue;
+          meta_answered.set_add(ocs);
+          iv->arg_of_send.add(result);
+          AType *fnpart = type_intersection(iv->out, fa->type_world.function_type);
+          bool any_cm = false, any_plain = false;
+          for (CreationSet *fcs : fnpart->sorted) {
+            Fun *ff = fcs->sym->fun;
+            if (ff && ff->sym->is_class_method) any_cm = true;
+            else any_plain = true;
+          }
+          if (!partial || !any_cm) {
+            if (partial) flow_var_type_permit(result, iv->out);
+            flow_vars(iv, result);
+          } else {
+            flow_var_type_permit(result, type_diff(iv->out, fa->type_world.function_type));
+            if (any_plain) flow_var_type_permit(result, fnpart);
+            flow_vars(iv, result);
+            methods.add(iv);
+          }
+        }
+        continue;
+      }
+      CreationSet *cs = ocs;
+      AVar *iv = cs->var_map.get(symbol);
+      if (p->prim->raiser && !may_unset && cs_field_may_be_unset(cs, symbol)) may_unset = true;
+      if (iv) {
+        iv->arg_of_send.add(result);
+        if (partial) {
+          // Function-valued fields split two ways, following
+          // Python's actual rule -- a function found on the
+          // CLASS binds as a method, a function stored as an
+          // INSTANCE attribute does not (issue 025
+          // first-class-function-in-field):
+          //  - METHOD-like values keep the historical behavior
+          //    (filtered out of the direct flow, re-routed
+          //    through a method-binding partial application):
+          //    real methods and capturing-def carriers
+          //    (Fun->sym->self set), and class-body lambdas /
+          //    defs (Sym::in is a class, i.e. non-fun) -- pyc
+          //    stores class attributes as prototype fields, so
+          //    definition scope is the FA-visible equivalent of
+          //    "found on the class".
+          //  - BARE function values (a module- or
+          //    function-level def stored in an instance
+          //    attribute: fun set, no self, in absent or a
+          //    function) flow through UNBOUND --
+          //    `self.cf(3, 1)` calls cf(3, 1), not
+          //    cf(self, 3, 1). Previously they were bound too,
+          //    so any call through such a field dispatched with
+          //    the object inserted as the first argument and
+          //    matched nothing (timsort's self.comparefn).
+          // Mixed fields (both kinds) conservatively flow both
+          // forms; permits and bindings only ever grow, so the
+          // fixpoint stays monotone.
+          AType *fnpart = type_intersection(iv->out, fa->type_world.function_type);
+          bool all_bare = fnpart != fa->type_world.bottom_type;
+          for (CreationSet *fcs : fnpart->sorted) {
+            Fun *ff = fcs->sym->fun;
+            if (!ff) { all_bare = false; break; }
+            // issue 027 feature: @staticmethod lives in a class
+            // scope like a method but takes NO receiver -- reads
+            // through an instance must flow the raw function
+            // value unbound, overriding the class-scope test.
+            if (ff->sym->is_static_method) continue;
+            if (ff->sym->self || (ff->sym->in && !ff->sym->in->is_fun)) { all_bare = false; break; }
+          }
+          if (all_bare) {
+            flow_var_type_permit(result, iv->out);
+            flow_vars(iv, result);
+          } else {
+            flow_var_type_permit(result, type_diff(iv->out, fa->type_world.function_type));
+            flow_vars(iv, result);
+            if (fnpart != fa->type_world.bottom_type) methods.add(iv);
+          }
+        } else
+          flow_vars(iv, result);
+      }
+    }
+  }
+  for (AVar *x : methods) {
+    funs.add(x);
+    recvs.add(obj);
+  }
+  // ifa/130 A1: a receiver whose member of this name holds DATA (no
+  // function value) was answered above, by that member: its class's
+  // prototype holds the attribute as the MRO resolves it
+  // (gen_class_pyda), and data defined on a class SHADOWS any method
+  // of that name it inherits. Dispatching on the selector matched the
+  // inherited method anyway, so `class B(A): f = 5` over a method
+  // `A.f` read B().f as {method, int} and was refused. Such receivers
+  // are left out of the selector dispatch; a receiver whose member is
+  // a method keeps it (super() calls, among others, reach the base
+  // method that way).
+  {
+    Vec<CreationSet *> dispatch;
+    int data_only = 0;
+    for (CreationSet *cs : obj->out->sorted) {
+      if (!cs) continue;
+      // issues/184: answered by the class's prototype above.
+      if (meta_answered.set_in(cs)) {
+        data_only++;
+        continue;
+      }
+      bool data = false;
+      for (CreationSet *sel : selector->out->sorted) {
+        cchar *symbol = sel->sym->name;
+        if (!symbol) symbol = sel->sym->constant;
+        if (!symbol) symbol = sel->sym->imm.v_string;
+        AVar *iv = symbol ? cs->var_map.get(symbol) : nullptr;
+        if (iv && iv->out && iv->out->n &&
+            type_intersection(iv->out, fa->type_world.function_type) == fa->type_world.bottom_type)
+          data = true;
+      }
+      if (data) data_only++;
+      else dispatch.add(cs);
+    }
+    AVar *recv = obj;
+    if (data_only && dispatch.n) {
+      fill_tvals(es->fun, p, 3);
+      recv = make_AVar(p->tvals[2], es);
+      flow_var_type_permit(recv, make_AType(dispatch));
+      flow_vars(obj, recv);
+    }
+    if (!data_only || dispatch.n) {
+      funs.add(selector);
+      recvs.add(recv);
+    }
+  }
+  return may_unset;
+}
+
 void add_prim_send_constraints(PNode *p, EntrySet *es, AVar *result, int o) {
 switch (p->prim->index) {
       default:
@@ -297,219 +508,25 @@ switch (p->prim->index) {
         break;
       }
       case P_prim_period: {
-        AVar *obj = make_AVar(p->rvals[1], es);
-        AVar *selector = make_AVar(p->rvals[3], es);
-        Vec<AVar *> methods;
-        bool may_unset = false;  // issues/219: some receiver may lack the field
-        set_container(result, obj);
-        bool partial = p->code->partial != Partial_NEVER;
-        // issues/184: a receiver that is a CLASS VALUE (`cls` in a
-        // @classmethod, bound to the class's meta type) holds no members:
-        // a class's attributes live on its prototype (`Sym::self`), which
-        // is where `C.attr` on the class by name reads them. Read the
-        // prototype's members for each such receiver, so a `cls` bound to
-        // several classes reads each class's own. A function found there is
-        // bound to the class value only if it is a @classmethod; any other
-        // function is the plain function, as `C.f` is in CPython.
-        Vec<CreationSet *> meta_answered;
-        auto proto_css = [&](CreationSet *cs, Vec<CreationSet *> &out) {
-          if (!cs || !cs->sym || !cs->sym->is_meta_type) return false;
-          Sym *cls = cs->sym->meta_type;
-          if (!cls || !cls->self || cls->self == cls || !cls->self->var) return false;
-          AVar *pav = make_AVar(cls->self->var, es);
-          pav->arg_of_send.add(result);
-          for (CreationSet *pcs : pav->out->sorted)
-            if (pcs) out.add(pcs);
-          return true;
-        };
-        // Is there a function dispatched on selector `sel` whose receiver is
-        // the class value `ocs` (a meta-typed receiver formal)? Such
-        // functions are specializers of their selector symbol
-        // (build_type_hierarchy).
-        auto has_meta_method = [&](Sym *sel, CreationSet *ocs) {
-          if (!sel || !ocs || !ocs->sym || !ocs->sym->is_meta_type) return false;
-          for (Sym *f : sel->specializers) {
-            if (!f || !f->is_fun || f->has.n < 2 || f->has[0]->must_specialize != sel) continue;
-            Sym *r = f->has[1]->must_specialize;
-            if (r && r->is_meta_type && r->specializers.set_in(ocs->sym)) return true;
-          }
-          return false;
-        };
-        for (CreationSet *sel : selector->out->sorted) {
-          cchar *symbol = sel->sym->name;
-          if (!symbol) symbol = sel->sym->constant;
-          if (!symbol) symbol = sel->sym->imm.v_string;
-          assert(symbol);
-          for (CreationSet *ocs : obj->out->sorted) {
-            Vec<CreationSet *> protos;
-            // A method of the receiver's META type (a function whose
-            // receiver formal specializes a meta type the class value has)
-            // answers before the prototype, as a metaclass's method answers
-            // `len(C)` in Python: what the prototype holds of that name is
-            // the class's attribute for its INSTANCES. Left to the selector
-            // dispatch below.
-            if (has_meta_method(sel->sym, ocs)) continue;
-            // issues/220: an instance of a tuple subclass holds only its
-            // elements; its class's attributes stay on the prototype, as
-            // CPython's do. DATA found there answers the read (and shadows
-            // an inherited method, ifa/130 A1); a method is left to the
-            // selector dispatch below, which binds it to the instance.
-            if (ocs && ocs->sym != sym_tuple && is_tuple_instance_cs(ocs) && ocs->sym->self &&
-                ocs->sym->self != ocs->sym && ocs->sym->self->var) {
-              AVar *pav = make_AVar(ocs->sym->self->var, es);
-              pav->arg_of_send.add(result);
-              for (CreationSet *pcs : pav->out->sorted) {
-                AVar *iv = pcs ? pcs->var_map.get(symbol) : nullptr;
-                if (!iv) continue;
-                iv->arg_of_send.add(result);
-                if (iv->out->n && type_intersection(iv->out, fa->type_world.function_type) == fa->type_world.bottom_type) {
-                  meta_answered.set_add(ocs);
-                  flow_vars(iv, result);
-                }
-              }
-              continue;
-            }
-            if (proto_css(ocs, protos)) {
-              for (CreationSet *pcs : protos) {
-                AVar *iv = pcs->var_map.get(symbol);
-                if (!iv) continue;
-                meta_answered.set_add(ocs);
-                iv->arg_of_send.add(result);
-                AType *fnpart = type_intersection(iv->out, fa->type_world.function_type);
-                bool any_cm = false, any_plain = false;
-                for (CreationSet *fcs : fnpart->sorted) {
-                  Fun *ff = fcs->sym->fun;
-                  if (ff && ff->sym->is_class_method) any_cm = true;
-                  else any_plain = true;
-                }
-                if (!partial || !any_cm) {
-                  if (partial) flow_var_type_permit(result, iv->out);
-                  flow_vars(iv, result);
-                } else {
-                  flow_var_type_permit(result, type_diff(iv->out, fa->type_world.function_type));
-                  if (any_plain) flow_var_type_permit(result, fnpart);
-                  flow_vars(iv, result);
-                  methods.add(iv);
-                }
-              }
-              continue;
-            }
-            CreationSet *cs = ocs;
-            AVar *iv = cs->var_map.get(symbol);
-            if (p->prim->raiser && !may_unset && cs_field_may_be_unset(cs, symbol)) may_unset = true;
-            if (iv) {
-              iv->arg_of_send.add(result);
-              if (partial) {
-                // Function-valued fields split two ways, following
-                // Python's actual rule -- a function found on the
-                // CLASS binds as a method, a function stored as an
-                // INSTANCE attribute does not (issue 025
-                // first-class-function-in-field):
-                //  - METHOD-like values keep the historical behavior
-                //    (filtered out of the direct flow, re-routed
-                //    through a method-binding partial application):
-                //    real methods and capturing-def carriers
-                //    (Fun->sym->self set), and class-body lambdas /
-                //    defs (Sym::in is a class, i.e. non-fun) -- pyc
-                //    stores class attributes as prototype fields, so
-                //    definition scope is the FA-visible equivalent of
-                //    "found on the class".
-                //  - BARE function values (a module- or
-                //    function-level def stored in an instance
-                //    attribute: fun set, no self, in absent or a
-                //    function) flow through UNBOUND --
-                //    `self.cf(3, 1)` calls cf(3, 1), not
-                //    cf(self, 3, 1). Previously they were bound too,
-                //    so any call through such a field dispatched with
-                //    the object inserted as the first argument and
-                //    matched nothing (timsort's self.comparefn).
-                // Mixed fields (both kinds) conservatively flow both
-                // forms; permits and bindings only ever grow, so the
-                // fixpoint stays monotone.
-                AType *fnpart = type_intersection(iv->out, fa->type_world.function_type);
-                bool all_bare = fnpart != fa->type_world.bottom_type;
-                for (CreationSet *fcs : fnpart->sorted) {
-                  Fun *ff = fcs->sym->fun;
-                  if (!ff) { all_bare = false; break; }
-                  // issue 027 feature: @staticmethod lives in a class
-                  // scope like a method but takes NO receiver -- reads
-                  // through an instance must flow the raw function
-                  // value unbound, overriding the class-scope test.
-                  if (ff->sym->is_static_method) continue;
-                  if (ff->sym->self || (ff->sym->in && !ff->sym->in->is_fun)) { all_bare = false; break; }
-                }
-                if (all_bare) {
-                  flow_var_type_permit(result, iv->out);
-                  flow_vars(iv, result);
-                } else {
-                  flow_var_type_permit(result, type_diff(iv->out, fa->type_world.function_type));
-                  flow_vars(iv, result);
-                  if (fnpart != fa->type_world.bottom_type) methods.add(iv);
-                }
-              } else
-                flow_vars(iv, result);
-            }
-          }
-        }
-        for (AVar *x : methods) {
+        Vec<AVar *> funs, recvs;
+        bool may_unset = period_bindings(p, es, result, funs, recvs);
+        bool bound = bound_call_site(p), any_bound = false;
+        for (int i = 0; i < funs.n; i++) {
           Vec<AVar *> args;
           Vec<cchar *> names;
           names.add(0);
           names.add(0);
-          args.add(obj);
-          if (all_applications(p, es, x, args, names, 0, (Partial_kind)p->code->partial) > 0)
-            make_period_closure(result, x, args);
-        }
-        // ifa/130 A1: a receiver whose member of this name holds DATA (no
-        // function value) was answered above, by that member: its class's
-        // prototype holds the attribute as the MRO resolves it
-        // (gen_class_pyda), and data defined on a class SHADOWS any method
-        // of that name it inherits. Dispatching on the selector matched the
-        // inherited method anyway, so `class B(A): f = 5` over a method
-        // `A.f` read B().f as {method, int} and was refused. Such receivers
-        // are left out of the selector dispatch; a receiver whose member is
-        // a method keeps it (super() calls, among others, reach the base
-        // method that way).
-        {
-          Vec<CreationSet *> dispatch;
-          int data_only = 0;
-          for (CreationSet *cs : obj->out->sorted) {
-            if (!cs) continue;
-            // issues/184: answered by the class's prototype above.
-            if (meta_answered.set_in(cs)) {
-              data_only++;
-              continue;
+          args.add(recvs[i]);
+          if (all_applications(p, es, funs[i], args, names, 0, (Partial_kind)p->code->partial) > 0) {
+            if (!bound)
+              make_period_closure(result, funs[i], args);
+            else {  // ifa/221: union into the site's per-contour [fun, self], as a closure's vars would be
+              any_bound = true;
+              flow_bound_pair(result, funs[i], recvs[i]);
             }
-            bool data = false;
-            for (CreationSet *sel : selector->out->sorted) {
-              cchar *symbol = sel->sym->name;
-              if (!symbol) symbol = sel->sym->constant;
-              if (!symbol) symbol = sel->sym->imm.v_string;
-              AVar *iv = symbol ? cs->var_map.get(symbol) : nullptr;
-              if (iv && iv->out && iv->out->n &&
-                  type_intersection(iv->out, fa->type_world.function_type) == fa->type_world.bottom_type)
-                data = true;
-            }
-            if (data) data_only++;
-            else dispatch.add(cs);
-          }
-          AVar *recv = obj;
-          if (data_only && dispatch.n) {
-            fill_tvals(es->fun, p, 3);
-            recv = make_AVar(p->tvals[2], es);
-            flow_var_type_permit(recv, make_AType(dispatch));
-            flow_vars(obj, recv);
-          }
-          if (!data_only || dispatch.n) {
-            Vec<AVar *> args;
-            Vec<cchar *> names;
-            names.add(0);
-            names.add(0);
-            args.add(recv);
-            if (all_applications(p, es, selector, args, names, 0, (Partial_kind)p->code->partial) > 0)
-              make_period_closure(result, selector, args);
           }
         }
+        if (any_bound) flow_bound_marker(result);
         if (may_unset) apply_prim_raiser(p, es);  // issues/219: AttributeError
         break;
       }
@@ -915,7 +932,21 @@ switch (p->prim->index) {
       case P_prim_typeof: {
         AVar *t = make_AVar(p->rvals[2], es);
         AType *rtype = fa->type_world.bottom_type;
-        for (CreationSet *cs : t->out->sorted) rtype = type_union(rtype, make_class_value_type(cs->sym->meta_type));
+        for (CreationSet *cs : t->out->sorted) {
+          // issues/196: the type of a CLASS VALUE is the metaclass (`type`),
+          // which pyc does not represent as a class. The meta sym's own
+          // meta_type points back at the instance sym (ast.cc), so
+          // make_class_value_type fell back to the class's abstract INSTANCE:
+          // `type(type([]))` was a list with no creation point, dispatching
+          // like any list. On shedskin that fabricated list joined the element
+          // of every list it reached (353 types) where no creation-point
+          // partition could separate it. Refuse instead of inventing a value.
+          if (cs && cs->sym && cs->sym->is_meta_type) {
+            type_violation(ATypeViolation_kind::PRIMITIVE_ARGUMENT, t, make_abstract_type(cs->sym), result);
+            continue;
+          }
+          rtype = type_union(rtype, make_class_value_type(cs->sym->meta_type));
+        }
         update_gen(result, rtype);
         flow_causality(p, es, t, result);  // issues/219: a demand on the class reaches x
         break;

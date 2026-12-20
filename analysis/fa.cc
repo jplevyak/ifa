@@ -1144,6 +1144,48 @@ bool es_wants_any_constants(EntrySet *es) {
   }
   return false;
 }
+// ifa/223 (PYC_CONSTSITE): a constant demand that reached a SHARED callee
+// downward, through one caller's call result, asks for constants only on the
+// edges from that call site. `"visit_" + node.__class__.__name__` reaches
+// str.__add__, which the whole program shares; keeping constants apart on
+// every edge into it fanned it per literal pair across all 52 callers
+// (shedskin: 97 contours) when only the visitor's site needed it. The demand
+// decides WHETHER; the call site only names WHICH edges. Durable like
+// `const_positions`, and rides the same `split_origin` lineage.
+int constsite_enabled() {
+  static int e = -1;
+  if (e < 0) { cchar *v = getenv("PYC_CONSTSITE"); e = v ? atoi(v) : 0; }
+  return e;
+}
+static std::map<EntrySet *, std::map<MPosition *, std::set<PNode *>>> const_sites;
+// Does a site demand at `p` on `es` (or its lineage) cover call site `pn`?
+// With `pn` null: is there any site demand at `p` at all?
+static bool es_site_wants_constants(EntrySet *es, MPosition *p, PNode *pn) {
+  if (!es || !p || const_sites.empty()) return false;
+  int depth = 0;
+  for (EntrySet *x = es; x && depth < 10000; x = x->split_origin, depth++) {
+    auto i = const_sites.find(x);
+    if (i != const_sites.end()) {
+      auto j = i->second.find(p);
+      if (j != i->second.end() && (!pn || j->second.count(pn))) return true;
+    }
+    if (x->split_origin == x) break;
+  }
+  return false;
+}
+// Does contour `es` keep constants apart at `p` for EDGE `e`?
+static bool es_wants_constants_edge(EntrySet *es, MPosition *p, AEdge *e) {
+  if (es_wants_constants(es, p)) return true;
+  return e && e->pnode && es_site_wants_constants(es, p, e->pnode);
+}
+// Does `es` hold an edge whose constant at `p` a site demand keeps apart?
+static bool es_holds_site_demanded_edge(EntrySet *es, MPosition *p) {
+  if (!es_site_wants_constants(es, p, nullptr)) return false;
+  for (AEdge *e : es->edges)
+    if (e && e->pnode && es_site_wants_constants(es, p, e->pnode)) return true;
+  return false;
+}
+
 // The formal a value is bound to, if `av` is one of its contour's formals.
 static MPosition *formal_position(AVar *av) {
   if (!av || !av->contour_is_entry_set || av->contour == GLOBAL_CONTOUR || !av->var) return nullptr;
@@ -1156,7 +1198,9 @@ static MPosition *formal_position(AVar *av) {
 static bool es_wants_constants_at(AVar *av) {
   if (!const_demand_positions) return false;
   MPosition *p = formal_position(av);
-  return p && es_wants_constants((EntrySet *)av->contour, p);
+  if (!p) return false;
+  EntrySet *es = (EntrySet *)av->contour;
+  return es_wants_constants(es, p) || es_holds_site_demanded_edge(es, p);
 }
 
 // The type the splitter compares an edge's actual by: its ->type within the
@@ -1175,9 +1219,8 @@ static int edge_type_compatible_with_edge(AEdge *e, AEdge *ee, EntrySet *es, int
   for (MPosition *p : e->match->fun->positional_arg_positions) {
     AVar *e_arg = e->args.get(p), *ee_arg = ee->args.get(p);
     if (!e_arg || !ee_arg) continue;
-    bool kc = es_wants_constants(es, p);
-    AType *etype = edge_arg_type(e_arg, e->match->formal_filters.get(p), kc);
-    AType *eetype = edge_arg_type(ee_arg, ee->match->formal_filters.get(p), kc);
+    AType *etype = edge_arg_type(e_arg, e->match->formal_filters.get(p), es_wants_constants_edge(es, p, e));
+    AType *eetype = edge_arg_type(ee_arg, ee->match->formal_filters.get(p), es_wants_constants_edge(es, p, ee));
     if (etype->n && eetype->n && etype != eetype) return ++census.ic_arg, 0;
   }
   if (e->rets.n != ee->rets.n) return ++census.ic_retn, 0;
@@ -1217,7 +1260,7 @@ static int edge_type_compatible_with_entry_set(AEdge *e, EntrySet *es, int fmark
     for (MPosition *p : e->match->fun->positional_arg_positions) {
       AVar *es_arg = es->args.get(p), *e_arg = e->args.get(p);
       if (!e_arg) continue;
-      AType *etype = edge_arg_type(e_arg, e->match->formal_filters.get(p), es_wants_constants(es, p));
+      AType *etype = edge_arg_type(e_arg, e->match->formal_filters.get(p), es_wants_constants_edge(es, p, e));
       AType *stype = es_arg->out->type;
       if (etype->n && stype->n && etype != stype) return ++census.ic_arg, 0;
     }
@@ -1286,7 +1329,15 @@ static int edge_constant_incompatibility(AEdge *e, EntrySet *es) {
     AVar *ea = e->args.get(p);
     if (!av || !ea) continue;
     bool annotated = av->var->sym->clone_for_constants;
-    if (!annotated && !es_wants_constants(es, p)) continue;
+    if (!annotated && !es_wants_constants(es, p)) {
+      // ifa/223: a site demand separates the demanded site's edges from the
+      // rest (hard), and those edges from each other by constant.
+      if (!es_site_wants_constants(es, p, nullptr)) continue;
+      bool demanded = e->pnode && es_site_wants_constants(es, p, e->pnode);
+      for (AEdge *ee : es->edges)
+        if (ee && ee != e && (ee->pnode && es_site_wants_constants(es, p, ee->pnode)) != demanded) return 2;
+      if (!demanded) continue;
+    }
     AType css;
     av->out->set_disjunction(*ea->out, css);
     bool differs = false;
@@ -2314,9 +2365,9 @@ void prim_make_vector_constraints(PNode *p, EntrySet *es) {
   }
 }
 
-static void make_closure_var(AVar *av, EntrySet *es, CreationSet *cs, AVar *result, int add, int i) {
-  AVar *iv = unique_AVar(av->var, cs);
-  PNode *pn = result->var->def;
+// The temporary holding position i of the closure made at `pn` in `es`.
+static AVar *closure_tval(PNode *pn, EntrySet *es, int i) {
+  if (pn->tvals.n <= i) pn->tvals.fill(i + 1);
   if (!pn->tvals[i]) {
     // A temporary of es->fun, so its own Sym at es->fun's depth + 1, as
     // fill_tvals makes one. Borrowing av's Sym gave it av's nesting depth,
@@ -2334,7 +2385,13 @@ static void make_closure_var(AVar *av, EntrySet *es, CreationSet *cs, AVar *resu
     es->fun->fa_all_Vars.add(pn->tvals[i]);
     fa_internal_vars.add(pn->tvals[i]);
   }
-  AVar *cav = make_AVar(pn->tvals[i], es);
+  return make_AVar(pn->tvals[i], es);
+}
+
+static void make_closure_var(AVar *av, EntrySet *es, CreationSet *cs, AVar *result, int add, int i) {
+  AVar *iv = unique_AVar(av->var, cs);
+  PNode *pn = result->var->def;
+  AVar *cav = closure_tval(pn, es, i);
   flow_vars(av, cav);
   set_container(cav, result);
   flow_var_to_var(cav, iv);
@@ -2578,6 +2635,142 @@ int all_applications(PNode *p, EntrySet *es, AVar *a0, Vec<AVar *> &args, Vec<cc
       break;
   }
   return incomplete;
+}
+
+// ifa/221 (PYC_BOUNDSITE=1, temporary): a bound method that is only ever
+// called -- `x.f(args)`, the period's result moved straight into the callee
+// position of the next send -- gets ONE marker CreationSet per site instead of
+// a closure per (site x contour). The call resolves the (method, receiver)
+// pairs in its own contour (per-contour [fun, self] temporaries), so the receiver stays
+// paired with the arguments of the same contour, and no per-contour closure
+// type ever reaches the matcher. The marker has no vars and no defs.
+static int boundsite_on() {
+  static int on = -1;
+  if (on < 0) on = getenv("PYC_BOUNDSITE") ? atoi(getenv("PYC_BOUNDSITE")) : 0;
+  return on;
+}
+static std::map<PNode *, int> *bound_site_class = new std::map<PNode *, int>;
+static std::map<PNode *, CreationSet *> *bound_markers = new std::map<PNode *, CreationSet *>;
+static std::map<CreationSet *, PNode *> *bound_marker_site = new std::map<CreationSet *, PNode *>;
+// The receiver temporaries of bound sites: a closure's receiver field is
+// checked for BOXING like any CreationSet member, so these are too.
+static std::set<Var *> *bound_recv_vars = new std::set<Var *>;
+
+// The shape the inliner's INLINE_CLOSURE rewrite accepts (inline.cc,
+// is_simple_closure_create): the result's one use is the next node, through
+// single-use MOVEs, and that node is a non-primitive send calling it.
+bool bound_call_site(PNode *pp) {
+  if (!boundsite_on() || !pp || !pp->prim || pp->prim->index != P_prim_period || pp->lvals.n != 1 ||
+      pp->code->partial == Partial_NEVER || pp->rvals.n < 4)
+    return false;
+  auto it = bound_site_class->find(pp);
+  if (it != bound_site_class->end()) return it->second;
+  bool ok = false;
+  Var *v = pp->lvals[0];
+  PNode *s = pp->cfg_succ.n ? pp->cfg_succ[0] : nullptr;
+  if (v && v->uses.n == 1 && v->uses[0] == s) {
+    while (s && s->code->kind == Code_MOVE && s->rvals.n && s->rvals[0] == v && s->lvals.n) {
+      v = s->lvals[0];
+      PNode *next = s->cfg_succ.n ? s->cfg_succ[0] : nullptr;
+      if (v->uses.n != 1 || v->uses[0] != next) { s = nullptr; break; }
+      s = next;
+    }
+    if (s && s->code->kind == Code_SEND && !s->prim && s->rvals.n && s->rvals[0] == v) {
+      ok = true;
+      for (int i = 1; i < s->rvals.n; i++) if (s->rvals[i] == v) ok = false;
+    }
+  }
+  (*bound_site_class)[pp] = ok;
+  return ok;
+}
+
+static PNode *bound_site_of(CreationSet *cs) {
+  if (!cs || cs->sym != sym_closure || cs->defs.n || cs->vars.n) return nullptr;
+  auto it = bound_marker_site->find(cs);
+  return it == bound_marker_site->end() ? nullptr : it->second;
+}
+
+bool bound_site_marker_type(Sym *t) {
+  if (!t || t->type_kind != Type_FUN || t->fun || t->has.n) return false;
+  for (CreationSet *cs : t->creators) if (cs && bound_site_of(cs)) return true;
+  return false;
+}
+
+void flow_bound_marker(AVar *result) {
+  PNode *pp = result->var->def;
+  CreationSet *&cs = (*bound_markers)[pp];
+  if (!cs) {
+    cs = new CreationSet(sym_closure);
+    cs->creation_var = result->var;
+    sym_closure->creators.add(cs);
+    (*bound_marker_site)[cs] = pp;
+  }
+  // In the AVar's cs_map, as a creation point's CS is: clone derives
+  // PNode::creates from it, which the inliner and codegen read as "this node
+  // makes a closure".
+  if (!result->cs_map) result->cs_map = new CSMap;
+  result->cs_map->put(sym_closure, cs);
+  AType *t = make_AType(cs);
+  flow_var_type_permit(result, t);
+  update_gen(result, t);
+}
+
+static AVar *closure_tval(PNode *pn, EntrySet *es, int i);
+
+// Union one bound pair into the site's per-contour [fun, self] temporaries,
+// the AVars make_closure_var would flow into a closure's vars.
+void flow_bound_pair(AVar *result, AVar *fun, AVar *recv) {
+  EntrySet *es = (EntrySet *)result->contour;
+  PNode *pp = result->var->def;
+  AVar *f = closure_tval(pp, es, 0), *r = closure_tval(pp, es, 1);
+  // The receiver may carry the frontend's static-dispatch aspect
+  // (`Base.method(self)`, issue 027; super()): a closure keeps the
+  // receiver's own Var and so its Sym's aspect, so this temporary must too.
+  if (Sym *asp = pp->rvals[1]->sym ? pp->rvals[1]->sym->aspect : nullptr) r->var->sym->aspect = asp;
+  bound_recv_vars->insert(r->var);
+  if (!r->var->sym->ast) r->var->sym->ast = pp->code->ast;  // diagnostics name the site
+  flow_vars(fun, f);
+  set_container(f, result);
+  flow_vars(recv, r);
+  set_container(r, result);
+}
+
+// The receivers a call binds through its callee: a closure's captured values,
+// or, for a bound-site marker, the site's receiver temporary in `es`.
+void bound_receivers(AVar *callee, EntrySet *es, Vec<AVar *> &out) {
+  if (!callee || !callee->out) return;
+  for (CreationSet *c : callee->out->sorted) {
+    if (!c || c->sym != sym_closure) continue;
+    if (PNode *pp = bound_site_of(c)) {
+      if (pp->tvals.n > 1 && pp->tvals[1]) {
+        AVar *r = make_AVar(pp->tvals[1], es);
+        if (!out.in(r)) out.add(r);
+      }
+    } else
+      for (AVar *bv : c->vars) if (bv && !out.in(bv)) out.add(bv);
+  }
+}
+
+// A call through a marker: partial_application for a closure of [fun, self],
+// reading the site's temporaries in the calling contour (the period's result
+// is a local of the same function, so the call runs in the period's ES).
+static int bound_application(PNode *p, EntrySet *es, CreationSet *cs, PNode *pp, Vec<AVar *> &args,
+                             Vec<cchar *> &names, Partial_kind partial, Vec<CreationSet *> *closures) {
+  AVar *result = make_AVar(p->lvals[0], es);
+  AVar *fun = closure_tval(pp, es, 0), *recv = closure_tval(pp, es, 1);
+  recv->arg_of_send.add(result);
+  Vec<AVar *> a;
+  a.copy(args);
+  a.add(recv);
+  Vec<cchar *> n;
+  n.fill(args.n + 2);
+  if (pp->rvals.n == 2)
+    for (int i = 0; i < pp->code->names.n; i++) n[i] = pp->code->names.v[i];
+  for (int i = 1; i < names.n; i++) n[2 + i - 1] = names.v[i];
+  assert(!names.n || !names[0]);
+  int r = all_applications(p, es, fun, a, n, 1, partial, pp, closures);
+  if (!r) cs->closure_used = 1;
+  return r;
 }
 
 static int partial_application(PNode *p, EntrySet *es, CreationSet *cs, Vec<AVar *> &args, Vec<cchar *> &names,
@@ -2952,6 +3145,7 @@ static int function_dispatch_(PNode *p, EntrySet *es, AVar *a0, CreationSet *s, 
 
 static int application(PNode *p, EntrySet *es, AVar *a0, CreationSet *cs, Vec<AVar *> &args, Vec<cchar *> &names,
                        int is_closure, Partial_kind partial, PNode *visibility_point, Vec<CreationSet *> *closures) {
+  if (PNode *pp = bound_site_of(cs)) return bound_application(p, es, cs, pp, args, names, partial, closures);
   if (sym_closure->implementors.set_in(cs->sym) && cs->defs.n)
     return partial_application(p, es, cs, args, names, partial, visibility_point, closures);
   return function_dispatch(p, es, a0, cs, args, names, is_closure, partial, visibility_point);
@@ -4979,7 +5173,7 @@ static void collect_results() {
 
 static bool empty_type_minus_partial_applications(AType *a) {
   for (CreationSet *aa : *a) if (aa) {
-    if (aa->sym == sym_closure && aa->defs.n) continue;
+    if (aa->sym == sym_closure && (aa->defs.n || bound_site_of(aa))) continue;
     if (aa->sym->is_unique_type) continue;
     return false;
   }
@@ -4989,7 +5183,7 @@ static bool empty_type_minus_partial_applications(AType *a) {
 static AType *type_minus_partial_applications(AType *a) {
   AType *r = new AType();
   for (CreationSet *aa : *a) if (aa) {
-    if (aa->sym == sym_closure && aa->defs.n) continue;
+    if (aa->sym == sym_closure && (aa->defs.n || bound_site_of(aa))) continue;
     r->set_add(aa);
   }
   r = type_cannonicalize(r);
@@ -5265,7 +5459,8 @@ static void collect_var_type_violations() {
             fprintf(stderr, "[gcell] %s readers=%d mixed=%d\n", av->var->sym->name, readers, mixed_basics(av) ? 1 : 0);
           if (!readers) continue;
         }
-        if (!is_only_used_by_phy_or_phi(av->var) && (mixed_basics(av) || scalar_with_pointer(av->out)))
+        if ((!is_only_used_by_phy_or_phi(av->var) || bound_recv_vars->count(av->var)) &&
+            (mixed_basics(av) || scalar_with_pointer(av->out)))
           type_violation(ATypeViolation_kind::BOXING, av, av->out, nullptr, nullptr);
       }
     }
@@ -5981,10 +6176,11 @@ static bool receiver_reads_correlated_field(AVar *av) {
         Vec<AVar *> objs;
         if (pn->rvals.n >= 2) objs.add(make_AVar(pn->rvals[1], es));
         AVar *callee = pn->rvals.n ? make_AVar(pn->rvals[0], es) : nullptr;
-        if (callee && callee->out)
-          for (CreationSet *c : callee->out->sorted)
-            if (c && c->sym == sym_closure)
-              for (AVar *bv : c->vars) if (bv) objs.set_add(bv);
+        {
+          Vec<AVar *> bound;  // ifa/221: a bound-site marker's receivers too
+          bound_receivers(callee, es, bound);
+          for (AVar *bv : bound) objs.set_add(bv);
+        }
         for (AVar *o : objs)
           if (o && o->out && union_shares_user_ancestor(o->out)) exempt(o);
       }
@@ -6238,6 +6434,18 @@ static bool cs_slot_sig_equal(CreationSet *a, CreationSet *b) {
 
 
 
+// issues/196: the untagged backtrack's per-receiver split (closed/224) gives
+// every receiver CreationSet its own part in one step, not ifa/146's
+// first-vs-rest; set only around that call. The demand names each part: each
+// receiver CreationSet carries a value type the dispatch cannot take with the
+// others. First-vs-rest left a "rest" contour still shared by several of them,
+// and a copy made there (the synthesized `__deepcopy__`) carried their union
+// into the next split, which made a fresh copy again: an oscillation on the
+// ast deepcopy repros. Measured: corpus `check` A/B identical apart from
+// softrender (-1 warning, -1 EntrySet); shedskin's ungated run 903 -> 44
+// errors.
+static bool split_edges_one_step = false;
+
 [[nodiscard]] static int split_edges(AVar *av, int fsetters, int fmark) {
   int again = 0;
   const int aes_before = fa->all_entry_sets.n;
@@ -6421,7 +6629,7 @@ static bool cs_slot_sig_equal(CreationSet *a, CreationSet *b) {
     }
   }
   if (by_class) {
-  } else if (parts.n > 2) {
+  } else if (parts.n > 2 && !split_edges_one_step) {
     Vec<CreationSet *> g0, g1;
     g0.add(parts.v[0]);
     for (int i = 1; i < parts.n; i++) g1.add(parts.v[i]);
@@ -9495,6 +9703,7 @@ static CreationSet *cs_peel_group(CreationSet *cs, Vec<AVar *> &group, cchar *ro
     Vec<AEdge *> reps;
     Vec<Vec<AEdge *> *> groups;
     Vec<int> sigs;  // bitmask over assign sets, parallel to reps
+    Vec<AEdge *> unnamed;
     for (AEdge *e : all_edges) {
       int sig = 0;
       for (int i = 0; i < g->keys.n && i < 31; i++)
@@ -9504,11 +9713,20 @@ static CreationSet *cs_peel_group(CreationSet *cs, Vec<AVar *> &group, cchar *ro
         fprintf(stderr, "[cscallsite]   edge e%d from es%d(%s) sig=%x\n", e->id, e->from ? e->from->id : -1,
                 e->from && e->from->fun && e->from->fun->sym && e->from->fun->sym->name ? e->from->fun->sym->name : "?",
                 sig);
+      // An edge whose container reaches NO assign set (sig 0) contributes
+      // nothing to the demand, so the demand names no part for it: it stays
+      // in the original contour. Peeling it off as a part of its own was a
+      // split no demand asked for, and stage 0 regrouped it by type on the
+      // next pass -- a two-pass cycle that never ended (issues/196, the ast
+      // deepcopy repro d.py: edge 8206 of `__deepcopy__`, passes 11-103 with
+      // zero violations).
+      if (!sig) { unnamed.add(e); continue; }
       int gi = -1;
       for (int k = 0; k < sigs.n; k++) if (sigs.v[k] == sig) { gi = k; break; }
       if (gi < 0) { sigs.add(sig); reps.add(e); groups.add(new Vec<AEdge *>); gi = sigs.n - 1; }
       groups.v[gi]->add(e);
     }
+    if (groups.n) for (AEdge *e : unnamed) groups.v[0]->add(e);
     if (groups.n < 2) {
       if (dbg)
         fprintf(stderr, "[cscallsite] p=%d es=%d fun=%s DECLINED demand: all %d edge(s) one signature\n",
@@ -9871,8 +10089,18 @@ static void cs_numeric_mix_content(CreationSet *cs, Vec<AVar *> &out) {
   }
 }
 
+// issues/196 WORKAROUND (PYC_CSOWNER_DEFS1_UNGATED=1, off by default): runs
+// the one-creation-point owner branch (allow_defs1) whether or not a higher
+// stage acted this pass. It breaks tests/collections_more.py; its removal is
+// recorded in issues/196.
+static int ungated_mode() {
+  static int e = -1;
+  if (e < 0) { cchar *v = getenv("PYC_CSOWNER_DEFS1_UNGATED"); e = v ? atoi(v) : 0; }
+  return e;
+}
 static int split_owner_of_demanded(CreationSet *I, bool dbg, bool allow_defs1 = false) {
   if (!I || !I->sym) return 0;
+  if (ungated_mode()) allow_defs1 = true;
   Vec<AVar *> all_c, content;
   cs_content_avars_both(I, all_c);
   for (AVar *c : all_c) {
@@ -10103,6 +10331,115 @@ static int split_owner_of_demanded(CreationSet *I, bool dbg, bool allow_defs1 = 
   if (dbg && cands.empty())
     fprintf(stderr, "[csowner] p=%d cs=%d sym=%s keys=%d NO OWNER reached\n", analysis_pass, I->id,
             I->sym->name ? I->sym->name : "?", keys.n);
+  return 0;
+}
+
+// ifa/222: a union kept alive by a shared contour that returns its receiver.
+// `dict.__setitem__` does `self._vals = self._vals.append(value)` and
+// `list.append` returns its receiver. Once two dicts' `__setitem__` calls
+// are bound to one `append` contour E, E's receiver formal holds both
+// lists, E returns both, each dict writes both back into its own `_vals`,
+// and at the fixed point every in-edge of E carries the same receiver
+// union. No type distinguishes the edges, so TYPE_CONFL never splits E, and
+// the list (one creation point) has nothing for route 4 to partition.
+//
+// The distinction is in the types WITHOUT the cycle: which CreationSets of
+// the demanded list's class reach each edge's argument along value flow that
+// does not pass through E itself. That is the least fixed point with E's
+// self-support removed -- what the types ARE, not where a value came from --
+// and it is asked only on a demand: `I` (one creation point, irrepresentable
+// content) sits in a formal of E together with another CreationSet of its
+// class. The demand decides WHETHER; the per-edge key decides WHICH.
+static int self_supported_split_enabled() {
+  static int e = -1;
+  if (e < 0) { cchar *v = getenv("PYC_SELFSUPPORT"); e = v ? atoi(v) : 1; }
+  return e;
+}
+// The CreationSets of `sym` whose creation points reach `from` backward
+// without entering contour `E`.
+static void reach_defs_avoiding(AVar *from, Sym *sym, EntrySet *E, std::set<CreationSet *> &out) {
+  std::vector<AVar *> work;
+  std::set<AVar *> seen;
+  work.push_back(from);
+  seen.insert(from);
+  for (size_t h = 0; h < work.size() && h < 200000; h++) {
+    AVar *a = work[h];
+    if (a->cs_map) {
+      CreationSet *c = a->cs_map->get(sym);
+      if (c && c->defs.set_in(a)) out.insert(c);
+    }
+    for (AVar *b : a->backward) {
+      if (!b || !b->out || !b->out->type) continue;
+      if (b->contour_is_entry_set && b->contour == (void *)E) continue;
+      bool holds = false;
+      for (CreationSet *c : b->out->type->sorted)
+        if (c && c->sym == sym) { holds = true; break; }
+      if (holds && seen.insert(b).second) work.push_back(b);
+    }
+  }
+}
+[[nodiscard]] static int split_self_supported_receiver(CreationSet *I, bool dbg) {
+  if (!I || !I->sym || !self_supported_split_enabled()) return 0;
+  // The edges move only when the next pass re-analyzes, so within a pass E
+  // still shows every in-edge; split each contour at most once per pass.
+  static std::set<EntrySet *> done;
+  static int done_pass = -1;
+  if (done_pass != analysis_pass) { done.clear(); done_pass = analysis_pass; }
+  for (EntrySet *E : fa->ess) {
+    if (!E || !E->fun || E->split || done.count(E)) continue;
+    Vec<AEdge *> edges;
+    for (AEdge *ee : E->edges) if (ee && ee->args.n) edges.add(ee);
+    if (edges.n < 2) continue;
+    for (MPosition *mp : E->fun->positional_arg_positions) {
+      AVar *f = E->args.get(mp);
+      if (!f || !f->out || !f->out->type || !f->out->type->set_in(I)) continue;
+      int same = 0;
+      for (CreationSet *c : f->out->type->sorted)
+        if (c && c->sym == I->sym) same++;
+      if (same < 2) continue;
+      qsort_by_id(edges);
+      std::vector<std::set<CreationSet *>> keys;
+      Vec<Vec<AEdge *> *> groups;
+      for (AEdge *e : edges) {
+        std::set<CreationSet *> k;
+        AVar *a = e->args.get(mp);
+        if (a) reach_defs_avoiding(a, I->sym, E, k);
+        int gi = -1;
+        for (int i = 0; i < (int)keys.size(); i++) if (keys[(size_t)i] == k) { gi = i; break; }
+        if (gi < 0) { keys.push_back(k); groups.add(new Vec<AEdge *>); gi = groups.n - 1; }
+        groups.v[gi]->add(e);
+        static int verbose = getenv("IFA_DBG_SELFSUPPORT") ? atoi(getenv("IFA_DBG_SELFSUPPORT")) : 0;
+        if (dbg && verbose >= 2) {
+          fprintf(stderr, "[selfsupport] p=%d cs=%d es=%d fun=%s edge from es%d key:", analysis_pass, I->id, E->id,
+                  E->fun->sym && E->fun->sym->name ? E->fun->sym->name : "?", e->from ? e->from->id : -1);
+          for (CreationSet *c : k) fprintf(stderr, " %d", c->id);
+          fprintf(stderr, "\n");
+        }
+      }
+      if (groups.n < 2) continue;
+      ESSplitDecision *dec = new ESSplitDecision;
+      dec->av = f;
+      dec->es = E;
+      dec->avpos = nullptr;
+      dec->fsetters = SPLIT_TYPE;
+      dec->fmark = SPLIT_VALUE;
+      dec->type_only = false;
+      dec->all_edges.copy(edges);
+      for (int i = 1; i < groups.n; i++) dec->groups.add(groups.v[i]);
+      if (dbg)
+        fprintf(stderr, "[selfsupport] p=%d cs=%d es=%d SPLIT edges=%d -> %d group(s)\n", analysis_pass, I->id, E->id,
+                edges.n, groups.n);
+      log(LOG_SPLITTING, "SPLIT ES SELF-SUPPORTED es %d edges %d groups %d (for demanded cs %d)\n", E->id, edges.n,
+          groups.n, I->id);
+      cur_split_subkind = "ES_SELF_SUPPORTED";
+      cur_split_demand_cs = I;
+      int r = apply_entry_set_split(dec);
+      cur_split_subkind = nullptr;
+      cur_split_demand_cs = nullptr;
+      done.insert(E);
+      if (r) return 1;
+    }
+  }
   return 0;
 }
 
@@ -10498,7 +10835,14 @@ static const int kStoreWalkStates = 200000;
         for (AVar *mv : ocs->vars) if (n_amb(mv) >= 2) { hit = true; break; }
         if (!hit && ocs->added_element_var && ocs->sym->element && ocs->sym->element->var)
           hit = n_amb(unique_AVar(ocs->sym->element->var, ocs)) >= 2;
-        if (hit && dispatch_named.set_add(ocs)) ++named;
+        // A CreationSet with one creation point cannot be partitioned, so
+        // naming it settles nothing: its site has to occur once per
+        // receiver, which is the formal walk below. (A synthesized
+        // `__deepcopy__`'s copy, made once in a contour every Constant
+        // reaches, was named here every pass and never split.)
+        int ndefs = 0;
+        for (AVar *d : ocs->defs) if (d) ++ndefs;
+        if (hit && ndefs >= 2 && dispatch_named.set_add(ocs)) ++named;
       }
       // Otherwise they meet in a function contour, read from the
       // members of several receiver CreationSets of one class: the
@@ -10600,10 +10944,11 @@ static const int kStoreWalkStates = 200000;
         if (pn->rvals.n >= 2) brecvs.add(make_AVar(pn->rvals[1], es));
         {
           AVar *callee = make_AVar(pn->rvals[0], es);
-          if (callee->out)
-            for (CreationSet *c : callee->out->sorted)
-              if (c && c->sym == sym_closure)
-                for (AVar *bv : c->vars) if (bv) brecvs.set_add(bv);
+          {
+            Vec<AVar *> bound;  // ifa/221: a bound-site marker's receivers too
+            bound_receivers(callee, es, bound);
+            for (AVar *bv : bound) brecvs.set_add(bv);
+          }
         }
         Vec<CreationSet *> recv_css;
         for (AVar *r : brecvs)
@@ -10672,10 +11017,11 @@ static const int kStoreWalkStates = 200000;
         Vec<AVar *> recvs;
         recvs.add(make_AVar(pn->rvals[1], es));
         AVar *callee = make_AVar(pn->rvals[0], es);
-        if (callee->out)
-          for (CreationSet *c : callee->out->sorted)
-            if (c && c->sym == sym_closure)
-              for (AVar *bv : c->vars) if (bv) recvs.add(bv);
+        {
+          Vec<AVar *> bound;  // ifa/221: a bound-site marker's receivers too
+          bound_receivers(callee, es, bound);
+          for (AVar *bv : bound) recvs.add(bv);
+        }
         int named = 0;
         Sym *amb_sym = nullptr;
         int amb_n = 0;
@@ -10816,7 +11162,9 @@ static const int kStoreWalkStates = 200000;
   }
   for (AVar *fv : per_cs_formals) {
     cur_split_subkind = "UNTAGGED_DISPATCH";
+    split_edges_one_step = true;
     int r = fv ? split_edges(fv, 0, 0) : 0;
+    split_edges_one_step = false;
     cur_split_subkind = nullptr;
     if (r) {
       if (dbg_ut)
@@ -11157,6 +11505,14 @@ static const int kStoreWalkStates = 200000;
     if (defs.n < 2) {
       if (csowner_enabled() && (demanded.set_in(cs) || cs_elem_irrepresentable(cs)) &&
           split_owner_of_demanded(cs, dbg || getenv("IFA_DBG_CSOWNER"), higher_stages_idle)) {
+        analyze_again = 1;
+        continue;
+      }
+      // ifa/222: the demand is an irrepresentable element sustained by the
+      // receiver cycle, not any demand on the CS (that version added ~1,000
+      // CreationSets a pass on shedskin and never converged, issues/196).
+      if (cs_elem_irrepresentable(cs) &&
+          split_self_supported_receiver(cs, dbg || getenv("IFA_DBG_SELFSUPPORT"))) {
         analyze_again = 1;
         continue;
       }
@@ -11768,10 +12124,11 @@ static void sos_build_demand() {
       Vec<AVar *> recvs;
       if (pn->rvals.n > 1) recvs.add(make_AVar(pn->rvals[1], es));
       AVar *callee = make_AVar(pn->rvals[0], es);
-      if (callee->out)
-        for (CreationSet *c : callee->out->sorted)
-          if (c && c->sym == sym_closure)
-            for (AVar *bv : c->vars) if (bv) recvs.add(bv);
+      {
+        Vec<AVar *> bound;  // ifa/221: a bound-site marker's receivers too
+        bound_receivers(callee, es, bound);
+        for (AVar *bv : bound) recvs.add(bv);
+      }
       if (callee->out) {
         Vec<CreationSet *> fs;
         for (CreationSet *c : callee->out->sorted) if (c && c->sym) fs.set_add(c);
@@ -12529,10 +12886,11 @@ static void collect_violation_imprecisions(Vec<ATypeViolation *> &violations, Ve
             Vec<AVar *> objs;
             if (call->rvals.n >= 2) objs.add(make_AVar(call->rvals[1], aes));
             AVar *callee = call->rvals.n ? make_AVar(call->rvals[0], aes) : nullptr;
-            if (callee && callee->out)
-              for (CreationSet *c : callee->out->sorted)
-                if (c && c->sym == sym_closure)
-                  for (AVar *bv : c->vars) if (bv) objs.set_add(bv);
+            {
+              Vec<AVar *> bound;  // ifa/221: a bound-site marker's receivers too
+              bound_receivers(callee, aes, bound);
+              for (AVar *bv : bound) objs.set_add(bv);
+            }
             bool acted = false;
             for (AVar *o : objs)
               if (o && o->out && backtrack_class_union(o, imprecisions, v->av->id)) acted = true;
@@ -13050,19 +13408,50 @@ static void controlling_ifs(PNode *site, Vec<PNode *> &out) {
   if (dbg) fprintf(stderr, "[constdemand] p=%d ENTER violations=%d in-contour=%d\n", analysis_pass,
                    fa->type_violations.set_count(), viols.n);
   int added = 0;
-  auto nominate = [&](EntrySet *X, MPosition *p, ATypeViolation *why) {
+  auto nominate = [&](EntrySet *X, MPosition *p, ATypeViolation *why, EntrySet *back_to) {
     if (es_wants_constants(X, p)) return;
     Vec<CreationSet *> keys;
     bool nonconst = false;
+    // ifa/223: entered DOWNWARD from `back_to`, only its call sites' edges
+    // are demanded: they must carry a constant, and the formal must disagree.
+    std::set<PNode *> sites;
+    bool site_const = false;
     for (AEdge *e : X->edges) if (e && e->args.n) {
       AVar *ac = e->args.get(p);
       if (!ac || !ac->out || !ac->out->sorted.n) continue;
-      if (ac->out->sorted.n == 1 && is_constant_cs(ac->out->sorted[0]))
+      bool c1 = ac->out->sorted.n == 1 && is_constant_cs(ac->out->sorted[0]);
+      if (c1)
         keys.set_add(ac->out->sorted[0]);
       else
         nonconst = true;
+      if (back_to && e->from == back_to && e->pnode) {
+        sites.insert(e->pnode);
+        if (c1) site_const = true;
+      }
     }
     int nkeys = keys.set_count();
+    if (back_to && constsite_enabled()) {
+      // The demanded edges need not carry a constant themselves: a shared
+      // contour's merged result can feed back into them (itertools.islice's
+      // `nexti >= stop`), and separating them from the other callers is what
+      // lets their own constants appear on the next pass.
+      (void)site_const;
+      if (!nkeys || nkeys + (nonconst ? 1 : 0) < 2) return;
+      bool fresh = false;
+      for (PNode *pn : sites)
+        if (!es_site_wants_constants(X, p, pn)) { const_sites[X][p].insert(pn); fresh = true; }
+      if (!fresh) return;
+      ++const_demand_positions;
+      ++added;
+      if (dbg) {
+        AVar *fav = X->args.get(p);
+        fprintf(stderr, "[constdemand] p=%d es=%d fun=%s formal=%s SITES=%d (from es=%d) constants=%d%s <- viol av=%d kind=%d\n",
+                analysis_pass, X->id, X->fun->sym && X->fun->sym->name ? X->fun->sym->name : "?",
+                fav && fav->var && fav->var->sym && fav->var->sym->name ? fav->var->sym->name : "?", (int)sites.size(),
+                back_to->id, nkeys, nonconst ? "+nonconst" : "", why->av->id, (int)why->kind);
+      }
+      return;
+    }
     if (dbg && getenv("IFA_DBG_CONSTDEMAND")[0] == '2') {
       AVar *fav = X->args.get(p);
       fprintf(stderr, "  [constdemand-check] es=%d fun=%s formal=%s edges=%d constants=%d nonconst=%d\n", X->id,
@@ -13089,6 +13478,23 @@ static void controlling_ifs(PNode *site, Vec<PNode *> &out) {
   };
   for (ATypeViolation *v : viols) {
     EntrySet *E = (EntrySet *)v->av->contour;
+    if (dbg && getenv("IFA_DBG_CONSTDEMAND")[0] == '2') {
+      PNode *d = v->av->var ? v->av->var->def : nullptr;
+      Code *c = d ? d->code : nullptr;
+      PNode *sd = v->send && v->send->var ? v->send->var->def : nullptr;
+      Code *sc = sd ? sd->code : nullptr;
+      fprintf(stderr, "  [constdemand-viol] av=%d kind=%d var=%s in es%d(%s) at %s:%d send=%s:%d type={", v->av->id,
+              (int)v->kind, v->av->var && v->av->var->sym && v->av->var->sym->name ? v->av->var->sym->name : "?", E->id,
+              E->fun && E->fun->sym && E->fun->sym->name ? E->fun->sym->name : "?",
+              c && c->filename() ? c->filename() : "?", c ? c->line() : 0, sc && sc->filename() ? sc->filename() : "-",
+              sc ? sc->line() : 0);
+      AType *t = v->type ? v->type : v->av->out;
+      int k = 0;
+      if (t)
+        for (CreationSet *cs : t->sorted)
+          if (cs && k++ < 12) fprintf(stderr, "%s%s#%d", k > 1 ? "," : "", cs->sym && cs->sym->name ? cs->sym->name : "?", cs->id);
+      fprintf(stderr, "%s}\n", t && t->sorted.n > 12 ? ",..." : "");
+    }
     // An int/float mix has its own demand (ifa/156's numeric split) and,
     // under --permissive, is answered by coercion and stays recorded, so
     // following it through content to its writers re-splits on constants
@@ -13126,7 +13532,25 @@ static void controlling_ifs(PNode *site, Vec<PNode *> &out) {
     free_es.set_add(E);
     push(v->av);
     if (v->send && v->send->contour == E) push(v->send);
-    {
+    // ifa/223: a demand on a VALUE (`getattr`'s name must be one constant,
+    // P_prim_to_symbol) is answered by the value's own flow. Whether the
+    // statement runs is not in question, so no branch condition is seeded,
+    // here or at the call sites the walk climbs through. Seeding them sent
+    // shedskin's visitor demand into int arithmetic in visit's callers.
+    // The untyped RESULT of that to_symbol (a NOTYPE violation on it) is
+    // the same demand seen one step later, and is treated as it.
+    auto def_is_to_symbol = [](AVar *a) {
+      return a && a->var && a->var->def && a->var->def->prim && a->var->def->prim->index == P_prim_to_symbol;
+    };
+    const bool value_demand =
+        constsite_enabled() &&
+        ((v->kind == ATypeViolation_kind::PRIMITIVE_ARGUMENT && def_is_to_symbol(v->send)) ||
+         (v->kind == ATypeViolation_kind::NOTYPE && def_is_to_symbol(v->av)));
+    if (dbg)
+      fprintf(stderr, "[constdemand] p=%d viol av=%d kind=%d value_demand=%d send=%d prim=%s\n", analysis_pass, v->av->id,
+              (int)v->kind, (int)value_demand, v->send ? v->send->id : -1,
+              v->send && v->send->var && v->send->var->def && v->send->var->def->prim ? v->send->var->def->prim->name : "-");
+    if (!value_demand) {
       PNode *site = (v->send && v->send->var) ? v->send->var->def : (v->av->var ? v->av->var->def : nullptr);
       // The site must be a statement of E's own function: a violation's
       // Var can be defined in another (a closure's captured variable), and
@@ -13144,7 +13568,6 @@ static void controlling_ifs(PNode *site, Vec<PNode *> &out) {
       AVar *a = work.v[i];
       EntrySet *X = (EntrySet *)a->contour;
       if (MPosition *p = formal_position(a)) {
-        nominate(X, p, v);
         // Up into the callers: a constant is often merged one level above
         // where it is consumed -- pylife's `LifeNode(self, 0, None)` and
         // `LifeNode(self, 1, None)` meet at the `__new__` wrapper's formal,
@@ -13152,6 +13575,11 @@ static void controlling_ifs(PNode *site, Vec<PNode *> &out) {
         // formal's backward links ARE its callers' actuals.
         bool free = free_es.set_in(X);
         EntrySet *back_to = free ? nullptr : entered_from.get(X);
+        // ifa/223: only a VALUE demand restricts to the demanded call site.
+        // A control demand (a branch must fold) is answered through the
+        // shared contour's other callers too: restricting it lost
+        // tests/itertools_more's `nexti >= stop`.
+        nominate(X, p, v, value_demand ? back_to : nullptr);
         // The formal's backward links are usually the per-edge filtered
         // copies of the argument, still in X, and a method call's receiver
         // arrives through the bound-method closure the frontend builds for
@@ -13178,7 +13606,7 @@ static void controlling_ifs(PNode *site, Vec<PNode *> &out) {
         // violation. Seed them by the same rule. Without this the demand
         // reached them only through cascade violations at the call site
         // (an untyped `self[i] < l[i]`), so it depended on the cascade.
-        for (AEdge *e : X->edges) if (e && e->from && e->pnode && e->from != X) {
+        for (AEdge *e : X->edges) if (!value_demand && e && e->from && e->pnode && e->from != X) {
           EntrySet *Y = e->from;
           if (!free && Y != back_to) continue;
           if (!seeded_sites.set_add(e->pnode)) continue;
@@ -13892,6 +14320,9 @@ static bool formal_types_moved(int aa) {
     fa->stage_time[(int)FAPassStage::CONST_DEMAND] += stage_timer.lap();
     if (cd) {
       record_fa_event(FAPassStage::CONST_DEMAND, cd, ess0, css0, viol0);
+      if (getenv("PYC_DBG_STAGEDELTA"))
+        fprintf(stderr, "STAGEDELTA p=%d CONST_DEMAND returned=%d d_ess=%d d_css=%d viol=%d\n", analysis_pass, cd,
+                fa->ess.n - ess0, fa->css.n - css0, fa->type_violations.set_count());
       ++fa->stage_progress_count[(int)FAPassStage::CONST_DEMAND];
     }
     analyze_again = cd || analyze_again;
@@ -15502,6 +15933,56 @@ static bool settle_gated_contours() {
   return changed;
 }
 
+// issues/196 probe (PYC_DBG_CSWIDTH=ID[,ID...]): at the end of every flow,
+// each named CreationSet's element width (CreationSets in its element
+// type), its creation-point count, and how many of those creation points
+// are in each function, top five.
+static void report_cs_width() {
+  cchar *e = getenv("PYC_DBG_CSWIDTH");
+  if (!e) return;
+  for (cchar *p = e; p && *p; p = strchr(p, ',') ? strchr(p, ',') + 1 : nullptr) {
+    int id = atoi(p);
+    for (CreationSet *cs : fa->css) {
+      if (!cs || cs->id != id) continue;
+      AVar *el = cs->added_element_var ? get_element_avar(cs) : nullptr;
+      int w = el && el->out ? el->out->sorted.n : -1;
+      std::map<std::string, int> per;
+      for (AVar *d : cs->defs) {
+        if (!d || !d->contour_is_entry_set || !d->contour) continue;
+        EntrySet *es = (EntrySet *)d->contour;
+        Sym *fs = es->fun ? es->fun->sym : nullptr;
+        std::string k = fs && fs->name ? fs->name : "?";
+        if (fs && fs->ast) k += std::string("@") + fs->ast->pathname() + ":" + std::to_string(fs->ast->line());
+        per[k]++;
+      }
+      std::vector<std::pair<int, std::string>> v;
+      for (auto &kv : per) v.push_back({kv.second, kv.first});
+      std::sort(v.rbegin(), v.rend());
+      fprintf(stderr, "CSWIDTH p=%d cs=%d elem=%d defs=%d funs=%d top:", analysis_pass, id, w, cs->defs.n, (int)v.size());
+      for (int i = 0; i < (int)v.size() && i < 5; i++) fprintf(stderr, " %d:%s", v[i].first, v[i].second.c_str());
+      fprintf(stderr, "\n");
+    }
+  }
+}
+
+// issues/196 probe, with PYC_DBG_CSWIDTH: how many CreationSets have an
+// irrepresentable element (cs_elem_irrepresentable), their creation
+// points in total, and the widest element among them.
+static void report_cs_irrep_total() {
+  if (!getenv("PYC_DBG_CSWIDTH")) return;
+  int n = 0, defs = 0, widest = 0, widest_id = -1;
+  for (CreationSet *cs : fa->css) {
+    if (!cs || !cs->sym || !cs_elem_irrepresentable(cs)) continue;
+    n++;
+    defs += cs->defs.n;
+    AVar *el = cs->added_element_var ? get_element_avar(cs) : nullptr;
+    int w = el && el->out ? el->out->sorted.n : 0;
+    if (w > widest) { widest = w; widest_id = cs->id; }
+  }
+  fprintf(stderr, "CSIRREP p=%d css=%d defs=%d widest=%d(cs%d) total_css=%d\n", analysis_pass, n, defs, widest,
+          widest_id, fa->css.n);
+}
+
 // ifa/111 probe (PYC_DBG_PASSCONT): per pass, the contours reached and
 // allocated, and how many reached EntrySets DUPLICATE another of the same
 // function by converged formal types (canonical ATypes are hash-consed, so
@@ -15509,6 +15990,8 @@ static bool settle_gated_contours() {
 // types-only derivation (shedskin's CPA) would fold into its sibling:
 // its existence is carried by the split decision, not by the types.
 static void report_pass_contours() {
+  report_cs_width();
+  report_cs_irrep_total();
   static int on = -1;
   if (on < 0) on = getenv("PYC_DBG_PASSCONT") ? 1 : 0;
   if (!on) return;

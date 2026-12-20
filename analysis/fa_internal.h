@@ -81,6 +81,11 @@ Var **destruct(Var **lvals, int nlvals, AVar *r, Sym *t, AVar *result, int &tvar
 bool get_obj_index(AVar *index, int *i, int n);
 void make_closure(AVar *result);
 void make_period_closure(AVar *result, AVar *a, Vec<AVar *> &args);
+// ifa/221 (PYC_BOUNDSITE, temporary flag): a bound method that is only called.
+bool bound_call_site(PNode *pp);
+void flow_bound_marker(AVar *result);
+void flow_bound_pair(AVar *result, AVar *fun, AVar *recv);
+void bound_receivers(AVar *callee, EntrySet *es, Vec<AVar *> &out);
 void prim_make_vector_constraints(PNode *p, EntrySet *es);
 void vector_elems(int rank, PNode *p, AVar *ae, AVar *elem, AVar *container, int n = 0);
 void structural_assignment(CreationSet *new_cs, CreationSet *cs, PNode *p, EntrySet *es, bool merge = false, bool mix = false, Sym *elide_source = nullptr);
