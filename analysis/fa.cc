@@ -53,6 +53,25 @@ static cchar *cur_split_note = nullptr;
 bool fgraph_pass_contours = false;
 int write_code_exit = 0;
 int analysis_pass = 0;
+// IFA_DBG_LOGFROM=N: hold the -l log tags off until analysis pass N, so the
+// splitting log of a long analysis covers only the passes being looked at.
+// A diagnostic, not a lever: it changes what is written, never what is done.
+static void dbg_log_from_pass() {
+  static int from = -2;
+  static char saved[256];
+  if (from == -2) {
+    cchar *e = getenv("IFA_DBG_LOGFROM");
+    from = e ? atoi(e) : -1;
+    if (from > 0) {
+      memcpy(saved, log_tag, sizeof(saved));
+      memset(log_tag, 0, sizeof(log_tag));
+    }
+  }
+  if (from > 0 && analysis_pass >= from) {
+    memcpy(log_tag, saved, sizeof(saved));
+    from = -1;
+  }
+}
 // Set when extend_analysis stops splitting (a stall guard or the pass cap)
 // after this pass's split stages already ran: their splits rebound edges to
 // new, not yet analyzed contours, so one more pass -- with splitting
@@ -126,6 +145,7 @@ void ifa_demand_site_separation(Sym *type) {
 
 void fa_reset() {
   analysis_pass = 0;
+  dbg_log_from_pass();
   site_demanded_syms.clear();
   store_demanded_syms.clear();
   root_demanded_syms.clear();
@@ -11030,26 +11050,42 @@ static const int kStoreWalkStates = 200000;
       // receivers are its caller's `self`), and name the formal of the
       // NEAREST contour on the walk two or more of whose CreationSets
       // are those members' contours.
+      //
+      // Only a contour reached WITHOUT crossing a CreationSet's content is a
+      // candidate. Past a member or element, the values met in that
+      // CreationSet, so it is the confluence (named above when it can be
+      // partitioned, route 4's otherwise); a contour upstream of it, such as
+      // the `append` that filled a list, stores every part into the same
+      // CreationSet whatever it is split into, and the demand stays (pyc
+      // issues/226: the deepcopy-and-walk programs split `append`,
+      // `__setitem__` and `__pyc_bind__` per Constant every pass and never
+      // converged). The walk still goes on past it to collect feeders.
       Vec<CreationSet *> feeders;
       Vec<EntrySet *> walked_es, walked_es_set;
       if (!named) {
-        Vec<AVar *> seen, work;
-        for (AVar *r : brecvs)
-          if (r && seen.set_add(r)) work.add(r);
         if (walked_es_set.set_add(es)) walked_es.add(es);
-        for (int i = 0; i < work.n && i < 20000; i++) {
-          AVar *a = work.v[i];
-          if (a->contour_is_entry_set && a->contour && a->contour != GLOBAL_CONTOUR &&
-              walked_es_set.set_add((EntrySet *)a->contour))
-            walked_es.add((EntrySet *)a->contour);
-          Vec<AVar *> preds;
-          for (AVar *b : a->backward) if (b) preds.add(b);
-          if (a->lvalue) preds.add(a->lvalue);
-          for (AVar *b : preds) {
-            if (!n_amb(b)) continue;
-            if (b->contour != GLOBAL_CONTOUR && !b->contour_is_entry_set && b->contour)
-              feeders.set_add((CreationSet *)b->contour);
-            if (seen.set_add(b)) work.add(b);
+        // Two walks over the same links: the first stops at CreationSet
+        // content and collects the candidate contours, the second goes on
+        // through it and collects the feeders.
+        for (int pass2 = 0; pass2 < 2; pass2++) {
+          Vec<AVar *> seen, work;
+          for (AVar *r : brecvs)
+            if (r && seen.set_add(r)) work.add(r);
+          for (int i = 0; i < work.n && i < 20000; i++) {
+            AVar *a = work.v[i];
+            if (!pass2 && a->contour_is_entry_set && a->contour && a->contour != GLOBAL_CONTOUR &&
+                walked_es_set.set_add((EntrySet *)a->contour))
+              walked_es.add((EntrySet *)a->contour);
+            Vec<AVar *> preds;
+            for (AVar *b : a->backward) if (b) preds.add(b);
+            if (a->lvalue) preds.add(a->lvalue);
+            for (AVar *b : preds) {
+              if (!n_amb(b)) continue;
+              bool b_in_cs = b->contour != GLOBAL_CONTOUR && !b->contour_is_entry_set && b->contour;
+              if (!pass2 && b_in_cs) continue;
+              if (b_in_cs) feeders.set_add((CreationSet *)b->contour);
+              if (seen.set_add(b)) work.add(b);
+            }
           }
         }
       }
@@ -14653,6 +14689,7 @@ static void probe_invalidation_closure() {
     // This is the settling pass: it analyzed the last splits. Done.
     settle_pass_pending = false;
     ++analysis_pass;
+    dbg_log_from_pass();
     return 0;
   }
   extend_timer.restart();
@@ -14838,6 +14875,7 @@ static void probe_invalidation_closure() {
   }
   pass_timer.stop();
   ++analysis_pass;
+  dbg_log_from_pass();
   // ifa/issues/112: COARSE per-pass trace of FA's computed state, for
   // locating the FIRST divergence between two runs.
   //
@@ -16823,6 +16861,7 @@ static void analyze_to_convergence() {
 
 int FA::analyze(Fun *top) {
   ::fa = this;
+  dbg_log_from_pass();
   // ifa/issues/074: the stall guard SUPPRESSES the splitter for the rest
   // of the run once it fires, so its limit decides whether a program is
   // "non-convergent" or merely slow. Overridable so that can be measured.
