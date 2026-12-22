@@ -663,6 +663,17 @@ switch (p->prim->index) {
         // the per-field copy can consult its clone_elides_fields.
         Sym *clone_source_sym = p->rvals[o]->sym;
         for (CreationSet *cs : thing->out->sorted) {
+          // pyc issues/226: a function is immutable and its copy is itself
+          // (codegen copies no non-record either), so the copy makes no
+          // object and is no creation point. As one it gave the function's
+          // sym a CreationSet with defs, which `application` takes for a
+          // closure: no captured function to call, and with two copies two
+          // defs, which partial_application asserts against. Not a closure:
+          // a bound method's deepcopy has its own receiver (issues/227).
+          if (cs->sym != sym_closure && sym_closure->implementors.set_in(cs->sym)) {
+            update_gen(result, make_AType(cs));
+            continue;
+          }
           CreationSet *new_cs = creation_point(result, cs->sym);
           structural_assignment(new_cs, cs, p, es, false, false, clone_source_sym);
         }
