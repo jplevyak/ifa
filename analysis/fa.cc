@@ -5111,6 +5111,17 @@ static bool extract_pnode_loc(PNode *p, cchar **out_filename, int *out_line, int
   return false;
 }
 
+// An incoming edge is live when its caller still lists it (an ES's `edges`
+// can keep edges from before a split of the caller).
+static bool edge_is_live(AEdge *e) {
+  if (!e || !e->from || !e->pnode) return false;
+  for (int i = 0; i < e->from->out_edge_map.n; i++) {
+    Vec<AEdge *> *v = e->from->out_edge_map.v[i].value;
+    if (e->from->out_edge_map.v[i].key && v && v->in(e)) return true;
+  }
+  return false;
+}
+
 // Depth-first up the callers. Each contour is visited once: without the
 // `seen` set a contour reached along several caller paths was re-walked
 // along each, (callers)^depth, and one diagnostic took minutes (a dict
@@ -5119,10 +5130,16 @@ static bool extract_contour_user_loc_rec(EntrySet *es, cchar **out_filename, int
                                          Vec<EntrySet *> &seen) {
   if (!es || depth > 10 || !seen.set_add(es)) return false;
 
-  for (AEdge *e : es->edges) {
-    if (!e) continue;
-    if (e->pnode && extract_pnode_loc(e->pnode, out_filename, out_line, out_col, depth + 1)) return true;
-    if (e->from && extract_contour_user_loc_rec(e->from, out_filename, out_line, out_col, depth + 1, seen)) return true;
+  // Only callers that still call it, in a fixed order: `edges` is a hash set
+  // that keeps callers a split has moved elsewhere, so the first entry could
+  // name a line this contour never served, and which one moved with the ids
+  // (ifa/224's numeric_rows_split_by_caller).
+  Vec<AEdge *> callers;
+  for (AEdge *e : es->edges) if (edge_is_live(e)) callers.add(e);
+  if (callers.n > 1) qsort_by_id(callers);
+  for (AEdge *e : callers) {
+    if (extract_pnode_loc(e->pnode, out_filename, out_line, out_col, depth + 1)) return true;
+    if (extract_contour_user_loc_rec(e->from, out_filename, out_line, out_col, depth + 1, seen)) return true;
   }
 
   if (es->fun) {
@@ -10771,16 +10788,6 @@ static const int kStoreWalkStates = 200000;
 [[nodiscard]] static int split_css_by_roots() {
   if (!root_demanded_syms.n || demand_roots.n < 2) return 0;
   const bool dbg = getenv("IFA_DBG_ROOTSPLIT") != nullptr;
-  // An incoming edge is live when its caller still lists it (an ES's
-  // `edges` can keep edges from before a split of the caller).
-  auto live = [](AEdge *e) {
-    if (!e || !e->from || !e->pnode) return false;
-    for (int i = 0; i < e->from->out_edge_map.n; i++) {
-      Vec<AEdge *> *v = e->from->out_edge_map.v[i].value;
-      if (e->from->out_edge_map.v[i].key && v && v->in(e)) return true;
-    }
-    return false;
-  };
   // Root masks, to a fixed point over live incoming edges.
   Map<EntrySet *, uint64_t> mask;
   auto m_of = [&](EntrySet *es) -> uint64_t { return es ? mask.get(es) : 0; };
@@ -10794,7 +10801,7 @@ static const int kStoreWalkStates = 200000;
     for (EntrySet *es : fa->ess) {
       if (!es) continue;
       uint64_t m = m_of(es);
-      for (AEdge *e : es->edges) if (live(e)) m |= m_of(e->from);
+      for (AEdge *e : es->edges) if (edge_is_live(e)) m |= m_of(e->from);
       if (m != m_of(es)) { mask.put(es, m); grew = true; }
     }
   }
@@ -10842,7 +10849,7 @@ static const int kStoreWalkStates = 200000;
     for (int at = 0; at < climb.n && at < 256; at++) {
       EntrySet *es = climb.v[at];
       Vec<AEdge *> in;
-      for (AEdge *e : es->edges) if (e && e->args.n && live(e)) in.add(e);
+      for (AEdge *e : es->edges) if (e && e->args.n && edge_is_live(e)) in.add(e);
       Vec<uint64_t> ks;
       for (AEdge *e : in) ks.set_add(m_of(e->from));
       ks.set_to_vec();
