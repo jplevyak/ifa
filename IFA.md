@@ -425,8 +425,9 @@ stage numbering stays stable):
    REMOVED** (`ifa/146 D`).
 
 5. **Violation-driven splitting (`VIOLATION`)** — `split_for_violations`.
-   First runs `repair_filtered_edge_coverage()` to cover valid CreationSets
-   on filtered edges, then traces remaining `type_violations` backward
+   (`repair_filtered_edge_coverage()`, which routes valid CreationSets that
+   fit no filtered edge, used to run here; it now runs whenever stage 1 is
+   idle, pyc issues/226.) Traces `type_violations` backward
    (`collect_violation_imprecisions`, capped at `PYC_VIOLATTEMPTS=2` futile
    attempts per `Var`) and runs `split_ess_for_type(..., SPLIT_DYNAMIC)` /
    `split_edges` (2-group split with deduplicated `targets`, declining

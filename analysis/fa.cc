@@ -13345,6 +13345,47 @@ static void collect_violation_imprecisions(Vec<ATypeViolation *> &violations, Ve
                 spawned = true;
                 break;
               }
+              // pyc issues/226: the contour is one part of a per-receiver
+              // partition (its filter names one CreationSet of this class), so
+              // the demand already asked for these apart. A newcomer of the
+              // class gets its own part, as the partition would have given it;
+              // one contour for all of them is the "rest" contour whose fresh
+              // copies carry their union (see split_edges_one_step).
+              {
+                CreationSet *one = nullptr;
+                bool per_cs = true;
+                for (CreationSet *cc : cur_f->sorted) {
+                  if (!cc || !cc->sym || cc->sym->type == sym_nil_type) continue;
+                  if (one) { per_cs = false; break; }
+                  one = cc;
+                }
+                for (CreationSet *uc : uncovered->sorted)
+                  if (!uc || !one || uc->sym != one->sym) { per_cs = false; break; }
+                if (per_cs && one) {
+                  for (CreationSet *uc : uncovered->sorted) {
+                    Map<MPosition *, AType *> of;
+                    of.copy(e->to->filters);
+                    of.put(pos, make_AType(uc));
+                    EntrySet *home = nullptr;
+                    for (EntrySet *cand : e->to->fun->ess)
+                      if (cand && cand->filters.get(pos) && !cand->filters.some_disjunction(of)) { home = cand; break; }
+                    if (!home) {
+                      home = new EntrySet(e->to->fun);
+                      e->to->fun->ess.add(home);
+                      home->filters.copy(of);
+                      home->split = e->to;
+                    }
+                    bool have = false;
+                    for (AEdge *oe : *m)
+                      if (oe && oe->to == home && oe->match == e->match) { have = true; break; }
+                    if (have) continue;
+                    copy_AEdge(e, home);
+                    repaired = 1;
+                  }
+                  spawned = true;
+                  break;
+                }
+              }
               Map<MPosition *, AType *> nf;
               nf.copy(e->to->filters);
               nf.put(pos, uncovered);
@@ -13376,7 +13417,6 @@ static void collect_violation_imprecisions(Vec<ATypeViolation *> &violations, Ve
 }
 
 [[nodiscard]] static int split_for_violations(Vec<ATypeViolation *> &violations) {
-  if (repair_filtered_edge_coverage()) return 1;
   Vec<AVar *> imprecisions;
   collect_violation_imprecisions(violations, imprecisions);
   log(LOG_SPLITTING, "[stage5] %d violations -> %d imprecisions\n", violations.n, imprecisions.n);
@@ -14380,6 +14420,21 @@ static bool formal_types_moved(int aa) {
       record_fa_event(FAPassStage::TYPE_CONFLUENCE, analyze_again, ess0, css0, viol0);
       ++fa->stage_progress_count[(int)FAPassStage::TYPE_CONFLUENCE];
     }
+  }
+  // 1a) Give a CreationSet that arrived after a partition, and so fits no
+  // part's filter, a route (pyc issues/226). Until it has one its dispatch is
+  // lost and what the call derives is short a type, so the stages below would
+  // act on types that are not the program's. This was the first thing stage 5
+  // did, behind the cascade gate, too late for the fresh Constant copies the
+  // synthesized `__deepcopy__` makes (tests/ast_deepcopy_late_copies.py). Only
+  // once stage 1 is idle: before that the newcomers are still moving, and
+  // routing each pass's made more of them (221 errors on that program).
+  if (!analyze_again) {
+    const int aes0 = fa->all_entry_sets.n;
+    analyze_again = repair_filtered_edge_coverage();
+    if (analyze_again && getenv("PYC_DBG_STAGEDELTA"))
+      fprintf(stderr, "STAGEDELTA p=%d EDGE_REPAIR returned=1 d_ess=%d d_css=0 viol=%d\n", analysis_pass,
+              fa->all_entry_sets.n - aes0, fa->type_violations.set_count());
   }
   // 1b) ifa/issues/074 (PYC_CPA): cartesian-product naming. Placed right
   // after stage 1 and gated the same way, because this is exactly the
