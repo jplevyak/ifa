@@ -10880,6 +10880,66 @@ static const int kStoreWalkStates = 200000;
   return acted;
 }
 
+// pyc issues/226: the CreationSet a creation point copies, when the copy has
+// its source's type: a `P_prim_copy` whose operand holds exactly one
+// CreationSet of `cs`'s sym, with every value the copying contour stores in a
+// field already in that field of the source. A partition that would give such
+// a copy a new CreationSet hands it back to the source's instead. A new one
+// comes back as a new receiver wherever the copy flows into what is copied
+// (`t = copy.deepcopy(t)`), needs a `__deepcopy__` contour of its own, and
+// makes the next copy, without end.
+//
+// The field test is what makes it a type rule. A `BinOp` whose children were
+// copied to other CreationSets is not its source's type, and handing it back
+// merged two trees the program keeps apart. Leaves go back first; a parent
+// follows on a later pass, once its children's CreationSets are the source's.
+//
+// A copy written with another type outside the copying contour is separated
+// by the demand on the source's CreationSet: that is then the one being
+// partitioned, which this never returns.
+//
+// `*unsettled` is set when only untagged values disagree: a `__deepcopy__`
+// contour made on this pass still reads the contour every scalar's copy
+// shares, and stage 1 has yet to separate it. The caller waits while a higher
+// stage is acting; answering on those types made a new CreationSet, hence a
+// new contour, whose scalars were unsettled in turn.
+static CreationSet *copy_source_cs(AVar *d, CreationSet *cs, bool *unsettled) {
+  PNode *p = d && d->var ? d->var->def : nullptr;
+  if (!p || !p->prim || p->prim->index != P_prim_copy || !d->contour_is_entry_set || !p->rvals.n) return nullptr;
+  AVar *src = make_AVar(p->rvals[p->rvals.n - 1], (EntrySet *)d->contour);
+  CreationSet *one = nullptr;
+  for (CreationSet *c : src->out->sorted) {
+    if (!c || c->sym != cs->sym) continue;
+    if (one) return nullptr;
+    one = c;
+  }
+  if (!one || one == cs) return nullptr;
+  bool scalar_differs = false;
+  for (AVar *iv : cs->vars) {
+    if (!iv) continue;
+    AVar *of = iv->var->avars.get(one);
+    for (AVar *w : iv->backward) {
+      if (!w || !w->contour_is_entry_set || w->contour != d->contour || !w->out) continue;
+      // `->type`: a copied constant is a value of the constant's type.
+      for (CreationSet *c : w->out->type->sorted) {
+        if (!c || !c->sym) continue;
+        if (of && of->out && of->out->type->set_in(c)) continue;
+        if (c->sym->type_kind == Type_RECORD || c->sym->element) return nullptr;
+        // An untagged value's type is its sym, whichever CreationSet it is.
+        bool same = false;
+        if (of && of->out)
+          for (CreationSet *q : of->out->type->sorted) if (q && q->sym == c->sym) { same = true; break; }
+        if (!same) scalar_differs = true;
+      }
+    }
+  }
+  if (scalar_differs) {
+    *unsettled = true;
+    return nullptr;
+  }
+  return one;
+}
+
 [[nodiscard]] static int split_css_by_defs(int higher_stages_idle) {
   if (!csdefsplit_enabled()) return 0;
   const bool dbg = getenv("IFA_DBG_CSDEFSPLIT") != nullptr;
@@ -11697,8 +11757,12 @@ static const int kStoreWalkStates = 200000;
   if (!css.n) return 0;
   css.set_to_vec();
   qsort_by_id(css);
+  // CreationSets a copy was handed back to on this pass (copy_source_cs).
+  // Their types and flow graph do not describe the newcomer until the next
+  // pass re-derives them, so partitioning one now would only put it out again.
+  Vec<CreationSet *> took_copy;
   for (CreationSet *cs : css) {
-    if (!cs->sym) continue;
+    if (!cs->sym || took_copy.set_in(cs)) continue;
     // `defs` is a set-Vec: its backing store holds nulls, so copy out the
     // live entries before sorting (qsort_by_id on the sparse form
     // segfaults -- ifa/133's probe notes).
@@ -12305,14 +12369,30 @@ static const int kStoreWalkStates = 200000;
           // element equals the group's (shedskin's "reuse contour") was
           // PYC_CSDEFREUSE, deleted: it regressed sudoku5 and sunfish
           // (ifa/074, ifa/146).
-          CreationSet *ncs = new CreationSet(cs);
-          ncs->split = cs;
-          if (cur_split_stage >= 0 && cur_split_stage < FA::kNumFAPassStages) ++fa->dbg_stage_csmint[cur_split_stage];
+          bool unsettled = false;
+          CreationSet *ncs = copy_source_cs(defs.v[i], cs, &unsettled);
+          for (int j = i + 1; ncs && j < defs.n; j++)
+            if (gid[(size_t)j] == gid[(size_t)i] && copy_source_cs(defs.v[j], cs, &unsettled) != ncs) ncs = nullptr;
+          if (!ncs && unsettled && !higher_stages_idle) {
+            gcs[(size_t)gid[(size_t)i]] = cs;  // stays with the parent until the types settle
+            continue;
+          }
+          if (!ncs) {
+            ncs = new CreationSet(cs);
+            ncs->split = cs;
+            if (cur_split_stage >= 0 && cur_split_stage < FA::kNumFAPassStages) ++fa->dbg_stage_csmint[cur_split_stage];
+            gcs_is_new[(size_t)gid[(size_t)i]] = true;
+          } else if (dbg)
+            fprintf(stderr, "[csdefsplit] p=%d cs=%d sym=%s copy av=%d -> its source cs=%d\n", analysis_pass, cs->id,
+                    cs->sym->name ? cs->sym->name : "?", defs.v[i]->id, ncs->id);
           gcs[(size_t)gid[(size_t)i]] = ncs;
-          gcs_is_new[(size_t)gid[(size_t)i]] = true;
         }
         CreationSet *ncs = gcs[(size_t)gid[(size_t)i]];
         defs.v[i]->cs_map->put(cs->sym, ncs);
+        if (!gcs_is_new[(size_t)gid[(size_t)i]]) {
+          ncs->defs.set_add(defs.v[i]);
+          took_copy.set_add(ncs);
+        }
         moved.set_add(defs.v[i]);
         if (dbg)
           fprintf(stderr, "[csdefsplit] p=%d cs=%d sym=%s def av=%d -> cs=%d (group %d/%d sig=%s)\n", analysis_pass,
