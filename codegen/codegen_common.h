@@ -49,6 +49,9 @@ int is_closure_var(Var *v);
 // assign_type_cg_strings_pass2), so call sites unpack it the
 // same way as a plain closure. See issues/002 Case B.
 Sym *closure_fun_type(Var *v);
+// The closure type of `v` when `index` is a constant that names one of its
+// parts (function, then captures), else null.
+Sym *closure_const_slot(Var *v, Var *index);
 
 // ifa/130 A3: a class tag's identity is the CLASS, not its name. Clones of
 // one class share a tag (the slot pointer tells them apart); unrelated

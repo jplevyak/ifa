@@ -3249,6 +3249,24 @@ bool emit_send_make(EmitCtx &ctx, PNode *pn) {
   if (!pn->rvals.v[2] || !pn->rvals.v[2]->sym) return false;
 
   Var *dst_var = pn->lvals.v[0];
+  // issues/227: a closure of given parts (cg.cc's P_prim_make). Unused, it
+  // has no type.
+  if (cg_make_kind(pn) == sym_closure) {
+    Sym *ct = dst_var && dst_var->live ? closure_fun_type(dst_var) : nullptr;
+    if (!ct) return true;
+    llvm::StructType *st = sym_to_llvm_struct(ct);
+    if (!st || !st->isSized()) return false;
+    uint64_t sz = TheModule->getDataLayout().getTypeAllocSize(st);
+    llvm::Value *res = cg_alloc(llvm::ConstantInt::get(llvm::Type::getInt64Ty(*TheContext), sz), IFA_ALLOC_PARTIAL,
+                                cg_get_string(dst_var) ? cg_get_string(dst_var) : "closure");
+    put_result(ctx, dst_var, res);
+    for (unsigned i = 3; i < (unsigned)pn->rvals.n && i - 3 < st->getNumElements(); i++) {
+      llvm::Value *part = pn->rvals.v[i] ? value_for_var(ctx, pn->rvals.v[i]) : nullptr;
+      if (!part) continue;
+      Builder->CreateStore(coerce_slot_value(part, st->getElementType(i - 3)), Builder->CreateStructGEP(st, res, i - 3));
+    }
+    return true;
+  }
   if (!dst_var || !dst_var->type) return false;
 
   Sym *target = cg_make_kind(pn);  // issues/220: or the class `cls` names

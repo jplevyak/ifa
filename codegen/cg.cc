@@ -595,6 +595,15 @@ static int c_prim_make(FILE *fp, FA *fa, Fun *f, PNode *n) {
       // tuples of different arity share one type. Without it we emit
       // `->eN` stores into something that is no longer a record.
       Sym *lt = n->lvals.v[0]->type;
+      // issues/227: a closure of given parts. Unused, it has no type.
+      if (cg_make_kind(n) == sym_closure) {
+        if (!closure_fun_type(n->lvals[0]) || !cg_get_string(n->lvals[0])) break;
+        cchar *res = cg_get_string(n->lvals[0]);
+        fprintf(fp, "  %s = _CG_prim_closure(%s);\n", res, c_type(n->lvals[0]));
+        for (int i = 3; i < n->rvals.n; i++)
+          if (cchar *part = cg_get_string(n->rvals[i])) fprintf(fp, "  %s->e%d = %s;\n", res, i - 3, part);
+        break;
+      }
       Sym *le = lt && lt->element ? lt->element->type : nullptr;
       if (sym_tuple->specializers.set_in(cg_make_kind(n))) {
         if (lt && lt->type_kind != Type_RECORD && lt->element) goto Llist;
@@ -1173,7 +1182,12 @@ static int c_prim_index_load(FILE *fp, FA *fa, Fun *f, PNode *n) {
       assert(n->lvals.n == 1);
       Sym *t = n->rvals[o]->type;
       Sym *e = n->lvals[0]->type;
-      if (t->is_vector) {
+      if (Sym *ct = closure_const_slot(n->rvals[o], n->rvals[o + 1])) {
+        // A closure's part, as the LLVM backend reads it (emit_send_index_load).
+        if (n->lvals[0]->live && cg_get_string(n->lvals[0]))
+          fprintf(fp, "%s = (%s)((%s)%s)->e%d;\n", cg_get_string(n->lvals[0]), c_type(n->lvals[0]), cg_get_string(ct),
+                  cg_get_string(n->rvals[o]), atoi(n->rvals[o + 1]->sym->constant));
+      } else if (t->is_vector) {
         fprintf(fp, "%s = %s->v[%s%s];\n", cg_get_string(n->lvals[0]), cg_get_string(n->rvals[o]),
                 index_cast(n->rvals[o + 1]), cg_get_string(n->rvals[o + 1]));
       } else if (t->type_kind != Type_RECORD || !n->rvals[o + 1]->sym->constant) {
@@ -2642,9 +2656,17 @@ class CBackendEmitter : public VirtualCGEmitter {
         if (!formal || !formal->live) continue;
         if (!cg_voidish(formal->type)) continue;
         int i = Position2int(p->pos[0]) - 1;
-        if (i < 0 || i >= pn->rvals.n) continue;
-        Var *actual = pn->rvals[i];
-        if (!actual || !actual->type || !actual->type->num_kind) continue;
+        // A closure supplies the leading arguments (write_send_arg).
+        Sym *clo = closure_fun_type(pn->rvals[0]);
+        Sym *actual = nullptr;
+        if (clo && i < clo->has.n)
+          actual = i >= 0 && clo->has[i] ? clo->has[i]->type : nullptr;
+        else {
+          if (clo) i -= clo->has.n - 1;
+          if (i < 0 || i >= pn->rvals.n) continue;
+          actual = pn->rvals[i] ? pn->rvals[i]->type : nullptr;
+        }
+        if (!actual || !actual->num_kind) continue;
         arg_mismatch = true;
         break;
       }

@@ -454,6 +454,7 @@ switch (p->prim->index) {
           else {
             int i;
             bool is_const = get_obj_index(index, &i, cs->vars.n);
+            if (cs->sym == sym_closure) cs->closure_used = 1;  // issues/227: read, if never called
             if (cs->sym->element) flow_vars(get_element_avar(cs), result);
             if (!cs->sym->is_vector) {
               if (is_const)

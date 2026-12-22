@@ -1240,6 +1240,13 @@ Sym *closure_fun_type(Var *v) {
 
 int is_closure_var(Var *v) { return closure_fun_type(v) != nullptr; }
 
+Sym *closure_const_slot(Var *v, Var *index) {
+  Sym *ct = closure_fun_type(v);
+  if (!ct || !index || !index->sym || !index->sym->constant) return nullptr;
+  int i = atoi(index->sym->constant);
+  return i >= 0 && i < ct->has.n ? ct : nullptr;
+}
+
 // issues/112: two clones of one source function can reach a call site
 // with IDENTICAL C signatures -- same Sym, and every argument the same
 // `type` POINTER, element type included. They differ only in FA contour
