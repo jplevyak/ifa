@@ -286,7 +286,7 @@ the union'd result.
 - [../IFA.md](../IFA.md) §11.6 "`set_eq_classes` exists but is
   unused (`#if 0` blocks)" — original inline mention; line numbers
   there refer to a previous revision.
-- [../IFA.md](../IFA.md) §11.4 "`IFA_PASS_LIMIT = 100`" — the pass
+- [../IFA.md](../IFA.md) §11.4 "`IFA_PASS_LIMIT = 200`" — the pass
   limit interacts with how aggressive splitting can be before
   divergence.
 - `fa.cc` `entry_set_compatibility` and `compute_setters` — the two

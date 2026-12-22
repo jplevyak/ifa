@@ -14,7 +14,10 @@
 // `ifa/notes/`-style discussion at the cleanup entry in
 // `ifa/analysis/CLEANUP.md` tier-2 item 4 for why the cap is soft
 // (frontends inspect `FA::pass_limit_hit` instead of aborting).
-#define IFA_PASS_LIMIT 100
+//
+// 200 since 2026-12-22 (pyc issues/226): shedskin was still separating
+// contours at pass 116, and the corpus is identical at 100 and 200.
+#define IFA_PASS_LIMIT 200
 
 // Stall guard on the splitting/reanalysis loop. The splitter's
 // decisions are not idempotent across passes (order-dependent split

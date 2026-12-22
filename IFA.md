@@ -454,7 +454,7 @@ If no stage acted (`analyze_again == 0`), the analysis is at a fixed point:
 `clear_results()` is NOT called, the outer loop exits, and we move to cloning.
 
 A dup-aware stall guard (`stall_limit`, `nonimprove_limit`,
-`zero_viol_stall_passes`) and hard cap (`IFA_PASS_LIMIT = 100` in `fa.h`)
+`zero_viol_stall_passes`) and hard cap (`IFA_PASS_LIMIT = 200` in `fa.h`)
 bound pathological inputs. When tripped, `FA::pass_limit_hit` is set and
 remaining violations are reported.
 The guard's baseline (`best_violations` and both counters) restarts when
@@ -661,7 +661,7 @@ Enable them with `-ls` on the command line. Previously these were
 gated on the global `-d` flag via a `DEBUG_PRINT` macro; unified
 onto the LOG_SPLITTING channel June 2026.
 
-### 11.4 `IFA_PASS_LIMIT = 100`
+### 11.4 `IFA_PASS_LIMIT = 200`
 Soft cap on outer iterations. The compile-time macro provides the
 default for the runtime field `FA::pass_limit` — frontends override
 the field for pathological inputs or fail-fast tests. On trip the
@@ -672,7 +672,8 @@ downstream consumers see the snapshot and can check
 `pass_limit_hit` to distinguish "converged, these are the real
 errors" from "we ran out of passes mid-iteration, treat as
 indicative." Production benchmarks converge in single-digit passes
-(paper Table 2), so 100 is generous; the cap stays soft because
+(paper Table 2) and the pyc corpus in under 100; shedskin needs more
+(pyc issues/226), which is why it is 200; the cap stays soft because
 existing programs with leftover violations are correctly handled by
 the frontend (boxing fallback, diagnostic emission).
 

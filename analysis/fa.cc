@@ -11408,12 +11408,15 @@ static CreationSet *copy_source_cs(AVar *d, CreationSet *cs, bool *unsettled) {
       // CreationSet, while the operand that read it may hold the type-level
       // `int` one. Matching the walk by type instead followed every int in
       // the program and named unrelated formals (sunfish stopped compiling).
+      //
+      // `amb` is a SET (set_add): backtrack_untagged asks it set_in. Filled
+      // with add() it was a list, and past 8 members set_in's hash probe
+      // missed whichever ones the ids' layout put elsewhere (issues/226).
       auto seed = [](AVar *a, Vec<CreationSet *> &amb) {
-        Vec<CreationSet *> seen;
         auto add = [&](AVar *v) {
           if (v && v->out)
             for (CreationSet *c : v->out->sorted)
-              if (c && c->sym && c->sym != sym_nil_type && !seen.in(c)) { seen.add(c); amb.add(c); }
+              if (c && c->sym && c->sym != sym_nil_type) amb.set_add(c);
         };
         add(a);
         for (AVar *b : a->backward) add(b);
