@@ -1809,6 +1809,17 @@ void poly_dispatch_coverage(PNode *pn, Var *recv, Fun *nil_fn, Vec<Sym *> &class
       int i = (int)Position2int(p->pos[0]) - 1;
       if (av && i >= 0 && i < pn->rvals.n && pn->rvals[i] == recv) {
         poly_dispatch_members(av->type, dms);
+        // A Var that holds several lists is typed as ONE list Sym minted
+        // for it (clone.cc's concretize_var_list_type), which is none of
+        // the receiver's members, so ask the analysis what reaches the
+        // formal: `print(x)` with x {None, list, list} was refused
+        // (ifa/227).
+        for (EntrySet *es : direct->ess) {
+          AVar *a = es ? es->args.get(p) : nullptr;
+          if (!a || !a->out) continue;
+          for (CreationSet *cs : a->out->sorted)
+            if (cs && cs->type) poly_dispatch_members(cs->type, dms);
+        }
         break;
       }
     }

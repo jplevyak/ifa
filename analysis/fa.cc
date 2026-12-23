@@ -3455,7 +3455,9 @@ static void add_send_edges_pnode(PNode *p, EntrySet *es) {
       AType *argdiff = type_diff(arg->out, p->prim->args[iarg]);
       if (argdiff != fa->type_world.bottom_type &&
           !nil_member_is_representable(arg, argdiff, p->prim->args[iarg]))  // ifa/164
-        type_violation(ATypeViolation_kind::PRIMITIVE_ARGUMENT, arg, argdiff, make_AVar(p->lvals[0], es));
+        // A `reply` has no result: `return NotImplemented` (issues/228).
+        type_violation(ATypeViolation_kind::PRIMITIVE_ARGUMENT, arg, argdiff,
+                       p->lvals.n ? make_AVar(p->lvals[0], es) : nullptr);
       switch (p->prim->arg_types[iarg]) {
         default:
           break;

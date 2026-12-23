@@ -32,6 +32,28 @@
 
 cchar *cg_builtin_class_value(Var *v);
 
+// ifa/228: the C cast that turns `callee`'s result into `lhs`'s type, by
+// what the callee RETURNS, not only by what the site holds. The site's type
+// is the union of its targets': `{None, int64}` is a two-word _CG_opt where
+// one target returns a pointer and another an int64.
+static std::string result_cast(Var *lhs, Fun *callee) {
+  std::string t = std::string("(") + c_type(lhs) + ")";
+  Var *r = callee && callee->rets.n && !callee->sym->is_async ? callee->rets[0] : nullptr;
+  bool value = r && (cg_repr(r).scalar() || cg_nil_scalar(r));  // a number, or {None, number}
+  if (cg_nil_scalar(lhs)) return value ? t : t + "(void*)";
+  if (cg_repr(lhs).scalar()) return value || !r ? t : t + "(intptr_t)";
+  return t + "(void*)";
+}
+
+// ... and the return type to call `callee` through, in a method slot.
+static std::string slot_ret_type(Var *lhs, Fun *callee, cchar *site_type) {
+  Var *r = callee && callee->rets.n && !callee->sym->is_async ? callee->rets[0] : nullptr;
+  if (!r) return site_type;
+  if (cg_repr(r).scalar() || cg_nil_scalar(r)) return c_type(r);
+  // Pointers share one return register, so one type serves them all.
+  return lhs && (cg_repr(lhs).scalar() || cg_nil_scalar(lhs)) ? "void*" : site_type;
+}
+
 static void write_c_fun_proto(FILE *fp, Fun *f, int type = 0) {
   assert(f->rets.n == 1);
   if (f->sym->is_async)
@@ -2685,13 +2707,7 @@ class CBackendEmitter : public VirtualCGEmitter {
         // through void*.
         cchar *lt = c_type(pn->lvals[0]);
         cchar *rt = target->rets.n && target->rets[0] ? c_type(target->rets[0]) : nullptr;
-        if (lt && rt && strcmp(lt, rt)) {
-          bool scalar = cg_repr(pn->lvals[0]).scalar();
-          if (scalar)
-            fprintf(fp, "(%s)", lt);
-          else
-            fprintf(fp, "(%s)(void*)", lt);
-        }
+        if (lt && rt && strcmp(lt, rt)) fputs(result_cast(pn->lvals[0], target).c_str(), fp);
       }
       fputs(cg_get_string(target), fp);
       fputs("(", fp);
@@ -2720,8 +2736,6 @@ class CBackendEmitter : public VirtualCGEmitter {
         // (poly_dispatch_arity_plan). Tuples have no classtag, so each
         // case tests the length header, after a null test for None.
         cchar *lhs = (pn->lvals.n && cg_get_string(pn->lvals[0])) ? cg_get_string(pn->lvals[0]) : nullptr;
-        cchar *ret_type_str = (pn->lvals.n && pn->lvals[0]->type) ? c_type(pn->lvals[0]) : "void*";
-        bool ret_scalar = pn->lvals.n && cg_repr(pn->lvals[0]).scalar();
         for (int ci = 0; ci < arity_cases.n; ci++) {
           ArityDispatchCase *c = arity_cases[ci];
           if (c->tests.n) {
@@ -2758,12 +2772,7 @@ class CBackendEmitter : public VirtualCGEmitter {
           } else
             fputs(ci ? "  else {\n" : "  {\n", fp);
           fputs("    ", fp);
-          if (lhs) {
-            if (ret_scalar)
-              fprintf(fp, "%s = (%s)", lhs, ret_type_str);
-            else
-              fprintf(fp, "%s = (%s)(void*)", lhs, ret_type_str);
-          }
+          if (lhs) fprintf(fp, "%s = %s", lhs, result_cast(pn->lvals[0], c->fun).c_str());
           fprintf(fp, "%s(", cg_get_string(c->fun));
           int wrote_one = 0;
           for (MPosition *p : c->fun->positional_arg_positions) {
@@ -3109,18 +3118,12 @@ class CBackendEmitter : public VirtualCGEmitter {
           }
           cchar *lhs = (pn->lvals.n && cg_get_string(pn->lvals[0])) ? cg_get_string(pn->lvals[0]) : nullptr;
           cchar *ret_type_str = (pn->lvals.n && pn->lvals[0]->type) ? c_type(pn->lvals[0]) : "void*";
-        bool ret_scalar = pn->lvals.n && cg_repr(pn->lvals[0]).scalar();
           // Each branch's callee returns ITS OWN C type (the nil
           // branch returns _CG_nil_type, an untagged direct returns
           // e.g. _CG_any) while lhs has the UNION's type -- cast the
-          // result like arguments are cast (pointer results detour
-          // through void*).
-          auto emit_lhs = [&]() {
-            if (!lhs) return;
-            if (ret_scalar)
-              fprintf(fp, "%s = (%s)", lhs, ret_type_str);
-            else
-              fprintf(fp, "%s = (%s)(void*)", lhs, ret_type_str);
+          // result by the callee's type, like arguments are cast.
+          auto emit_lhs = [&](Fun *callee) {
+            if (lhs) fprintf(fp, "%s = %s", lhs, result_cast(pn->lvals[0], callee).c_str());
           };
           int nb = 0;
           if (nil_fn) {
@@ -3136,14 +3139,7 @@ class CBackendEmitter : public VirtualCGEmitter {
             else
               fprintf(fp, "  if (!%s) {\n", recv_str);
             fputs("    ", fp);
-            // issues/220: the None method may return a pointer (it only
-            // raises: a property read on None) where lhs is scalar (a bool
-            // field of the other arm, a NamedTuple's). C refuses a pointer
-            // cast straight to a narrower scalar: detour through intptr_t.
-            if (lhs && ret_scalar && nil_fn->rets.n && nil_fn->rets[0] && !cg_repr(nil_fn->rets[0]).scalar())
-              fprintf(fp, "%s = (%s)(intptr_t)", lhs, ret_type_str);
-            else
-              emit_lhs();
+            emit_lhs(nil_fn);
             fprintf(fp, "%s(", cg_get_string(nil_fn));
             int wrote_one = 0;
             for (MPosition *p : nil_fn->positional_arg_positions) {
@@ -3208,15 +3204,22 @@ class CBackendEmitter : public VirtualCGEmitter {
           // classes, each `.go()` site was an 830-arm chain, ~10,000 lines
           // of C per `put_*.go`.
           bool one_slot_call = classes.n > 1 && !plains.n && !directs.n;
-          std::string fnptr0, call0;
+          std::string fnptr0, call0, ret0;
+          Var *lhs_var = pn->lvals.n ? pn->lvals[0] : nullptr;
+          // The result of a slot call, converted when the callee's type is
+          // not the site's.
+          auto emit_slot_lhs = [&](Fun *callee, const std::string &ret) {
+            if (lhs) fprintf(fp, "%s = %s", lhs, ret == ret_type_str ? "" : result_cast(lhs_var, callee).c_str());
+          };
           for (int ci = 0; ci < classes.n && one_slot_call; ci++) {
             if (slots[ci] == -1 || slots[ci] != slots[0]) { one_slot_call = false; break; }
             int at;
             if (ci && cg_layout_mismatch(classes[0], classes[ci], slots[0], &at)) { one_slot_call = false; break; }
             std::string fa, ca;
             slot_call_args(ci, fa, ca);
-            if (!ci) { fnptr0 = fa; call0 = ca; }
-            else if (fa != fnptr0 || ca != call0) one_slot_call = false;
+            std::string ra = slot_ret_type(lhs_var, class_funs[ci], ret_type_str);
+            if (!ci) { fnptr0 = fa; call0 = ca; ret0 = ra; }
+            else if (fa != fnptr0 || ca != call0 || ra != ret0) one_slot_call = false;
           }
           if (one_slot_call) {
             for (int ci = 0; ci < classes.n; ci++) {
@@ -3225,8 +3228,8 @@ class CBackendEmitter : public VirtualCGEmitter {
               cg_note_slot_use(classes[ci], slots[0], 1);
             }
             fputs(nb ? "  else {\n    " : "  {\n    ", fp);
-            if (lhs) fprintf(fp, "%s = ", lhs);
-            fprintf(fp, "((%s(*)(%s))((%s)(void*)%s)->e%d)(%s);\n", ret_type_str, fnptr0.c_str(),
+            emit_slot_lhs(class_funs[0], ret0);
+            fprintf(fp, "((%s(*)(%s))((%s)(void*)%s)->e%d)(%s);\n", ret0.c_str(), fnptr0.c_str(),
                     cg_get_string(classes[0]), recv_str, slots[0], call0.c_str());
             fputs("  }\n", fp);
             return;
@@ -3239,7 +3242,7 @@ class CBackendEmitter : public VirtualCGEmitter {
             Fun *fv = plains[fi];
             fprintf(fp, "  %sif ((void*)%s == (void*)&%s) {\n", nb ? "else " : "", recv_str, cg_get_string(fv));
             fputs("    ", fp);
-            emit_lhs();
+            emit_lhs(fv);
             fprintf(fp, "%s(", cg_get_string(fv));
             int wrote_one = 0;
             for (MPosition *p : fv->positional_arg_positions) {
@@ -3282,12 +3285,7 @@ class CBackendEmitter : public VirtualCGEmitter {
               // function-pointer type) rather than emitting a second
               // `lhs = ` prefix.
               Fun *cfun = class_funs[ci];
-              if (lhs) {
-                if (ret_scalar)
-                  fprintf(fp, "%s = (%s)", lhs, ret_type_str);
-                else
-                  fprintf(fp, "%s = (%s)(void*)", lhs, ret_type_str);
-              }
+              emit_lhs(cfun);
               fprintf(fp, "%s(", cg_get_string(cfun));
               int wrote_one = 0;
               for (MPosition *p : cfun->positional_arg_positions) {
@@ -3307,7 +3305,8 @@ class CBackendEmitter : public VirtualCGEmitter {
               fputs(");\n  }\n", fp);
               continue;
             }
-            if (lhs) fprintf(fp, "%s = ", lhs);
+            std::string arm_ret = slot_ret_type(lhs_var, class_funs[ci], ret_type_str);
+            emit_slot_lhs(class_funs[ci], arm_ret);
             // issues/025 kanoodle: this branch used to hardcode the
             // function pointer type to a single `void*` (self) param
             // and pass only the receiver, silently dropping every
@@ -3326,7 +3325,7 @@ class CBackendEmitter : public VirtualCGEmitter {
             // The classtag dispatch CALLING through the slot -- the read
             // side that makes a method slot necessary at all.
             cg_note_slot_use(classes[ci], slots[ci], 1);
-            fprintf(fp, "((%s(*)(%s))((%s)(void*)%s)->e%d)(%s);\n", ret_type_str, fnptr_args.c_str(),
+            fprintf(fp, "((%s(*)(%s))((%s)(void*)%s)->e%d)(%s);\n", arm_ret.c_str(), fnptr_args.c_str(),
                     cg_get_string(classes[ci]), recv_str, slots[ci], call_args.c_str());
             fputs("  }\n", fp);
           }
@@ -3337,7 +3336,7 @@ class CBackendEmitter : public VirtualCGEmitter {
             Fun *fv = directs[0];
             fputs(nb ? "  else {\n" : "  {\n", fp);
             fputs("    ", fp);
-            emit_lhs();
+            emit_lhs(fv);
             fprintf(fp, "%s(", cg_get_string(fv));
             int wrote_one = 0;
             for (MPosition *p : fv->positional_arg_positions) {

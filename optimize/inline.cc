@@ -190,8 +190,37 @@ static int is_simple_closure_create(PNode *n, bool verify_other) {
   return 1;
 }
 
-static Var *first_var(Var *v) {  // does not move through PHI/PHY
-  while (v->def && v->def->code && v->def->code->kind == Code_MOVE) v = v->def->rvals[0];
+// The successor a folded IF takes, or -1.
+static int const_if_successor(PNode *n) {
+  if (n->code->kind != Code_IF || !n->rvals.n || !n->rvals[0]) return -1;
+  Sym *c = n->rvals[0]->sym;
+  return c == sym_true ? 0 : c == sym_false ? 1 : -1;
+}
+
+// The Var `v` is a plain copy of, or nullptr: through a PHY, and through a
+// PHI only one live edge reaches, the merge after a folded branch.
+static Var *copied_from(Var *v) {
+  PNode *d = v->def;
+  if (!d || !d->code) return nullptr;
+  for (PNode *p : d->phi)
+    if (p->lvals.n && p->lvals[0] == v) {
+      int live = -1;
+      for (PNode *q : d->cfg_pred) {
+        if (!q || !q->fa_live) continue;
+        int only = q->code ? const_if_successor(q) : -1;
+        if (only >= 0 && q->cfg_succ[only] != d) continue;
+        if (live >= 0) return nullptr;
+        live = d->cfg_pred_index.get(q);
+      }
+      return live >= 0 && live < p->rvals.n ? p->rvals[live] : nullptr;
+    }
+  for (PNode *p : d->phy)
+    if (p->lvals.in(v)) return p->rvals[0];
+  return d->code->kind == Code_MOVE ? d->rvals[0] : nullptr;
+}
+
+static Var *first_var(Var *v) {
+  while (Var *x = copied_from(v)) v = x;
   return v;
 }
 
@@ -251,7 +280,7 @@ static int reaching_def(Var *v, PNode *p) {
   for (int i = 0; i < vars.asvec.n; i++) {
     Var *v = vars.asvec.v[i];
     if (v->def == p) return 1;
-    if (v->def && v->def->code->kind == Code_MOVE) for (Var *x : v->def->rvals) vars.add(x);
+    if (Var *x = copied_from(v)) vars.add(x);
   }
   return 0;
 }
@@ -265,7 +294,7 @@ static int reaching_var(Var *v, Var *vv) {
   for (int i = 0; i < vars.asvec.n; i++) {
     Var *v = vars.asvec.v[i];
     if (v == vv) return 1;
-    if (v->def && v->def->code->kind == Code_MOVE) for (Var *x : v->def->rvals) vars.add(x);
+    if (Var *x = copied_from(v)) vars.add(x);
   }
   return 0;
 }
@@ -422,6 +451,15 @@ static void convert_to_move(Fun *f, PNode *p, int i) {
   p->rvals.n = 1;
 }
 
+// Control flow that leaves a body straight-line: a label, a goto, or an IF
+// whose condition folded to a constant (`if isinstance(x, object): return ..`
+// in `int.__add__`). With no other branch, a body that can return
+// (`fun_can_return`, which both matchers ask) runs its live sends once, in
+// order.
+static bool is_straight_control(PNode *n) {
+  return n->code->kind == Code_LABEL || n->code->kind == Code_GOTO || const_if_successor(n) >= 0;
+}
+
 // ---------------------------------------------------------------------------
 // Chain-aware matcher (issue 006 / Gap B): match a straight-line
 // sequence of >=2 primitive SENDs feeding a single reply. Each chain
@@ -432,15 +470,16 @@ static Vec<PNode *> *match_prim_chain(Fun *f) {
   Vec<PNode *> chain;
   PNode *reply = nullptr;
   for (PNode *n : f->fa_all_PNodes) {
-    if (!n->code || !n->live) continue;
+    if (!n->code || !n->live || !n->fa_live) continue;
     if (n->code->kind == Code_MOVE || n->code->kind == Code_NOP) continue;
+    if (is_straight_control(n)) continue;
     if (n->prim == prim_reply) {
       if (reply) return nullptr;  // multiple replies
       reply = n;
       continue;
     }
     if (n->code->kind == Code_SEND && is_closure_create(n)) continue;
-    if (n->code->kind != Code_SEND) return nullptr;  // label / if / goto / etc.
+    if (n->code->kind != Code_SEND) return nullptr;  // a real branch, etc.
     if (!n->prim || f->calls.get(n)) return nullptr;  // closure-call (Gap C)
     chain.add(n);
   }
@@ -639,7 +678,8 @@ static int inline_single_sends(FA *fa) {
     if (f->sym->is_generator || f->sym->is_async) continue;
     PNode *p = 0, *reply = 0;
     for (PNode *n : f->fa_all_PNodes) {
-      if (!n->code || n->code->kind == Code_MOVE || !n->live) continue;
+      if (!n->code || n->code->kind == Code_MOVE || !n->live || !n->fa_live) continue;
+      if (is_straight_control(n)) continue;
       // for (Var *v : n->rvals) { assert(v->live || v->constant); }
       if (n->prim == prim_reply) {
         if (!reply) {

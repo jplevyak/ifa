@@ -4557,7 +4557,7 @@ static void emit_send_call_impl(EmitCtx &ctx, PNode *pn) {
       }
       llvm::Value *callv = Builder->CreateCall(clf, cargs);
       if (res_slot && !callv->getType()->isVoidTy()) {
-        llvm::Value *cres = coerce(callv, res_ty);
+        llvm::Value *cres = slot_store_cast(callv, res_ty);  // ifa/228
         if (cres->getType() == res_ty) Builder->CreateStore(cres, res_slot);
       }
       Builder->CreateBr(merge_bb);
@@ -4886,6 +4886,14 @@ static void emit_send_call_impl(EmitCtx &ctx, PNode *pn) {
       // needed: `cfun` IS the callee, so every live formal (including
       // self, if any) is just an ordinary positional argument routed
       // from the call-site rvals.
+      // ifa/228: an arm's callee returns its OWN type; the result slot has
+      // the union's. `{None, int64}` is a two-word struct where one arm
+      // returns a pointer and another an int64.
+      auto store_result = [&](llvm::Value *callv) {
+        if (!res_slot || callv->getType()->isVoidTy()) return;
+        llvm::Value *cres = slot_store_cast(callv, res_ty);
+        if (cres->getType() == res_ty) Builder->CreateStore(cres, res_slot);
+      };
       auto emit_direct_call = [&](Fun *cfun) {
         llvm::Function *clf = TheModule->getFunction(cfun->cg_string);
         if (!clf) return;
@@ -4920,20 +4928,7 @@ static void emit_send_call_impl(EmitCtx &ctx, PNode *pn) {
           cai++;
         }
         if (!cargs_ok) return;
-        llvm::Value *callv = Builder->CreateCall(clf, cargs);
-        if (res_slot && !callv->getType()->isVoidTy()) {
-          llvm::Value *cres = callv;
-          if (llvm::Value *a = nil_scalar_adapt(cres, res_ty)) cres = a;  // issues/048
-          if (cres->getType() != res_ty) {
-            if (cres->getType()->isIntegerTy() && res_ty->isIntegerTy())
-              cres = Builder->CreateSExtOrTrunc(cres, res_ty);
-            else if (cres->getType()->isPointerTy() && res_ty->isIntegerTy())
-              cres = Builder->CreatePtrToInt(cres, res_ty);
-            else if (cres->getType()->isIntegerTy() && res_ty->isPointerTy())
-              cres = Builder->CreateIntToPtr(cres, res_ty);
-          }
-          if (cres->getType() == res_ty) Builder->CreateStore(cres, res_slot);
-        }
+        store_result(Builder->CreateCall(clf, cargs));
       };
       if (nil_fn) {
         // Null test first: selects the None method and keeps the
@@ -4983,20 +4978,7 @@ static void emit_send_call_impl(EmitCtx &ctx, PNode *pn) {
           nai++;
         }
         if (nargs.size() == nft->getNumParams()) {
-          llvm::Value *ncall = Builder->CreateCall(nlf, nargs);
-          if (res_slot && !nlf->getReturnType()->isVoidTy()) {
-            llvm::Value *nres = ncall;
-            if (llvm::Value *a = nil_scalar_adapt(nres, res_ty)) nres = a;  // issues/048
-            if (nres->getType() != res_ty) {
-              if (nres->getType()->isIntegerTy() && res_ty->isIntegerTy())
-                nres = Builder->CreateSExtOrTrunc(nres, res_ty);
-              else if (nres->getType()->isPointerTy() && res_ty->isIntegerTy())
-                nres = Builder->CreatePtrToInt(nres, res_ty);
-              else if (nres->getType()->isIntegerTy() && res_ty->isPointerTy())
-                nres = Builder->CreateIntToPtr(nres, res_ty);
-            }
-            if (nres->getType() == res_ty) Builder->CreateStore(nres, res_slot);
-          }
+          store_result(Builder->CreateCall(nlf, nargs));
         }
         Builder->CreateBr(merge_bb);
         Builder->SetInsertPoint(nonnull_bb);
@@ -5100,10 +5082,10 @@ static void emit_send_call_impl(EmitCtx &ctx, PNode *pn) {
           param_tys.push_back(pt);
           cargs.push_back(cval);
         }
-        llvm::FunctionType *fty =
-            llvm::FunctionType::get(res_ty ? res_ty : llvm::Type::getVoidTy(*TheContext), param_tys, false);
-        llvm::Value *callv = Builder->CreateCall(fty, fnptr, cargs);
-        if (res_slot) Builder->CreateStore(callv, res_slot);
+        llvm::Function *cllf = cfun->cg_string ? TheModule->getFunction(cfun->cg_string) : nullptr;
+        llvm::Type *cret = cllf ? cllf->getReturnType() : res_ty ? res_ty : llvm::Type::getVoidTy(*TheContext);
+        llvm::FunctionType *fty = llvm::FunctionType::get(cret, param_tys, false);
+        store_result(Builder->CreateCall(fty, fnptr, cargs));
         Builder->CreateBr(merge_bb);
         Builder->SetInsertPoint(next_bb);
       }
