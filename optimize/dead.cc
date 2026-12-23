@@ -439,6 +439,13 @@ static void mark_live_pnodes(FA *fa) {
               for (PNode *x : f->fa_all_PNodes)  // potentially expensive
                   if (x->live) if (x->dom->is_dominated_by(p->dom))
                       for (PNode *s : p->cfg_succ) if (!x->dom->is_dominated_by(s->dom)) goto Live;
+              // The rule above misses a block another branch also reaches:
+              // in `if a or b: S`, b's test does not dominate S, yet S runs
+              // or not by it. S is control dependent on p exactly when p is
+              // in S's reverse dominance frontier.
+              if (p->rdom)
+                for (PNode *x : f->fa_all_PNodes)
+                  if (x->live && x->rdom && x->rdom->front.in(p->rdom)) goto Live;
               break;
           }
         continue;  // handle fall through non-live

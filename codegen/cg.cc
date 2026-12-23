@@ -3464,14 +3464,15 @@ static void write_c_pnode(FILE *fp, FA *fa, Fun *f, PNode *n, Vec<PNode *> &done
     case Code_IF:
       if (n->live && n->fa_live) {
         int only_succ = cg_const_if_successor(fa, n);
-        if (only_succ == 0) {
-          do_phy_nodes(fp, n, 0);
-          do_phi_nodes(fp, n, 0);
-          if (done.set_add(n->cfg_succ[0])) write_c_pnode(fp, fa, f, n->cfg_succ[0], done);
-        } else if (only_succ == 1) {
-          do_phy_nodes(fp, n, 1);
-          do_phi_nodes(fp, n, 1);
-          if (done.set_add(n->cfg_succ[1])) write_c_pnode(fp, fa, f, n->cfg_succ[1], done);
+        if (only_succ == 0 || only_succ == 1) {
+          do_phy_nodes(fp, n, only_succ);
+          do_phi_nodes(fp, n, only_succ);
+          // The taken block may be another branch's target too (the tests of
+          // an `and` / `or`) and written already: jump to it.
+          if (done.set_add(n->cfg_succ[only_succ]))
+            write_c_pnode(fp, fa, f, n->cfg_succ[only_succ], done);
+          else
+            emit_goto_or_trap(fp, n, n->cfg_succ[only_succ], n->code->label[only_succ]->id);
         } else {
           // ifa/049: after a call that can only raise, FA keeps only the
           // exception check's pending branch. The other one never runs; emit
