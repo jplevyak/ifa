@@ -1864,6 +1864,28 @@ static int c_prim_sizeof(FILE *fp, FA *fa, Fun *f, PNode *n) {
 static int c_prim_typeof(FILE *fp, FA *fa, Fun *f, PNode *n) {
   if (n->prim->index == P_prim_has_attr) return c_prim_has_attr(fp, f, n);
   if (n->prim->index == P_prim_to_symbol) return 1;  // a symbol: compile time only (issues/219)
+  if (n->prim->index == P_prim_issubclass) {
+    if (!n->lvals.n || !n->lvals[0]->live || !cg_get_string(n->lvals[0])) return 1;
+    Vec<Sym *> subs;
+    cchar *why;
+    int decided = cg_issubclass_plan(n, subs, &why);
+    if (why) codegen_fail(n, "issubclass cannot be compiled: %s (issues/234)", why);
+    fprintf(fp, "  %s = ", cg_get_string(n->lvals[0]));
+    if (decided >= 0)
+      fprintf(fp, "%d;\n", decided);
+    else {
+      cchar *x = cg_get_string(n->rvals[2]);
+      for (int i = 0; i < subs.n; i++) {
+        fprintf(fp, "%s(void *)%s == ", i ? " || " : "", x);
+        if (Sym *c = cg_class_value_of(subs[i]))
+          fprintf(fp, "(void *)&%s", cg_class_object_name(c));
+        else
+          fprintf(fp, "(void *)(intptr_t)%d", 2 * subs[i]->id + 1);
+      }
+      fputs(";\n", fp);
+    }
+    return 1;
+  }
   if (n->prim->index != P_prim_typeof && n->prim->index != P_prim_class_name) return 0;
   int o = (n->rvals.v[0]->sym == sym_primitive) ? 2 : 1;
   Var *x = n->rvals[o];

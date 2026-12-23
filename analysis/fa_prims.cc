@@ -362,6 +362,24 @@ static bool period_bindings(PNode *p, EntrySet *es, AVar *result, Vec<AVar *> &f
   return may_unset;
 }
 
+// Whether instances of `inst` are instances of the class operand of
+// isinstance or issubclass. pyc issues/224: the operand may be a TUPLE of
+// classes (`isinstance(x, NUM)` with `NUM = (int, float)`), nested as CPython
+// allows: some class in it accepts. Testing the tuple's own sym as a class
+// answered False for every x.
+static bool class_operand_accepts(CreationSet *cls, Sym *inst, int depth = 0) {
+  if (!cls || !cls->sym) return false;
+  if (is_tuple_instance_cs(cls)) {
+    if (depth > 8) return false;
+    for (AVar *ev : cls->vars)
+      if (ev && ev->out)
+        for (CreationSet *c : ev->out->sorted)
+          if (class_operand_accepts(c, inst, depth + 1)) return true;
+    return false;
+  }
+  return cls->sym->meta_type && cls->sym->meta_type->implementors.in(inst);
+}
+
 void add_prim_send_constraints(PNode *p, EntrySet *es, AVar *result, int o) {
 switch (p->prim->index) {
       default:
@@ -741,26 +759,10 @@ switch (p->prim->index) {
           update_gen(result, forced);
           break;
         }
-        // pyc issues/224: the class operand may be a TUPLE of classes
-        // (`isinstance(x, NUM)` with `NUM = (int, float)`), nested as
-        // CPython allows: x is an instance when some class in it accepts x.
-        // Testing the tuple's own sym as a class answered False for every x.
-        auto accepts = [&](auto &self, CreationSet *cls, CreationSet *inst, int depth) -> bool {
-          if (!cls || !cls->sym) return false;
-          if (is_tuple_instance_cs(cls)) {
-            if (depth > 8) return false;
-            for (AVar *ev : cls->vars)
-              if (ev && ev->out)
-                for (CreationSet *c : ev->out->sorted)
-                  if (self(self, c, inst, depth + 1)) return true;
-            return false;
-          }
-          return cls->sym->meta_type && cls->sym->meta_type->implementors.in(inst->sym->type);
-        };
         AType *rtype = fa->type_world.bottom_type;
         for (CreationSet *cs1 : thing1->out->sorted) {
           for (CreationSet *cs2 : thing2->out->sorted) {
-            if (accepts(accepts, cs2, cs1, 0))
+            if (class_operand_accepts(cs2, cs1->sym->type))
               rtype = type_union(rtype, fa->type_world.true_type);
             else
               rtype = type_union(rtype, fa->type_world.false_type);
@@ -775,7 +777,10 @@ switch (p->prim->index) {
         AType *rtype = fa->type_world.bottom_type;
         for (CreationSet *cs1 : thing1->out->sorted) {
           for (CreationSet *cs2 : thing2->out->sorted) {
-            if (cs2->sym->type->implementors.in(cs1->sym->type))
+            // None is not a class: CPython's TypeError, refused at codegen
+            // if it can get here.
+            Sym *c = cs1->sym->is_meta_type ? cs1->sym->meta_type : nullptr;
+            if (c && class_operand_accepts(cs2, c))
               rtype = type_union(rtype, fa->type_world.true_type);
             else
               rtype = type_union(rtype, fa->type_world.false_type);

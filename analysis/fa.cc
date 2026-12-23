@@ -4103,6 +4103,7 @@ static void add_pnode_constraints(PNode *p, EntrySet *es, Vec<PNode *> &done) {
       // pyc issues/226: `isinstance(x, (A, B))`, a disjunction of tests.
       AType *narrow_classes = nullptr;
       bool narrow_any_exact = true;
+      bool side_waits = false;  // the operand is this contour's: see skip_true
       Var *any_operand = nullptr;
       Var *operand_var = nullptr;
       Var *type_var = nullptr;
@@ -4222,6 +4223,7 @@ static void add_pnode_constraints(PNode *p, EntrySet *es, Vec<PNode *> &done) {
         AType *tt = fa->type_world.bottom_type;
         AType *ft = fa->type_world.bottom_type;
         if (narrow_classes) {
+          side_waits = operand_av->contour == (void *)es;  // else its next type resumes nothing here
           operand_av->gates_narrowed_if = 1;
           Vec<PNode *> *gp = narrowed_if_gates.get(operand_av);
           if (!gp) narrowed_if_gates.put(operand_av, (gp = new Vec<PNode *>));
@@ -4325,9 +4327,10 @@ static void add_pnode_constraints(PNode *p, EntrySet *es, Vec<PNode *> &done) {
       // condition's bool cannot: one with nothing on it is not walked (yet;
       // the operand's next type resumes this IF). `if not isinstance(node,
       // (A, B)): raise` with only A and B reaching it never raises.
-      bool skip_true = narrow_classes && narrow_true_pred != RP_None && narrow_true_type == fa->type_world.bottom_type;
+      bool skip_true =
+          side_waits && narrow_true_pred != RP_None && narrow_true_type == fa->type_world.bottom_type;
       bool skip_false =
-          narrow_classes && narrow_false_pred != RP_None && narrow_false_type == fa->type_world.bottom_type;
+          side_waits && narrow_false_pred != RP_None && narrow_false_type == fa->type_world.bottom_type;
       if (!skip_true && type_intersection(b, fa->type_world.true_type) != fa->type_world.bottom_type) {
         for (PNode *n : p->phy) {
           AVar *vv = make_AVar(n->rvals[0], es);
@@ -4415,12 +4418,16 @@ static bool constant_key_read(PNode *call, Var **recv, Sym **sel, Sym **key) {
 
 // The value `v` is a copy of: back through moves and phy splits (a phy's
 // copies are the value it splits). In SSU form the root has one definition.
+// A load of a global, or of an outer function's variable, is its own root:
+// the variable can be stored between two loads, so they are two values.
 static Var *value_root(Var *v) {
   for (int hops = 0; v && hops < 256; hops++) {
     PNode *d = v->def;
     if (!d) return v;
     if (d->code && d->code->kind == Code_MOVE && d->rvals.n == 1 && d->lvals.n == 1 && d->lvals[0] == v) {
-      v = d->rvals[0];
+      Var *from = d->rvals[0];
+      if (from->sym && v->sym && from->sym->nesting_depth != v->sym->nesting_depth) return v;
+      v = from;
       continue;
     }
     PNode *src = nullptr;

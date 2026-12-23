@@ -2841,6 +2841,28 @@ static bool emit_send_strcat(EmitCtx &ctx, PNode *pn) {
 static bool emit_send_typeof(EmitCtx &ctx, PNode *pn) {
   if (pn->prim && pn->prim->index == P_prim_has_attr) return emit_has_attr(ctx, pn);  // issues/219
   if (pn->prim && pn->prim->index == P_prim_to_symbol) return true;  // a symbol: compile time only
+  if (pn->prim && pn->prim->index == P_prim_issubclass) {
+    if (!pn->lvals.n || !pn->lvals[0]->live) return true;
+    Vec<Sym *> subs;
+    cchar *why;
+    int decided = cg_issubclass_plan(pn, subs, &why);
+    if (why) codegen_fail(pn, "issubclass cannot be compiled: %s (issues/234)", why);
+    llvm::Value *res = Builder->getInt1(decided == 1);
+    if (decided < 0) {
+      llvm::Value *x = value_for_var(ctx, pn->rvals[2]);
+      if (!x) return true;
+      for (Sym *s : subs) {
+        Sym *c = cg_class_value_of(s);
+        llvm::Value *k = c ? (llvm::Value *)get_class_object_global(c)
+                           : llvm::ConstantExpr::getIntToPtr(Builder->getInt64(2 * s->id + 1), x->getType());
+        res = Builder->CreateOr(res, Builder->CreateICmpEQ(x, k), "issubclass");
+      }
+    }
+    llvm::Type *ty = sym_to_llvm_type(pn->lvals[0]->type);
+    if (ty && ty != res->getType() && ty->isIntegerTy()) res = Builder->CreateZExtOrTrunc(res, ty);
+    put_result(ctx, pn->lvals[0], res);
+    return true;
+  }
   if (!pn->prim || (pn->prim->index != P_prim_typeof && pn->prim->index != P_prim_class_name)) return false;
   int o = (pn->rvals.v[0]->sym == sym_primitive) ? 2 : 1;
   Var *x = pn->rvals[o];

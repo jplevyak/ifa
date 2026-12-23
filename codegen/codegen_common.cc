@@ -549,6 +549,42 @@ int cg_isinstance_plan(PNode *pn, bool &nil_test, bool &guard_null, Vec<Sym *> &
 }
 
 // See codegen_common.h.
+int cg_issubclass_plan(PNode *pn, Vec<Sym *> &subclasses, cchar **why) {
+  *why = nullptr;
+  auto class_of = [](Sym *s) { return s && s->is_meta_type && s->meta_type ? s->meta_type : s; };
+  Var *cv = pn->rvals[2], *bv = pn->rvals[3];
+  Vec<Sym *> members, bases;
+  if (Sym *t = cv->type) {
+    if (t->type_kind == Type_SUM) {
+      for (Sym *m : t->has) if (m) members.add(m);
+    } else
+      members.add(t);
+  }
+  if (bv->type && bv->type->type_kind == Type_SUM) {
+    *why = "the second argument may be one of several classes";
+    return -1;
+  }
+  isinstance_class_types(bv->sym, bv->type, bases, 0);
+  int no = 0;
+  for (Sym *m : members) {
+    if (!m->is_meta_type && !(cv->sym && cv->sym->type_kind == Type_RECORD)) {
+      *why = m == sym_nil_type ? "the first argument may be None" : "the first argument may not be a class";
+      return -1;
+    }
+    Sym *c = class_of(m);
+    bool yes = false;
+    for (Sym *b : bases)
+      if (class_of(b)->implementors.in(c)) yes = true;
+    if (yes)
+      subclasses.add(c);
+    else
+      ++no;
+  }
+  if (!members.n) *why = "the first argument has no type";
+  return !subclasses.n ? 0 : !no ? 1 : -1;
+}
+
+// See codegen_common.h.
 void cg_fail_unrepresentable_container_union(Sym *outer, Sym *fn_sym, cchar *path, int line) {
   char un[512];
   un[0] = 0;

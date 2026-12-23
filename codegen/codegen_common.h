@@ -93,6 +93,11 @@ Sym *cg_typeof_plan(Sym *xtype, bool *by_tag, cchar **why);
 // names a class, or is one class (its name is a constant), else *dynamic when c is a union of
 // user classes (read from the class object); null with a reason otherwise.
 Sym *cg_class_name_plan(Var *c, bool *dynamic, cchar **why);
+// How `issubclass(c, B)`, or with a tuple of classes, reads at run time
+// (pyc issues/234): 0 or 1 when every class c may be answers alike, else -1
+// with the classes c may be that are subclasses. c is compared with each: a
+// class value is one object. A reason in *why when it cannot be compiled.
+int cg_issubclass_plan(PNode *pn, Vec<Sym *> &subclasses, cchar **why);
 // ifa/206 step 2: a class whose clones must be told apart at run time.
 // Clones share their family's tag until a field READ through a union
 // receiver finds two of them disagreeing in layout or representation at the
