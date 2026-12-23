@@ -392,11 +392,10 @@ void Matcher::pattern_match_arg(Sym *type, MPosition *cp, Vec<Fun *> &test, Vec<
   Vec<PMatch *> matches;
   Vec<MPosition *> positions;
   for (Fun *f : test) if (f) {
-    if (facp) {
-      PMatch *m = match_map.get(f);
-      cp = facp ? to_formal(cp, m) : cp;
-    }
-    Sym *a = f->arg_syms.get(cp);
+    // Each candidate maps the actual's own position: assigning the result to
+    // `cp` tested every later candidate at an earlier one's formal, so which
+    // candidates survived a keyword call depended on the set's order.
+    Sym *a = f->arg_syms.get(facp ? to_formal(cp, match_map.get(f)) : cp);
     if (!a) {
       if (f->is_varargs) result.set_add(f);
       continue;
