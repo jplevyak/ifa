@@ -736,6 +736,9 @@ llvm::Value *value_for_var(EmitCtx &ctx, Var *v) {
   if (Sym *k = get_constant(v))
     if (k->is_meta_type)
       if (Sym *c = cg_class_value_of(k)) return get_class_object_global(c);
+  if (int id = cg_builtin_class_id(v))
+    return llvm::ConstantExpr::getIntToPtr(llvm::ConstantInt::get(llvm::Type::getInt64Ty(*TheContext), id),
+                                           llvm::PointerType::getUnqual(*TheContext));
   // The None value itself is a constant, whatever its Var's slot: the C
   // backend names it `nullptr` before anything else. A Var whose sym is
   // None can be typed by the union it reaches ({None, int}, issues/048), and
@@ -2848,7 +2851,7 @@ static bool emit_send_typeof(EmitCtx &ctx, PNode *pn) {
   if (pn->prim->index == P_prim_class_name) {
     Sym *c = cg_class_name_plan(x, &by_tag, &why);
     if (c)
-      put_result(ctx, r, materialize_pyc_string(c->name));
+      put_result(ctx, r, materialize_pyc_string(if1->callback->class_display_name(c)));
     else if (by_tag) {
       llvm::Value *cls = value_for_var(ctx, x);
       if (!cls) return true;
@@ -3880,8 +3883,8 @@ bool emit_send_primitive(EmitCtx &ctx, PNode *pn) {
     if (pn->rvals.n >= 3) {
       Var *v = pn->rvals.v[2];
       char buf[256];
-      if (v && v->type && v->type->is_meta_type && v->type->name) {
-        snprintf(buf, sizeof(buf), "<class '%s'>", v->type->name);
+      if (Sym *c = cg_builtin_class_named(v)) {
+        snprintf(buf, sizeof(buf), "<class '%s'>", if1->callback->class_display_name(c));
       } else {
         snprintf(buf, sizeof(buf), "<instance>");
       }

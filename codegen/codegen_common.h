@@ -69,6 +69,14 @@ cchar *cg_tag_name(Sym *t);
 // returns the class a meta Sym or class Sym denotes as a value, or null when
 // it is not a user class (builtin classes have no class object yet).
 Sym *cg_class_value_of(Sym *s);
+// The class a Var holds as a value, builtin or not, when it can be only one.
+Sym *cg_builtin_class_named(Var *v);
+// The value of a builtin class used as a value (`x = list`, `[int, str]`, an
+// operand of `is`), or 0 when `v` holds none. Such a class has no class
+// object (cg_class_value_of). Its value is an odd integer per class: never
+// null (a class is truthy), never an object's address, and equal only to
+// itself. The Var names the class or its meta sym, or FA folded it to one.
+int cg_builtin_class_id(Var *v);
 // issues/220: the kind a `make` builds. A type named in place, or, when the
 // operand is a class value (a constructor's `cls`), that class: each
 // contour sees one class, the analysis having split it per argument type.

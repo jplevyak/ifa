@@ -191,6 +191,10 @@ class IFACallbacks : public gc {
   // Must be conservative: an unrecognized pattern or unresolved call
   // info returns nullptr, never a forced (and possibly wrong) type.
   virtual AType *provably_constant_isinstance(AVar *operand_av, EntrySet *es, PNode *send_pnode) { return nullptr; }
+  // issues/229: the name of class `s` as the LANGUAGE spells it (`__name__`,
+  // a class's repr). ifa's own names are the representation's: the class of
+  // 3 is `int64` here and `int` in Python.
+  virtual cchar *class_display_name(Sym *s);  // default: its name (fa_prims.cc)
   // issues/175: does `f` resume a generator body (run it to its next
   // yield) by a means FA has no edge for -- a runtime call? An exception a
   // generator body raises leaves through whatever resumed it, not through

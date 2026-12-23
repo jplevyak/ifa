@@ -375,6 +375,7 @@ static void cg_sprint_imm(char *ss, size_t n, Immediate &imm) {
 static cchar *c_rhs(Var *v) {
   if (!v->sym->is_fun) {
     if (!cg_get_string(v)) {
+      if (cchar *bc = cg_builtin_class_value(v)) return bc;
       // A constant-folded Var has no backing C variable -- its
       // consumers are expected to inline the literal. That
       // includes `return <result>` in a function called
@@ -1873,8 +1874,9 @@ static int c_prim_typeof(FILE *fp, FA *fa, Fun *f, PNode *n) {
   if (n->prim->index == P_prim_class_name) {
     Sym *c = cg_class_name_plan(x, &by_tag, &why);
     if (c) {
-      char *e = escape_string(c->name, (int)strlen(c->name));
-      fprintf(fp, "  %s = _CG_String_n(%s,%d);\n", cg_get_string(r), e, (int)strlen(c->name));
+      cchar *nm = if1->callback->class_display_name(c);
+      char *e = escape_string(nm, (int)strlen(nm));
+      fprintf(fp, "  %s = _CG_String_n(%s,%d);\n", cg_get_string(r), e, (int)strlen(nm));
     } else if (by_tag)
       fprintf(fp, "  %s = _CG_String(((_CG_TypeObject *)(void *)%s)->name);\n", cg_get_string(r), cg_get_string(x));
     else
@@ -2345,11 +2347,12 @@ class CBackendEmitter : public VirtualCGEmitter {
   bool emit_send_is(PNode *pn) override {
     if (pn->prim->index == P_prim_is && pn->rvals.n >= 4) {
       if (pn->lvals.n && cg_get_string(pn->lvals[0])) {
-        cchar *lhs = cg_get_string(pn->rvals[2]);
-        if (!lhs) lhs = cg_builtin_class_value(pn->rvals[2]);
+        // The class value first: a numeric class's own string is its C type.
+        cchar *lhs = cg_builtin_class_value(pn->rvals[2]);
+        if (!lhs) lhs = cg_get_string(pn->rvals[2]);
         if (!lhs) lhs = cg_get_string(pn->rvals[2]->sym);
-        cchar *rhs = cg_get_string(pn->rvals[3]);
-        if (!rhs) rhs = cg_builtin_class_value(pn->rvals[3]);
+        cchar *rhs = cg_builtin_class_value(pn->rvals[3]);
+        if (!rhs) rhs = cg_get_string(pn->rvals[3]);
         if (!rhs) rhs = cg_get_string(pn->rvals[3]->sym);
         // A numeric operand (bool/int/float) is a value, not a pointer:
         // compare it as one. Casting a `_CG_bool` or `_CG_int64` to
@@ -2588,6 +2591,13 @@ class CBackendEmitter : public VirtualCGEmitter {
     for (int i = start; i < pn->rvals.n; i++) {
       cchar *s = cg_get_string(pn->rvals[i]);
       if (!s) s = cg_get_string(pn->rvals[i]->sym);
+      // The type operand of a coercion is written as a C type, not as the
+      // class value the same Var is anywhere else (cg_builtin_class_value).
+      if (pn->prim->index == P_prim_coerce && i == start && pn->rvals.n - start == 2) {
+        Sym *t = unalias_type(pn->rvals[i]->sym);
+        if (t && t->is_meta_type && t->meta_type) t = t->meta_type;
+        if (t && t->num_kind) s = c_type(t);
+      }
       assert(s);
       if (comma) fprintf(fp, ", ");
       comma = 1;
@@ -2689,6 +2699,7 @@ class CBackendEmitter : public VirtualCGEmitter {
           actual = pn->rvals[i] ? pn->rvals[i]->type : nullptr;
         }
         if (!actual || !actual->num_kind) continue;
+        if (!clo && cg_builtin_class_value(pn->rvals[i])) continue;  // `int` itself, not a number
         arg_mismatch = true;
         break;
       }
@@ -3955,26 +3966,12 @@ static void build_type_strings(FILE *fp, FA *fa, Vec<Var *> &globals) {
       fprintf(fp, "_CG_TUPLE_TO_LIST_FUN(%d, %d);\n", s->id, s->has.n);
   }
 }
-// A builtin class used as a value (`x = list`, `list` folded into a call
-// by FA, an operand of `is`) has no class object (cg_class_value_of), and
-// was printed as its bare name, undeclared in C. Its value is an odd
-// integer per class: never null (a class is truthy), never an object's
-// address, equal only to itself, and writable at any use without a
-// declaration. The Var is the class's meta sym, or the class sym itself
-// (`list` written directly), typed by the meta or by the class.
+// cg_builtin_class_id, as C text; nullptr for any other Var.
 cchar *cg_builtin_class_value(Var *v) {
-  Sym *s = unalias_type(v->sym);
-  if (!s || cg_class_value_of(s)) return nullptr;
-  // A numeric type's bare name is also its C typedef, which coercion
-  // writes as a type (`_CG_prim_coerce(int64, x)`); those stay names.
-  Sym *base = s->is_meta_type && s->meta_type ? s->meta_type : s;
-  if (base->num_kind) return nullptr;
-  if (!(s->is_meta_type ||
-        (s->type_kind != Type_NONE && s->meta_type && v->type && (v->type->is_meta_type || v->type == s))))
-    return nullptr;
-  Sym *k = s->is_meta_type && s->meta_type ? s->meta_type : s;
+  int id = cg_builtin_class_id(v);
+  if (!id) return nullptr;
   char ss[100];
-  snprintf(ss, sizeof(ss), "((_CG_any)(intptr_t)%d)", 2 * k->id + 1);
+  snprintf(ss, sizeof(ss), "((_CG_any)(intptr_t)%d)", id);
   return dupstr(ss);
 }
 

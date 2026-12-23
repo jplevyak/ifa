@@ -306,6 +306,29 @@ Sym *cg_class_value_of(Sym *s) {
   return f;
 }
 
+Sym *cg_builtin_class_named(Var *v) {
+  if (!v) return nullptr;
+  if (v->type && v->type->is_meta_type) return v->type->meta_type;
+  // `print(int)`: the Var names the class, and is typed by it.
+  Sym *s = unalias_type(v->sym);
+  return s && s->type_kind != Type_NONE && !s->is_constant && s->meta_type && s->name ? s : nullptr;
+}
+
+int cg_builtin_class_id(Var *v) {
+  if (!v || !v->sym) return 0;
+  Sym *s = unalias_type(v->sym);
+  if (!s) return 0;
+  bool names_class = s->is_meta_type || (s->type_kind != Type_NONE && s->meta_type && v->type &&
+                                         (v->type->is_meta_type || unalias_type(v->type) == s));
+  if (!names_class) {
+    s = get_constant(v);
+    if (!s || !s->is_meta_type) return 0;
+  }
+  if (cg_class_value_of(s)) return 0;
+  Sym *k = s->is_meta_type && s->meta_type ? s->meta_type : s;
+  return 2 * k->id + 1;
+}
+
 Sym *cg_make_kind(PNode *n) {
   Sym *k = n->rvals[2]->sym;
   if (k->is_meta_type && k->meta_type) return k->meta_type;  // the value, propagated as a constant

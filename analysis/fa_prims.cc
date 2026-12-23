@@ -24,6 +24,8 @@
 
 #include "ifadefs.h"
 
+cchar *IFACallbacks::class_display_name(Sym *s) { return s->name; }
+
 #include <algorithm>
 #include <map>
 #include <set>
@@ -715,6 +717,13 @@ switch (p->prim->index) {
           if (overlap) break;
         }
         AType *rtype = overlap ? fa->type_world.bool_type : fa->type_world.false_type;
+        // issues/229: a class VALUE is one object, so when each side can only
+        // be that one, they are the same. The scalar classes have no run-time
+        // class object to compare.
+        if (overlap && thing1->out == thing2->out && thing1->out->sorted.n == 1) {
+          Sym *s = thing1->out->sorted[0]->sym;
+          if (s && s->is_meta_type && thing1->out == make_class_value_type(s)) rtype = fa->type_world.true_type;
+        }
         update_gen(result, rtype);
         break;
       }
@@ -957,7 +966,10 @@ switch (p->prim->index) {
             type_violation(ATypeViolation_kind::PRIMITIVE_ARGUMENT, t, make_abstract_type(cs->sym), result);
             continue;
           }
-          rtype = type_union(rtype, make_class_value_type(cs->sym->meta_type));
+          // issues/229: a constant's class is its type's. The constant's own
+          // meta_type is itself, so `type(3)` was the value 3.
+          Sym *t1 = unalias_type(cs->sym->is_constant ? cs->sym->type : cs->sym);
+          rtype = type_union(rtype, make_class_value_type(t1->meta_type));
         }
         update_gen(result, rtype);
         flow_causality(p, es, t, result);  // issues/219: a demand on the class reaches x
@@ -1020,7 +1032,7 @@ switch (p->prim->index) {
             type_violation(ATypeViolation_kind::PRIMITIVE_ARGUMENT, t, make_abstract_type(cs->sym), result);
           else if (cs && cs->sym && cs->sym->meta_type && cs->sym->meta_type->name) {
             // One constant per class: a class's name is known.
-            cchar *nm = cs->sym->meta_type->name;
+            cchar *nm = if1->callback->class_display_name(cs->sym->meta_type);
             update_gen(result, string_constant_type(nm, (int)strlen(nm)));
           } else
             update_gen(result, fa->type_world.string_type);
