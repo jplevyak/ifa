@@ -1649,7 +1649,14 @@ static int check_split(AEdge *e, Vec<AEdge *> &ees, EntrySet *avoid = nullptr) {
     // Issue 035: hash-set Vec — copy_AEdge creation order (edge
     // ids, schedule) must not follow heap layout.
     Vec<EntrySet *> sorted_ess;
-    for (EntrySet *es : *ess) if (es && es != avoid) sorted_ess.add(es);
+    for (EntrySet *es : *ess) if (es && es != avoid) {
+      // ifa/225: a split detaching `e` has converged types to judge the route
+      // by. Two recorded routes otherwise hand the edge to each other for
+      // ever: `avoid` vetoes only the one being left, and the split never
+      // takes effect.
+      if (avoid && edge_type_compatible_with_entry_set(e, es) != 1) continue;
+      sorted_ess.add(es);
+    }
     qsort_by_id(sorted_ess);
     // Bind the edge to ONE recorded ES (the canonical first), not a
     // COPY per recorded ES: argument types haven't flowed at bind
@@ -5944,10 +5951,20 @@ static void initialize_pass() {
   for (int i = 0; i < fa->export_edges.n; i++) refresh_export_edge(i);
 }
 
+// ifa/225: `out_edges` is a hash set. Which edge of a cycle is the BACK edge
+// depends on the visit order, and record_backedges routes on it, so walk in
+// id order: the answer must not move when unrelated ids do.
+static void sorted_out_edges(EntrySet *es, Vec<AEdge *> &out) {
+  for (AEdge *e : es->out_edges) if (e) out.add(e);
+  qsort_by_id(out);
+}
+
 static void mark_es_backedges(EntrySet *es, Accum<EntrySet *> &ess) {
   ess.add(es);
   es->dfs_color = DFS_grey;
-  for (AEdge *e : es->out_edges) if (e) {
+  Vec<AEdge *> out;
+  sorted_out_edges(es, out);
+  for (AEdge *e : out) {
     if (e->to->dfs_color == DFS_white)
       mark_es_backedges(e->to, ess);
     else {
@@ -5987,7 +6004,9 @@ static void mark_es_cs_backedges(CreationSet *cs, Accum<EntrySet *> &ess, Accum<
 static void mark_es_cs_backedges(EntrySet *es, Accum<EntrySet *> &ess, Accum<CreationSet *> &css) {
   ess.add(es);
   es->dfs_color = DFS_grey;
-  for (AEdge *e : es->out_edges) if (e) {
+  Vec<AEdge *> out;
+  sorted_out_edges(es, out);
+  for (AEdge *e : out) {
     EntrySet *es_succ = e->to;
     if (es_succ->dfs_color == DFS_white)
       mark_es_cs_backedges(es_succ, ess, css);
