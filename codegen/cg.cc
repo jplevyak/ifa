@@ -369,6 +369,14 @@ static void cg_sprint_imm(char *ss, size_t n, Immediate &imm) {
     snprintf(ss, n, "(-9223372036854775807LL - 1)");
     return;
   }
+  // A literal past int is a C `long`; int64 is `long long`, and the
+  // {None, int64} type refuses a `long` (a stray NULL is one). -2147483648
+  // is one too: C reads it as minus 2147483648. (issues/241)
+  if (imm.const_kind == IF1_NUM_KIND_INT && imm.num_index == IF1_INT_TYPE_64 &&
+      (imm.v_int64 > INT32_MAX || imm.v_int64 <= INT32_MIN)) {
+    snprintf(ss, n, "%lldLL", (long long)imm.v_int64);
+    return;
+  }
   sprint_imm(ss, n, imm);
 }
 

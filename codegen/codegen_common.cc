@@ -3520,11 +3520,6 @@ static int cg_entry_width(Sym *s, int k, CGRepr *r = nullptr) {
   return m.width;
 }
 
-static bool cg_entry_is_float(Sym *s, int k) {
-  CGRepr r = {CGRepr::UNTYPED, 8};
-  return cg_entry_width(s, k, &r) > 0 && r.is_float();
-}
-
 // Where `s`'s member `i` lives: in the shared region (true; `*rel` counts
 // entries after the TAIL) or in the prefix (false; `*rel` is its entry).
 static int cg_layout_tail_pos(Sym *s) {
@@ -3621,11 +3616,21 @@ cchar *cg_layout_mismatch(Sym *a, Sym *b, int slot, int *at) {
   return nullptr;
 }
 
-// Is `b`'s entry at the position of `a`'s member `slot` a float exactly
-// when `a`'s member is?
-bool cg_layout_float_agrees(Sym *a, Sym *b, int slot) {
+// Does `b`'s entry at the position of `a`'s member `slot` hold the same kind
+// of value? A float only with a float, and an integer not with a pointer,
+// None being one: a clone whose field is always None and one whose field is
+// an int are equally wide, and `s.stop` read through the first's layout gave
+// None for the second's 1 (issues/241). An entry nothing is known of agrees
+// with either.
+bool cg_layout_kind_agrees(Sym *a, Sym *b, int slot) {
   int kb = cg_layout_peer_entry(a, b, slot);
-  return kb >= 0 && cg_entry_is_float(a, cg_layout_pos(a, slot)) == cg_entry_is_float(b, kb);
+  if (kb < 0) return false;
+  CGRepr ra = {CGRepr::UNTYPED, 8}, rb = ra;
+  bool la = cg_entry_width(a, cg_layout_pos(a, slot), &ra) > 0, lb = cg_entry_width(b, kb, &rb) > 0;
+  if ((la && ra.is_float()) != (lb && rb.is_float())) return false;
+  if (!la || !lb) return true;
+  return !((ra.kind == CGRepr::INT && rb.kind == CGRepr::POINTER) ||
+           (ra.kind == CGRepr::POINTER && rb.kind == CGRepr::INT));
 }
 
 // ifa/206 step 2. The members of union `recv` that have field `symbol`
@@ -3649,7 +3654,7 @@ static bool cg_field_compatible(Sym *a, int sa, Sym *b, int sb) {
   int ra, rb;
   bool shared_a = cg_layout_shared_loc(a, sa, &ra), shared_b = cg_layout_shared_loc(b, sb, &rb);
   if (shared_a != shared_b || ra != rb || cg_layout_mismatch(a, b, sa, &at)) return false;
-  return cg_layout_float_agrees(a, b, sa);
+  return cg_layout_kind_agrees(a, b, sa);
 }
 
 // Members that can be tag-tested, and that disagree somewhere.
@@ -3678,7 +3683,7 @@ static void cg_union_store_members(Sym *recv, cchar *symbol, Vec<Sym *> &live, V
 static bool cg_store_compatible(Sym *a, int sa, Sym *b, int sb) {
   if (sb >= 0) return cg_field_compatible(a, sa, b, sb);
   int at;
-  if (cg_layout_mismatch(a, b, sa, &at) || !cg_layout_float_agrees(a, b, sa)) return false;
+  if (cg_layout_mismatch(a, b, sa, &at) || !cg_layout_kind_agrees(a, b, sa)) return false;
   Sym *pad;
   int bi = cg_layout_entry(b, cg_layout_peer_entry(a, b, sa), &pad);
   return bi >= 0 && b->has[bi] && b->has[bi]->name == a->has[sa]->name;
@@ -4203,8 +4208,8 @@ void cg_check_layout_contract() {
     int slot = cg_bc_slot.v[k];
     int at = -1;
     cchar *why = a == b ? nullptr : cg_layout_mismatch(a, b, slot, &at);
-    if (!why && cg_bc_field.v[k] && !cg_layout_float_agrees(a, b, slot)) {
-      why = "the accessed member is a float in one and not the other";
+    if (!why && cg_bc_field.v[k] && !cg_layout_kind_agrees(a, b, slot)) {
+      why = "the accessed member is a different kind of value in each";
       at = slot;
     }
     if (!why) continue;

@@ -214,6 +214,68 @@ static int prefix_layout_enabled() {
   return e;
 }
 
+// The bytes per element of a list's array, 0 when nothing is known of it. A
+// literal's positions all take `{None, S}` when it holds both
+// (compute_member_types), whatever its element's type says.
+static int list_elem_width(CreationSet *cs) {
+  Sym *scalar = nullptr;
+  bool nil = false, other = false;
+  auto scan = [&](AVar *av) {
+    if (!av || !av->out) return;
+    for (CreationSet *x : *av->out->type) if (x && x->sym) {
+      Sym *t = to_concrete_type(x->sym);
+      if (repr_is_unit(t)) nil = true;
+      else if (t->num_kind && (!scalar || scalar == t)) scalar = t;
+      else other = true;
+    }
+  };
+  scan(get_element_avar(cs));
+  for (AVar *av : cs->vars) scan(av);
+  if (other) return sizeof(void *);
+  if (!scalar) return nil ? sizeof(void *) : 0;
+  return nil ? 2 * scalar->size : scalar->size;
+}
+
+// issues/241: may one function read both of these containers? They are of one
+// class, so its members say nothing: a list of int and a `[None, 4]` differ in
+// the size of an element, and two tuples in where a position is. The value
+// read can still have one type in both (`[None, 4][1]` is an int), so the
+// check of each variable's type does not keep them apart.
+static bool same_container_layout(CreationSet *x, CreationSet *y) {
+  if (x == y || x->equiv == y->equiv || !x->sym->element || !y->sym->element) return true;
+  if (!is_tuple_instance_cs(x)) {
+    int wx = list_elem_width(x), wy = list_elem_width(y);
+    return !wx || !wy || wx == wy;
+  }
+  int n = x->vars.n < y->vars.n ? x->vars.n : y->vars.n;
+  for (int i = 0; i < n; i++)
+    if (x->vars[i] && y->vars[i] && x->vars[i]->ivar_offset != y->vars[i]->ivar_offset) return false;
+  return true;
+}
+
+// Asked of the containers a primitive reads or writes into, not of one it only
+// passes on: an `xs[i] = v` whose `v` is a list of either kind is one function.
+static bool same_operand_layouts(PNode *n, EntrySet *a, EntrySet *b) {
+  int last = n->rvals.n;
+  switch (n->prim->index) {
+    case P_prim_reply:
+    case P_prim_make:
+    case P_prim_setter:
+    case P_prim_merge:
+    case P_prim_merge_in: return true;
+    case P_prim_set_index_object: last--; break;  // the value stored
+    default: break;
+  }
+  for (int i = 0; i < last; i++) {
+    AVar *va = make_AVar(n->rvals[i], a), *vb = make_AVar(n->rvals[i], b);
+    if (va == vb || !va->out || !vb->out || va->out == vb->out) continue;
+    for (CreationSet *x : *va->out) if (x && x->sym && x->sym->element)
+      for (CreationSet *y : *vb->out)
+        if (y && y->sym == x->sym && !same_container_layout(x, y)) return false;
+  }
+  return true;
+}
+
 static int equivalent_es_vars(Var *v, EntrySet *a, EntrySet *b) {
   AVar *va = make_AVar(v, a), *vb = make_AVar(v, b);
   if (va != vb) {
@@ -488,6 +550,7 @@ inline int ES_FN::equivalent(EntrySet *a, EntrySet *b) {
         return 0;
       }
     }
+    if (n->prim && !same_operand_layouts(n, a, b)) return 0;  // issues/241
     if (n->prim) {
       switch (n->prim->index) {
         default:

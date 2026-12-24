@@ -237,7 +237,7 @@ void cg_plan_shared_layout(FA *fa);
 int cg_layout_n(Sym *s);
 int cg_layout_entry(Sym *s, int k, Sym **pad);
 int cg_layout_pos(Sym *s, int i);
-bool cg_layout_float_agrees(Sym *a, Sym *b, int slot);
+bool cg_layout_kind_agrees(Sym *a, Sym *b, int slot);
 // cg_layout_entry returns -2 for the TAIL: the prefix region ends there, at
 // cg_layout_tail_bytes(s) from the start. Field i's issues/219 bit.
 bool cg_layout_words_first(Sym *t);
