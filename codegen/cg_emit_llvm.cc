@@ -1327,7 +1327,8 @@ bool emit_send_setter(EmitCtx &ctx, PNode *pn) {
   Vec<Sym *> arms;
   Vec<int> arm_slots;
   bool by_class = field_live && cg_union_store_arms(ctx.fn, pn->rvals.v[1]->type, symbol, arms, arm_slots);
-  if (!by_class) cg_note_field_access(ctx.fn, pn->rvals.v[1], obj_sym, field_idx);  // ifa/200 A1, as at the read
+  if (field_live && !by_class)  // as cg.cc: a field nothing stores through needs no agreement
+    cg_note_field_access(ctx.fn, pn->rvals.v[1], obj_sym, field_idx);  // ifa/200 A1, as at the read
 
   llvm::StructType *obj_struct = sym_to_llvm_struct(obj_sym);
   int slot_idx = llvm_fld(obj_sym, field_idx);

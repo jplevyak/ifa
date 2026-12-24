@@ -3671,18 +3671,20 @@ static void cg_union_store_members(Sym *recv, cchar *symbol, Vec<Sym *> &live, V
     if (m && m != sym_nil_type && !live.in(m) && !dead.in(m)) dead.add(m);
 }
 
-// Can the field be stored into `b` through `a`'s layout? Into a class whose
-// field is dead (`sb` < 0) it only has to land on storage of its own.
+// Can the field be stored into `b` through `a`'s layout? In a class whose
+// field is dead (`sb` < 0) the store must still land on that field: an equal
+// layout is not enough, since `b` can keep another field, one it reads, in
+// the same place (a subclass's own `more` where the base has `n`).
 static bool cg_store_compatible(Sym *a, int sa, Sym *b, int sb) {
+  if (sb >= 0) return cg_field_compatible(a, sa, b, sb);
   int at;
-  return sb >= 0 ? cg_field_compatible(a, sa, b, sb) : !cg_layout_mismatch(a, b, sa, &at);
+  if (cg_layout_mismatch(a, b, sa, &at) || !cg_layout_float_agrees(a, b, sa)) return false;
+  Sym *pad;
+  int bi = cg_layout_entry(b, cg_layout_peer_entry(a, b, sa), &pad);
+  return bi >= 0 && b->has[bi] && b->has[bi]->name == a->has[sa]->name;
 }
 
 static bool cg_union_store_disagrees(Vec<Sym *> &live, Vec<int> &slots, Vec<Sym *> &dead) {
-  for (Sym *m : live)
-    if (!cg_has_classtag(m)) return false;  // no tag to test: the contract decides
-  for (Sym *m : dead)
-    if (!cg_has_classtag(m)) return false;
   for (int k = 1; k < live.n; k++)
     if (!cg_store_compatible(live[0], slots[0], live[k], slots[k])) return true;
   for (Sym *m : dead)
@@ -4111,6 +4113,14 @@ bool cg_union_store_arms(Fun *f, Sym *recv, cchar *symbol, Vec<Sym *> &members, 
   Vec<int> live_slots;
   cg_union_store_members(recv, symbol, live, live_slots, dead);
   if (!live.n || !cg_union_store_disagrees(live, live_slots, dead)) return false;
+  // Refused, not left to the layout contract: that compares sizes, and a
+  // store through one layout could overwrite another class's field.
+  for (Vec<Sym *> *v : {&live, &dead})
+    for (Sym *m : *v)
+      if (!cg_has_classtag(m))
+        fail("a store to '%s' reaches classes that keep it at different places, and '%s' has no class tag to tell "
+             "them apart (pyc issues/closed/244)",
+             symbol, m->name ? m->name : "?");
   // One arm per distinct tag, as for a read. A class sharing an arm's tag is
   // recorded as that arm's blind cast.
   auto arm_of = [&](Sym *m) {
