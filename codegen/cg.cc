@@ -1560,7 +1560,13 @@ static int c_prim_index_store(FILE *fp, FA *fa, Fun *f, PNode *n) {
           codegen_fail(n, "tuple-list field type mismatch storing a '%s' into a '%s' field (ifa/102)", c_type(val_v2),
                        c_type(field_ty));
         } else {
-          fprintf(fp, "((%s)%s)->e%d = %s;\n", cg_get_string(t), cg_get_string(n->rvals[o]), fidx,
+          // issues/246: None is a `void *`, which C++ does not convert to a
+          // `char *` or a record pointer by itself. Only None: another
+          // pointer type here would be a defect, and C++ refuses it.
+          std::string cast;
+          if (field_ty && val_v2->type && cg_voidish(val_v2->type) && cg_repr(field_ty).pointer_like())
+            cast = std::string("(") + cg_member_ctype(t, fidx) + ")";
+          fprintf(fp, "((%s)%s)->e%d = %s%s;\n", cg_get_string(t), cg_get_string(n->rvals[o]), fidx, cast.c_str(),
                   cg_get_string(val_v2));
         }
       }
