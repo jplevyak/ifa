@@ -9881,7 +9881,8 @@ static CreationSet *cs_peel_group(CreationSet *cs, Vec<AVar *> &group, cchar *ro
 // are, and callers agreeing on the type stay together. That is the call
 // site naming the parts of a partition demand already asked for, rather
 // than deciding on its own that the parts exist.
-[[nodiscard]] static int split_es_by_call_site(EntrySet *es, AVar *demand_av, bool dbg, CSFlowGraph *g = nullptr) {
+[[nodiscard]] static int split_es_by_call_site(EntrySet *es, AVar *demand_av, bool dbg, CSFlowGraph *g = nullptr,
+                                               bool by_slot = false) {
   if (!es) return 0;
   if (es->split) {
     if (dbg)
@@ -9966,6 +9967,24 @@ static CreationSet *cs_peel_group(CreationSet *cs, Vec<AVar *> &group, cchar *ro
       if (gi < 0) { sigs.add(sig); reps.add(e); groups.add(new Vec<AEdge *>); gi = sigs.n - 1; }
       groups.v[gi]->add(e);
     }
+    // ifa/231: keyed on (type, member slot), after the types alone gave one
+    // signature, the parts are a SWAP: each has a pair the other lacks. An
+    // edge whose pairs are a subset of another's brings the same types
+    // through fewer slots, so taking it away leaves every slot of the other
+    // holding what it held. It stays with the other. Peeled off, the next
+    // pass merged it back: ast's deepcopy, 77 edges against 1, every second
+    // pass without end (tests/ast_deepcopy_walk_isinstance).
+    if (by_slot)
+      for (int i = 0; i < groups.n; i++)
+        for (int k = 0; k < groups.n; k++)
+          if (k != i && sigs.v[i] != sigs.v[k] && (sigs.v[i] & sigs.v[k]) == sigs.v[i]) {
+            for (AEdge *e : *groups.v[i]) groups.v[k]->add(e);
+            groups.remove_index(i);
+            sigs.remove_index(i);
+            reps.remove_index(i);
+            i = -1;  // the merged-into signature is unchanged; look again
+            break;
+          }
     if (groups.n) for (AEdge *e : unnamed) groups.v[0]->add(e);
     if (groups.n < 2) {
       if (dbg)
@@ -10338,7 +10357,17 @@ static int ungated_mode() {
   if (e < 0) { cchar *v = getenv("PYC_CSOWNER_DEFS1_UNGATED"); e = v ? atoi(v) : 0; }
   return e;
 }
-static int split_owner_of_demanded(CreationSet *I, bool dbg, bool allow_defs1 = false) {
+// ifa/231: the member slots crossed from an owner down to the demanded
+// container, innermost first: `_vals`, or `_vals` then `fa` for a dict held
+// in a field. Interned per walk, so equal chains are one pointer.
+struct SlotChain {
+  Sym *slot;
+  SlotChain *inner;
+  int id;
+};
+// `chain` false: the key is the innermost slot only. True: the whole chain.
+// `deep` is set when an owner's owner was reached, where the two differ.
+static int split_owner_of_demanded(CreationSet *I, bool dbg, bool allow_defs1, bool chain, bool *deep) {
   if (!I || !I->sym) return 0;
   if (ungated_mode()) allow_defs1 = true;
   Vec<AVar *> all_c, content;
@@ -10378,14 +10407,20 @@ static int split_owner_of_demanded(CreationSet *I, bool dbg, bool allow_defs1 = 
   // recorded as reached. At most kMaxLift crossings: owner of owner of ...
   const int kMaxLift = 4;
   std::vector<std::map<CreationSet *, std::set<AVar *>>> reach((size_t)keys.n);
-  std::map<CreationSet *, std::map<std::pair<int, Sym *>, std::set<AVar *>>> slot_reach;
+  std::map<CreationSet *, std::map<std::pair<int, SlotChain *>, std::set<AVar *>>> slot_reach;
   std::vector<std::map<CreationSet *, Vec<AVar *> *>> owner_paths((size_t)keys.n);
-  std::map<CreationSet *, std::map<std::pair<int, Sym *>, Vec<AVar *> *>> slot_paths;  // the same, by member slot
+  std::map<CreationSet *, std::map<std::pair<int, SlotChain *>, Vec<AVar *> *>> slot_paths;  // the same, by member slot
   std::map<CreationSet *, int> owner_depth;
+  std::map<std::pair<Sym *, SlotChain *>, SlotChain *> slot_interned;
+  auto slot_chain = [&](Sym *slot, SlotChain *inner) {
+    SlotChain *&c = slot_interned[{slot, inner}];
+    if (!c) c = new SlotChain{slot, inner, (int)slot_interned.size()};
+    return c;
+  };
   for (int k = 0; k < keys.n; k++) {
-    struct Item { AVar *a; CreationSet *track; int depth; CallCtx *ctx; Sym *slot; };
+    struct Item { AVar *a; CreationSet *track; int depth; CallCtx *ctx; SlotChain *slot; };
     std::vector<Item> work;
-    std::set<std::tuple<AVar *, CreationSet *, CallCtx *, Sym *>> seen;
+    std::set<std::tuple<AVar *, CreationSet *, CallCtx *, SlotChain *>> seen;
     for (AVar *t : *targets.v[k])
       if (t && seen.insert({t, I, nullptr, nullptr}).second) work.push_back({t, I, 0, nullptr, nullptr});
     for (size_t h = 0; h < work.size() && h < 400000; h++) {
@@ -10418,10 +10453,11 @@ static int split_owner_of_demanded(CreationSet *I, bool dbg, bool allow_defs1 = 
           for (CreationSet *cs : a->container->out->type->sorted)
             if (cs && cs->sym == sym_closure) { has_closure = true; break; }
           if (!has_closure && it.depth < kMaxLift) {
-            Sym *nslot = it.slot;
-            if (allow_defs1 && it.depth == 0 && a->var && a->var->def && a->var->def->prim &&
+            SlotChain *nslot = it.slot;
+            if (it.depth && deep) *deep = true;
+            if (allow_defs1 && (chain || it.depth == 0) && a->var && a->var->def && a->var->def->prim &&
                 a->var->def->prim->index == P_prim_period && a->var->def->rvals.n > 3 && a->var->def->rvals[3])
-              nslot = a->var->def->rvals[3]->sym;
+              nslot = slot_chain(a->var->def->rvals[3]->sym, it.slot);
             for (CreationSet *O : a->container->out->type->sorted)
               if (O && O->sym && O != I && O->sym != sym_closure && fa->css_set.set_in(O) &&
                   seen.insert({a->container, O, it.ctx, nslot}).second)
@@ -10481,9 +10517,9 @@ static int split_owner_of_demanded(CreationSet *I, bool dbg, bool allow_defs1 = 
     if (ngroups < 2 && allow_defs1) {
       auto sit = slot_reach.find(O);
       if (sit != slot_reach.end() && sit->second.size() >= 2) {
-        std::vector<std::pair<int, Sym *>> skeys;
+        std::vector<std::pair<int, SlotChain *>> skeys;
         for (auto &kv : sit->second) skeys.push_back(kv.first);
-        std::sort(skeys.begin(), skeys.end(), [](const std::pair<int, Sym *> &x, const std::pair<int, Sym *> &y) {
+        std::sort(skeys.begin(), skeys.end(), [](const std::pair<int, SlotChain *> &x, const std::pair<int, SlotChain *> &y) {
           return x.first != y.first ? x.first < y.first : x.second->id < y.second->id;
         });
         std::vector<std::string> ssig((size_t)defs.n);
@@ -10578,9 +10614,9 @@ static int split_owner_of_demanded(CreationSet *I, bool dbg, bool allow_defs1 = 
       // (type, member slot).
       auto sit = slot_paths.find(O);
       if (sit == slot_paths.end() || sit->second.size() < 2) continue;
-      std::vector<std::pair<int, Sym *>> skeys;
+      std::vector<std::pair<int, SlotChain *>> skeys;
       for (auto &kv : sit->second) skeys.push_back(kv.first);
-      std::sort(skeys.begin(), skeys.end(), [](const std::pair<int, Sym *> &x, const std::pair<int, Sym *> &y) {
+      std::sort(skeys.begin(), skeys.end(), [](const std::pair<int, SlotChain *> &x, const std::pair<int, SlotChain *> &y) {
         return x.first != y.first ? x.first < y.first : x.second->id < y.second->id;
       });
       CSFlowGraph *sg = new CSFlowGraph;
@@ -10589,12 +10625,26 @@ static int split_owner_of_demanded(CreationSet *I, bool dbg, bool allow_defs1 = 
         sg->keys.add(keys.v[sk.first]);
         sg->paths.add(sit->second[sk]);
       }
-      if (split_es_by_call_site(target, content.v[0], dbg, sg)) return 1;
+      if (split_es_by_call_site(target, content.v[0], dbg, sg, true)) return 1;
     }
   }
   if (dbg && cands.empty())
     fprintf(stderr, "[csowner] p=%d cs=%d sym=%s keys=%d NO OWNER reached\n", analysis_pass, I->id,
             I->sym->name ? I->sym->name : "?", keys.n);
+  return 0;
+}
+// Demanded CreationSets whose owners the innermost slot did not separate,
+// for the chain key. Asked by route 4 at the end, and only on a pass where
+// nothing in it split: the walk is a second one, and any split makes its
+// answer stale. The analysis ends only on such a pass, so none is lost.
+static Vec<CreationSet *> owner_chain_deferred;
+static int split_owner_of_demanded(CreationSet *I, bool dbg, bool allow_defs1 = false) {
+  bool deep = false;
+  if (split_owner_of_demanded(I, dbg, allow_defs1, false, &deep)) return 1;
+  // Two dict fields swapped, `{float}` in `fa` and `{list}` in `fb` against
+  // the reverse: both cross `_vals` first, and only the field above it
+  // tells the instances apart.
+  if (allow_defs1 && deep && !owner_chain_deferred.in(I)) owner_chain_deferred.add(I);
   return 0;
 }
 
@@ -11572,7 +11622,45 @@ static CreationSet *copy_source_cs(AVar *d, CreationSet *cs, bool *unsettled) {
       analyze_again = 1;
     }
   }
-    auto member_irrep_or_dispatch = [](AVar *v, bool include_dispatch) {
+  // ifa/231: a union of tuples of one length, some position of which holds,
+  // over all of them, what cannot be represented or dispatched: a list of
+  // `(str, list)` and `(list, str)`. Each tuple is fine and so is a value
+  // holding either; the demand is one read further in, as for a union of
+  // containers below. The positions are `cs->vars`, in order.
+  // A position may hold tuples in turn, `((str, list), (list, str))`, and
+  // then the demand is another read in; `asked` ends a tuple that holds
+  // itself.
+  std::function<bool(AType *, std::set<AType *> &)> positions_demanded = [&](AType *t, std::set<AType *> &asked) {
+    if (!t || t->sorted.n < 2 || !asked.insert(t).second) return false;
+    Vec<CreationSet *> tups;
+    int arity = -1;
+    for (CreationSet *c : t->sorted)
+      if (c && is_tuple_instance_cs(c) && c->static_arity > 0) {
+        if (arity >= 0 && c->static_arity != arity) return false;  // the caller's arity test
+        arity = c->static_arity;
+        if (c->vars.n < arity) return false;
+        tups.add(c);
+      }
+    if (tups.n < 2) return false;
+    for (int i = 0; i < arity; i++) {
+      Vec<CreationSet *> held;
+      for (CreationSet *c : tups)
+        if (AVar *p = c->vars.v[i])
+          if (p->out && p->out->type)
+            for (CreationSet *h : p->out->type->sorted) if (h) held.set_add(h);
+      if (held.set_count() < 2) continue;
+      AType *u = make_AType(held);
+      ATypeRepr r = atype_repr(u);
+      if (r.irrepresentable() || r.nil_numeric_irrepresentable() || sos_atype_dispatch_demanded(u)) return true;
+      if (positions_demanded(u, asked)) return true;
+    }
+    return false;
+  };
+  auto tuple_positions_demanded = [&](AVar *v) {
+    std::set<AType *> asked;
+    return v && v->out && v->out->type && positions_demanded(v->out->type, asked);
+  };
+  auto member_irrep_or_dispatch = [&](AVar *v, bool include_dispatch) {
     if (!v || !v->out) return false;
     ATypeRepr r = atype_repr(v->out);
     if (r.irrepresentable() || r.element_irrepresentable() || r.nil_numeric_irrepresentable()) return true;
@@ -11601,7 +11689,7 @@ static CreationSet *copy_source_cs(AVar *d, CreationSet *cs, bool *unsettled) {
           return true;
       }
     }
-    return include_dispatch && sos_dispatch_demanded(v);
+    return include_dispatch && (sos_dispatch_demanded(v) || tuple_positions_demanded(v));
   };
   // ifa/196: an irrepresentable member or positional literal slot (`cs->vars`)
   // or a member/element holding receivers/callees of an unresolved multi-Fun
@@ -11617,7 +11705,7 @@ static CreationSet *copy_source_cs(AVar *d, CreationSet *cs, bool *unsettled) {
       }
       if (cs->added_element_var && cs->sym->element && cs->sym->element->var) {
         AVar *ev = unique_AVar(cs->sym->element->var, cs);
-        if (sos_dispatch_demanded(ev)) dispatch_named.set_add(cs);
+        if (sos_dispatch_demanded(ev) || tuple_positions_demanded(ev)) dispatch_named.set_add(cs);
       }
     }
   }
@@ -11847,6 +11935,7 @@ static CreationSet *copy_source_cs(AVar *d, CreationSet *cs, bool *unsettled) {
   if (!css.n) return 0;
   css.set_to_vec();
   qsort_by_id(css);
+  owner_chain_deferred.clear();
   // CreationSets a copy was handed back to on this pass (copy_source_cs).
   // Their types and flow graph do not describe the newcomer until the next
   // pass re-derives them, so partitioning one now would only put it out again.
@@ -12541,6 +12630,9 @@ static CreationSet *copy_source_cs(AVar *d, CreationSet *cs, bool *unsettled) {
       }
     }
   }
+  if (!analyze_again)
+    for (CreationSet *cs : owner_chain_deferred)
+      if (split_owner_of_demanded(cs, dbg || getenv("IFA_DBG_CSOWNER"), true, true, nullptr)) analyze_again = 1;
   return analyze_again;
 }
 

@@ -100,7 +100,6 @@ Frontend-side items from the same work are in the top-level `issues/`:
 | --- | --- |
 | [196](closed/196-the-setter-stage-splits-on-a-fact.md) | **the design question**: SETTER nominates on a fact; the demand it needs is a counterfactual over converged writers. Blocks 170 step 3. Carries the watch list and the do-not-rebuild list. |
 | [170](170-FA-contours-minted-on-transient-types-are-never-remerged.md) | re-derive at convergence: EntrySet merge landed; step 2 (routing on an empty contour) small; step 3 (CreationSet merge) blocked on 196. |
-| [231](231-FA-two-instances-with-swapped-list-types.md) | one class with two container fields, used as `(str, list)` and as `(list, str)`, is still refused in some programs; swaps with a number are fixed |
 
 ### Analysis cost
 
