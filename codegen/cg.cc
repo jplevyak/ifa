@@ -1217,6 +1217,20 @@ static void c_unset_check(FILE *fp, FA *fa, Fun *f, PNode *n, Sym *obj, int i, c
   c_oob_arm(fp, f, oob, cg_get_string(rf), n->lvals[0], args.c_str());
 }
 
+// The `{None, S}` type of a list's elements, or null. Over a union of lists,
+// every member's: clone keeps apart contours whose lists differ in it.
+static Sym *cg_list_nil_scalar_elem(Sym *t) {
+  if (t->type_kind != Type_SUM) return t->element && cg_nil_scalar(t->element->type) ? t->element->type : nullptr;
+  Sym *r = nullptr;
+  for (Sym *m : t->has) {
+    if (!m || m == sym_nil_type) continue;
+    Sym *e = m->type_kind == Type_SUM ? nullptr : cg_list_nil_scalar_elem(m);
+    if (!e || (r && r != e)) return nullptr;
+    r = e;
+  }
+  return r;
+}
+
 static int c_prim_index_load(FILE *fp, FA *fa, Fun *f, PNode *n) {
   int o = (n->rvals.v[0]->sym == sym_primitive) ? 2 : 1;
   switch (n->prim->index) {
@@ -1310,7 +1324,11 @@ static int c_prim_index_load(FILE *fp, FA *fa, Fun *f, PNode *n) {
                     atoi(n->rvals[o + 1]->sym->constant));
             break;
           }
-          cchar *ety = c_type(e);
+          // issues/245: but an element that is a number or None is wider than
+          // the number the analysis proved a constant position holds: read it
+          // whole, and let the cast to the destination take the number.
+          Sym *se = t->type_kind != Type_RECORD ? cg_list_nil_scalar_elem(t) : nullptr;
+          cchar *ety = c_type(se && !cg_nil_scalar(e) ? se : e);
           fprintf(fp, "((%s", ety);
           for (int i = o + 1; i < ne; i++) fprintf(fp, "*");
           if (t->type_kind == Type_RECORD)

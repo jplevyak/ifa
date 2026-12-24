@@ -17613,6 +17613,10 @@ void collect_types_and_globals(FA *fa, Vec<Sym *> &typesyms, Vec<Var *> &globals
           if (!s) continue;
           again = typesyms.set_add(s) || again;
           if (s->var && s->var->type) again = typesyms.set_add(s->var->type) || again;
+          // issues/245: and a member's union, which clone may have widened to
+          // `{None, int}` with no Var holding it: the same `_CG_void` as the
+          // element's below.
+          if (s->type && s->type->type_kind == Type_SUM) again = typesyms.set_add(s->type) || again;
         }
         // ifa/issues/182: a container's ELEMENT type is a type too. Not
         // following it left an element union no Var happened to carry out

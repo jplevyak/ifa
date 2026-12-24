@@ -1672,6 +1672,14 @@ static int compute_member_types(Vec<CreationSet *> *eqcss) {
     for (CreationSet *cs : *eqcss) if (cs) {
       AVar *av = i < 0 ? get_element_avar(cs) : cs->vars[i];
       for (CreationSet *x : *av->out->type) if (x) t.set_add(to_concrete_type(x->type ? x->type : x->sym));
+      // issues/245: a literal with list layout is an array, and its positions
+      // are in it. Flow analysis keeps them out of the element (tuple_able asks
+      // it for bottom), so `[None, 7]` written at a run-time index had an
+      // element of int alone, and its None was stored as 0.
+      if (i < 0 && sym->type_kind != Type_RECORD)
+        for (AVar *pv : cs->vars)
+          if (pv && pv->out)
+            for (CreationSet *x : *pv->out->type) if (x) t.set_add(to_concrete_type(x->type ? x->type : x->sym));
     }
     if (!(ss->type = concrete_type_set_to_type(t))) return -1;
   }
