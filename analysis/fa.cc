@@ -10380,6 +10380,7 @@ static int split_owner_of_demanded(CreationSet *I, bool dbg, bool allow_defs1 = 
   std::vector<std::map<CreationSet *, std::set<AVar *>>> reach((size_t)keys.n);
   std::map<CreationSet *, std::map<std::pair<int, Sym *>, std::set<AVar *>>> slot_reach;
   std::vector<std::map<CreationSet *, Vec<AVar *> *>> owner_paths((size_t)keys.n);
+  std::map<CreationSet *, std::map<std::pair<int, Sym *>, Vec<AVar *> *>> slot_paths;  // the same, by member slot
   std::map<CreationSet *, int> owner_depth;
   for (int k = 0; k < keys.n; k++) {
     struct Item { AVar *a; CreationSet *track; int depth; CallCtx *ctx; Sym *slot; };
@@ -10396,6 +10397,11 @@ static int split_owner_of_demanded(CreationSet *I, bool dbg, bool allow_defs1 = 
           Vec<AVar *> *&op = owner_paths[(size_t)k][tr];
           if (!op) op = new Vec<AVar *>;
           op->set_add(a);
+          if (it.slot) {
+            Vec<AVar *> *&sp = slot_paths[tr][{k, it.slot}];
+            if (!sp) sp = new Vec<AVar *>;
+            sp->set_add(a);
+          }
         }
         if (a->cs_map && a->cs_map->get(tr->sym) == tr && tr->defs.set_in(a)) {
           reach[(size_t)k][tr].insert(a);
@@ -10566,12 +10572,58 @@ static int split_owner_of_demanded(CreationSet *I, bool dbg, bool allow_defs1 = 
         }
       }
       if (og->keys.n >= 2 && split_es_by_call_site(target, content.v[0], dbg, og)) return 1;
+      // ifa/231: the types alone may give every call one signature, as for
+      // the defs>=2 owner above: two instances holding `(int, str)` and
+      // `(str, int)` in two list members each reach both types. Key on
+      // (type, member slot).
+      auto sit = slot_paths.find(O);
+      if (sit == slot_paths.end() || sit->second.size() < 2) continue;
+      std::vector<std::pair<int, Sym *>> skeys;
+      for (auto &kv : sit->second) skeys.push_back(kv.first);
+      std::sort(skeys.begin(), skeys.end(), [](const std::pair<int, Sym *> &x, const std::pair<int, Sym *> &y) {
+        return x.first != y.first ? x.first < y.first : x.second->id < y.second->id;
+      });
+      CSFlowGraph *sg = new CSFlowGraph;
+      sg->cs = O;
+      for (auto &sk : skeys) {
+        sg->keys.add(keys.v[sk.first]);
+        sg->paths.add(sit->second[sk]);
+      }
+      if (split_es_by_call_site(target, content.v[0], dbg, sg)) return 1;
     }
   }
   if (dbg && cands.empty())
     fprintf(stderr, "[csowner] p=%d cs=%d sym=%s keys=%d NO OWNER reached\n", analysis_pass, I->id,
             I->sym->name ? I->sym->name : "?", keys.n);
   return 0;
+}
+
+// pyc issues/225: partition by class the own `self` of the contour that
+// creates the demanded `cs`, when related classes share it (a hoisted union).
+static bool partition_own_self(CreationSet *cs, EntrySet *ces, bool dbg) {
+  // The receiver only: the method's own `self` (Sym::self), the
+  // instance the contour works for, decides whose container this is.
+  // Not a positional guess: ast's synthesized `__new__` has no self,
+  // and its first formal is the node's first FIELD (BoolOp's `op`,
+  // {And, Or}); partitioning that formal once per node class took
+  // ast_bridge's FA from 36 s to over 1400 s. Other formals holding
+  // related classes are values stored, not the owner.
+  Sym *self_sym = ces->fun->sym ? ces->fun->sym->self : nullptr;
+  if (!self_sym) return false;
+  for (MPosition *p : ces->fun->positional_arg_positions) {
+    Var *fv = ces->fun->args.get(p);
+    if (!fv || fv->sym != self_sym) continue;
+    AVar *f = ces->args.get(p);
+    if (!f || !f->out || !union_shares_user_ancestor(f->out)) return false;
+    if (class_partition_at(ces->fun, p)) return false;
+    record_class_partition(f);
+    if (dbg)
+      fprintf(stderr, "[csdefsplit] p=%d cs=%d sym=%s created in es=%d %s: partition formal av=%d by class\n",
+              analysis_pass, cs->id, cs->sym->name ? cs->sym->name : "?", ces->id,
+              ces->fun->sym->name ? ces->fun->sym->name : "?", f->id);
+    return true;
+  }
+  return false;
 }
 
 // ifa/222: a union kept alive by a shared contour that returns its receiver.
@@ -11923,32 +11975,7 @@ static CreationSet *copy_source_cs(AVar *d, CreationSet *cs, bool *unsettled) {
       // dispatch on that union.
       if (cs->sym != sym_closure && higher_stages_idle && defs.n == 1 && demanded.set_in(cs) && defs.v[0] && defs.v[0]->contour_is_entry_set &&
           defs.v[0]->contour != GLOBAL_CONTOUR) {
-        EntrySet *ces = (EntrySet *)defs.v[0]->contour;
-        bool parted = false;
-        // The receiver only: the method's own `self` (Sym::self), the
-        // instance the contour works for, decides whose container this is.
-        // Not a positional guess: ast's synthesized `__new__` has no self,
-        // and its first formal is the node's first FIELD (BoolOp's `op`,
-        // {And, Or}); partitioning that formal once per node class took
-        // ast_bridge's FA from 36 s to over 1400 s. Other formals holding
-        // related classes are values stored, not the owner.
-        Sym *self_sym = ces->fun->sym ? ces->fun->sym->self : nullptr;
-        for (MPosition *p : ces->fun->positional_arg_positions) {
-          if (!self_sym) break;
-          Var *fv = ces->fun->args.get(p);
-          if (!fv || fv->sym != self_sym) continue;
-          AVar *f = ces->args.get(p);
-          if (!f || !f->out || !union_shares_user_ancestor(f->out)) break;
-          if (class_partition_at(ces->fun, p)) break;
-          record_class_partition(f);
-          parted = true;
-          if (dbg)
-            fprintf(stderr, "[csdefsplit] p=%d cs=%d sym=%s single creation point in es=%d %s: partition formal av=%d by class\n",
-                    analysis_pass, cs->id, cs->sym->name ? cs->sym->name : "?", ces->id,
-                    ces->fun->sym->name ? ces->fun->sym->name : "?", f->id);
-          break;
-        }
-        if (parted) {
+        if (partition_own_self(cs, (EntrySet *)defs.v[0]->contour, dbg)) {
           analyze_again = 1;
           continue;
         }
@@ -12255,6 +12282,45 @@ static CreationSet *copy_source_cs(AVar *d, CreationSet *cs, bool *unsettled) {
             regroup();
           }
         }
+        // ifa/231: the same key per CHANNEL. Two tuples `(int, str)` and
+        // `(str, int)` both write an int and a str, so the types alone put
+        // them on the same assign sets; which position holds which tells
+        // them apart. (split_owner_of_demanded keys an owner's member slots
+        // for the same reason.)
+        if (ngroups < 2 && dch.n >= 2) {
+          CSFlowGraph *gc = new CSFlowGraph;
+          gc->cs = cs;
+          for (AVar *c : dch) {
+            Vec<AVar *> one;
+            one.add(c);
+            CSFlowGraph *g1 = build_cs_flow_graph_over(cs, one, kCallMatchNumeric);
+            if (!g1) continue;
+            for (int k = 0; k < g1->keys.n; k++) {
+              gc->keys.add(g1->keys.v[k]);
+              gc->targets.add(g1->targets.v[k]);
+              gc->paths.add(g1->paths.v[k]);
+              gc->creation_points.add(g1->creation_points.v[k]);
+            }
+            for (AVar *x : g1->csites) if (x) gc->csites.set_add(x);
+          }
+          for (AVar *d : cs->defs)
+            if (d && !gc->csites.set_in(d)) gc->emptycsites.set_add(d);
+          std::vector<std::string> csig((size_t)defs.n);
+          for (int i = 0; i < defs.n; i++)
+            for (int k = 0; k < gc->keys.n; k++) csig[(size_t)i] += gc->paths.v[k]->set_in(defs.v[i]) ? '1' : '0';
+          sig.swap(csig);
+          regroup();
+          if (ngroups >= 2) {
+            g = gc;
+            informative = 1;
+            if (dbg)
+              fprintf(stderr, "[csdefsplit] p=%d cs=%d sym=%s defs=%d CHANNEL-KEY -> %d groups\n", analysis_pass,
+                      cs->id, cs->sym->name ? cs->sym->name : "?", defs.n, ngroups);
+          } else {
+            sig.swap(csig);
+            regroup();
+          }
+        }
       }
       if (!informative) {
         // No def is on any path: the graph names no partition of THESE
@@ -12270,6 +12336,19 @@ static CreationSet *copy_source_cs(AVar *d, CreationSet *cs, bool *unsettled) {
             split_owner_of_demanded(cs, dbg || getenv("IFA_DBG_CSOWNER"), higher_stages_idle)) {
           analyze_again = 1;
           continue;
+        }
+        // ifa/231: several creation points, all in one contour that related
+        // classes share (`self.ks = []; self.vs = []` in an `__init__` a base
+        // and its subclass both run): no owner can be separated until each
+        // class has its own. As for a single creation point, above.
+        if (cs->sym != sym_closure && higher_stages_idle && defs.v[0]->contour_is_entry_set &&
+            defs.v[0]->contour != GLOBAL_CONTOUR) {
+          bool one_contour = true;
+          for (AVar *d : defs) if (d->contour != defs.v[0]->contour) one_contour = false;
+          if (one_contour && partition_own_self(cs, (EntrySet *)defs.v[0]->contour, dbg)) {
+            analyze_again = 1;
+            continue;
+          }
         }
         // ifa/133: "every creation point on the same assign sets" is not
         // "these are indistinguishable" -- it is frequently "a contour they
