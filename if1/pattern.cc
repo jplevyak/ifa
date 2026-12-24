@@ -829,42 +829,49 @@ void Matcher::prefilter_candidates(Vec<AVar *> &args, Vec<Fun *> **partial_match
     width += args[i]->out->sorted.n;
   }
   if (width > 16) return (void)++prefilter_why[4];
-  // Intersect from the small side: the candidate list (a set, or null for
-  // "every function") and each later position's admitted set, one member's
-  // being visible_at's cached set as it is.
+  // One group per position: each member's admitted set, visible_at's cached one
+  // as it is (cut to the candidate list `init` when there is one). A candidate
+  // stays if every group has a set holding it, so walk the group with the fewest
+  // and probe the rest. No set as large as a position's is ever built: with no
+  // candidate list (every function visible) and a later position that admits
+  // thousands, copying it was a large allocation per dispatch, and shedskin's
+  // analysis spent most of a pass collecting garbage for it (pyc issues/226).
+  // With no list the first position takes part too; it is usually the narrowest.
   Vec<Fun *> *init = *partial_matches;
   Vec<Fun *> cur;
-  bool have = false;
+  Vec<Vec<Fun *> *> sets;
+  Vec<int> ends;  // of each group, in `sets`
+  int base = -1;
+  long base_n = 0;
   MPosition p;
   p.push(1);
-  p.inc();
-  for (int i = 1; i < args.n; i++, p.inc()) {
+  for (int i = 0; i < args.n; i++, p.inc()) {
+    if (!i && (init || !args[0] || args[0]->var->sym->aspect || args[0]->out->sorted.n > 16)) continue;
     MPosition *acp = cannonicalize_mposition(p);
-    if (!acp) return;
-    Vec<Fun *> uni, *admitted = nullptr;
-    int nm = 0;
+    if (!acp) {
+      if (!i) continue;
+      return;
+    }
+    long size = 0;
     for (CreationSet *c : args[i]->out->sorted) if (c) {
       Vec<Fun *> *v = init ? prefilter_admitted(args[0]->out, visibility_point_, acp, c->sym, init) : visible_at(c->sym, acp);
-      if (!nm++)
-        admitted = v;
-      else {
-        if (nm == 2) uni.set_union(*admitted);
-        uni.set_union(*v);
-        admitted = &uni;
-      }
+      sets.add(v);
+      size += v->n;
     }
-    Vec<Fun *> empty, next;
-    if (!admitted) admitted = &empty;
-    Vec<Fun *> *other = have ? &cur : init;
-    if (!other) {
-      for (Fun *f : *admitted) if (f) next.set_add(f);
-    } else {
-      Vec<Fun *> *small = other->n < admitted->n ? other : admitted, *large = small == other ? admitted : other;
-      for (Fun *f : *small) if (f && large->set_in(f)) next.set_add(f);
-    }
-    cur.move(next);
-    have = true;
+    if (base < 0 || size < base_n) base = ends.n, base_n = size;
+    ends.add(sets.n);
   }
+  for (int k = base ? ends[base - 1] : 0; k < ends[base]; k++)
+    for (Fun *f : *sets[k]) if (f) {
+      bool in_all = true;
+      for (int g = 0, at = 0; g < ends.n && in_all; at = ends[g++]) {
+        if (g == base) continue;
+        bool in = false;
+        for (int q = at; q < ends[g] && !in; q++) in = sets[q]->set_in(f) != nullptr;
+        in_all = in;
+      }
+      if (in_all) cur.set_add(f);
+    }
   // The function values on the list stay (see above).
   if (init)
     for (Fun *f : function_values) if (f && init->set_in(f)) cur.set_add(f);
