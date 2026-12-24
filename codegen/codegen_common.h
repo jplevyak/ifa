@@ -123,6 +123,11 @@ bool cg_tag_is_concrete(Sym *t);
 // its arm's tag is read through the arm's layout, and that cast is recorded
 // as an obligation of the read in `f`.
 bool cg_union_read_arms(Fun *f, Sym *recv, cchar *symbol, Vec<Sym *> &members, Vec<int> &slots);
+// The same for a STORE (pyc issues/closed/244). True when no one member's
+// layout can store the field into every class of the union: `members` are
+// then the classes whose field is live, each stored through its own layout
+// where the object's tag is its own; a class whose field is dead is skipped.
+bool cg_union_store_arms(Fun *f, Sym *recv, cchar *symbol, Vec<Sym *> &members, Vec<int> &slots);
 // issues/196: the members of `dst` a clone or copy from `src` must store
 // again, converted from `src`'s own member, because the copied bytes are
 // not readable through `dst`'s layout there.
@@ -164,6 +169,10 @@ void cg_elide_unread_slots(FA *fa);
 // one that has the field, else the first that is not None. Not a union:
 // `obj` itself.
 Sym *resolve_union_receiver(Sym *obj, cchar *symbol);
+// The same for a STORE: a member whose field is live, if any is. One store
+// serves every member, so it is dead only when no member's field is read
+// (pyc issues/closed/244).
+Sym *resolve_union_store(Sym *obj, cchar *symbol);
 // issues/184: the prototype global of the class a class value (a receiver
 // typed by a META type) names -- where `cls.attr` is read -- or null.
 Var *cg_meta_proto_var(Sym *meta);

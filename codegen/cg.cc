@@ -933,7 +933,7 @@ static int c_prim_setter(FILE *fp, FA *fa, Fun *f, PNode *n) {
         symbol = symbols[0]->name;
       }
       Sym *obj = n->rvals[1]->type;
-      obj = resolve_union_receiver(obj, symbol);
+      obj = resolve_union_store(obj, symbol);
       for (int i = 0; i < obj->has.n; i++) {
         if (symbol == obj->has[i]->name) {
           // Issue 026: elide setter writes to dead fields.
@@ -942,7 +942,22 @@ static int c_prim_setter(FILE *fp, FA *fa, Fun *f, PNode *n) {
           // reference a missing member.  Dead fields are
           // dead by definition — no downstream code reads
           // the value — so skipping the write is sound.
-          if (cg_field_live(obj, i)) {
+          Vec<Sym *> arms;  // pyc issues/closed/244
+          Vec<int> arm_slots;
+          if (cg_union_store_arms(f, n->rvals[1]->type, symbol, arms, arm_slots)) {
+            for (int k = 0; k < arms.n; k++) {
+              Sym *fs = arms[k]->has[arm_slots[k]];
+              if (cg_float_crossing(cg_value_repr(fs), cg_repr(n->rvals.v[4]))) {
+                warn_no_representation_ct(n, "field", symbol, c_type(fs), c_type(n->rvals.v[4]));
+                codegen_fail(n, "field type mismatch storing a '%s' into a '%s' field (ifa/102)", c_type(n->rvals.v[4]),
+                             c_type(fs));
+              }
+              cg_note_slot_use(arms[k], arm_slots[k], 0);
+              fprintf(fp, "  %sif ((*(_CG_TypeObject**)(void*)%s) == &%s) ((%s)(void*)%s)->e%d = (%s)%s;\n",
+                      k ? "else " : "", cg_get_string(n->rvals[1]), cg_tag_name(arms[k]), cg_get_string(arms[k]),
+                      cg_get_string(n->rvals[1]), arm_slots[k], c_type(fs), c_rhs(n->rvals.v[4]));
+            }
+          } else if (cg_field_live(obj, i)) {
             // issues/048: the same scalar-vs-pointer representation
             // guard P_prim_set_index_object already applies to list
             // elements, now on record FIELDS. A `{None, float}` field is

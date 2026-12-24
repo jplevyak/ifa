@@ -3662,6 +3662,34 @@ static bool cg_union_read_disagrees(Vec<Sym *> &members, Vec<int> &slots) {
   return false;
 }
 
+// pyc issues/closed/244: the classes of union `recv` one store of `symbol`
+// must serve: those with the field live (`live`, `slots`), and the rest.
+static void cg_union_store_members(Sym *recv, cchar *symbol, Vec<Sym *> &live, Vec<int> &slots, Vec<Sym *> &dead) {
+  cg_union_field_members(recv, symbol, live, slots);
+  if (!live.n) return;
+  for (Sym *m : recv->has)
+    if (m && m != sym_nil_type && !live.in(m) && !dead.in(m)) dead.add(m);
+}
+
+// Can the field be stored into `b` through `a`'s layout? Into a class whose
+// field is dead (`sb` < 0) it only has to land on storage of its own.
+static bool cg_store_compatible(Sym *a, int sa, Sym *b, int sb) {
+  int at;
+  return sb >= 0 ? cg_field_compatible(a, sa, b, sb) : !cg_layout_mismatch(a, b, sa, &at);
+}
+
+static bool cg_union_store_disagrees(Vec<Sym *> &live, Vec<int> &slots, Vec<Sym *> &dead) {
+  for (Sym *m : live)
+    if (!cg_has_classtag(m)) return false;  // no tag to test: the contract decides
+  for (Sym *m : dead)
+    if (!cg_has_classtag(m)) return false;
+  for (int k = 1; k < live.n; k++)
+    if (!cg_store_compatible(live[0], slots[0], live[k], slots[k])) return true;
+  for (Sym *m : dead)
+    if (!cg_store_compatible(live[0], slots[0], m, -1)) return true;
+  return false;
+}
+
 static cchar *cg_period_symbol(PNode *n) {
   if (n->rvals.n < 4 || !n->rvals[3] || !n->rvals[3]->sym) return nullptr;
   Vec<Sym *> symbols;
@@ -4002,6 +4030,24 @@ void cg_plan_concrete_tags(FA *fa) {
             if (n->rvals[a]) cg_reads_fields_demand(n->rvals[a]->type, rf_visited, split, dbg);
         continue;
       }
+      if (n->prim->index == P_prim_setter && n->live && n->rvals.n > 3 && n->rvals[1] && n->rvals[1]->type) {
+        Vec<Sym *> live, dead;
+        Vec<int> slots;
+        cg_union_store_members(n->rvals[1]->type, cg_period_symbol(n), live, slots, dead);
+        if (!live.n || !cg_union_store_disagrees(live, slots, dead)) continue;
+        // As for a read below: a class stored into and one that must not be
+        // (or not that way) may not share a tag.
+        for (int i = 0; i < live.n; i++) {
+          for (int j = i + 1; j < live.n; j++)
+            if (cg_tag_family(live[i]) == cg_tag_family(live[j]) &&
+                !cg_store_compatible(live[i], slots[i], live[j], slots[j]))
+              split.set_add(cg_tag_family(live[i]));
+          for (Sym *m : dead)
+            if (cg_tag_family(live[i]) == cg_tag_family(m) && !cg_store_compatible(live[i], slots[i], m, -1))
+              split.set_add(cg_tag_family(m));
+        }
+        continue;
+      }
       if (n->prim->index != P_prim_period || n->rvals.n < 4 || !n->rvals[1] || !n->rvals[1]->type) continue;
       if (!n->lvals.n || !n->lvals[0]->live) continue;
       if (n->lvals[0]->type && n->lvals[0]->type->type_kind == Type_FUN && n->creates) continue;  // a closure
@@ -4057,6 +4103,32 @@ bool cg_union_read_arms(Fun *f, Sym *recv, cchar *symbol, Vec<Sym *> &members, V
     members.add(all[k]);
     slots.add(all_slots[k]);
   }
+  return true;
+}
+
+bool cg_union_store_arms(Fun *f, Sym *recv, cchar *symbol, Vec<Sym *> &members, Vec<int> &slots) {
+  Vec<Sym *> live, dead;
+  Vec<int> live_slots;
+  cg_union_store_members(recv, symbol, live, live_slots, dead);
+  if (!live.n || !cg_union_store_disagrees(live, live_slots, dead)) return false;
+  // One arm per distinct tag, as for a read. A class sharing an arm's tag is
+  // recorded as that arm's blind cast.
+  auto arm_of = [&](Sym *m) {
+    for (int a = 0; a < members.n; a++)
+      if (!strcmp(cg_tag_name(members[a]), cg_tag_name(m))) return a;
+    return -1;
+  };
+  for (int k = 0; k < live.n; k++) {
+    int a = arm_of(live[k]);
+    if (a >= 0) {
+      cg_note_obligation(members[a], live[k], slots[a], 1, nullptr, f);
+      continue;
+    }
+    members.add(live[k]);
+    slots.add(live_slots[k]);
+  }
+  for (Sym *m : dead)
+    if (int a = arm_of(m); a >= 0) cg_note_obligation(members[a], m, slots[a], 1, nullptr, f);
   return true;
 }
 
@@ -4254,6 +4326,16 @@ Sym *resolve_union_receiver(Sym *obj, cchar *symbol) {
   return obj;
 }
 
+Sym *resolve_union_store(Sym *obj, cchar *symbol) {
+  if (obj && symbol && obj->type_kind == Type_SUM)
+    for (Sym *component : obj->has) {
+      if (!component || component == sym_nil_type) continue;
+      for (int i = 0; i < component->has.n; i++)
+        if (component->has[i] && component->has[i]->name == symbol && cg_field_live(component, i)) return component;
+    }
+  return resolve_union_receiver(obj, symbol);
+}
+
 // See codegen_common.h (ifa/200 A3).
 int cg_const_if_successor(FA *fa, PNode *n) {
   if (!fa || !n || n->rvals.n == 0 || !n->rvals.v[0]) return -1;
@@ -4398,7 +4480,7 @@ static void cg_compute_slot_reads(FA *fa) {
         }
       }
       // Writes, computed the same way: the setter resolves its receiver
-      // with the very same symbol_info + resolve_union_receiver pair.
+      // with the very same symbol_info + resolve_union_store pair.
       if (pn->prim && pn->prim->index == P_prim_setter && pn->rvals.n > 3) {
         cchar *symbol = pn->rvals[3]->sym && pn->rvals[3]->sym->is_symbol ? pn->rvals[3]->sym->name : nullptr;
         if (!symbol) {
@@ -4407,7 +4489,7 @@ static void cg_compute_slot_reads(FA *fa) {
           if (symbols.n == 1) symbol = symbols[0]->name;
         }
         if (symbol && pn->rvals[1]->type) {
-          Sym *obj = resolve_union_receiver(pn->rvals[1]->type, symbol);
+          Sym *obj = resolve_union_store(pn->rvals[1]->type, symbol);
           if (obj)
             for (int i = 0; i < obj->has.n; i++)
               if (obj->has[i] && symbol == obj->has[i]->name) { cg_note_slot_use(obj, i, 0); break; }

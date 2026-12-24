@@ -1286,7 +1286,7 @@ bool emit_send_setter(EmitCtx &ctx, PNode *pn) {
   if (!symbol) return false;
 
   Sym *obj_sym = pn->rvals.v[1]->type;
-  obj_sym = resolve_union_receiver(obj_sym, symbol);
+  obj_sym = resolve_union_store(obj_sym, symbol);
   if (!obj_sym) return false;
 
   int field_idx = -1;
@@ -1322,7 +1322,12 @@ bool emit_send_setter(EmitCtx &ctx, PNode *pn) {
   bool set_bit = set_cls.n > 0;
   if (!field_live && !res_live && !set_bit) return true;
 
-  cg_note_field_access(ctx.fn, pn->rvals.v[1], obj_sym, field_idx);  // ifa/200 A1, as at the read
+  // pyc issues/closed/244: a store per class where one layout cannot serve
+  // them all (mirrors cg.cc).
+  Vec<Sym *> arms;
+  Vec<int> arm_slots;
+  bool by_class = field_live && cg_union_store_arms(ctx.fn, pn->rvals.v[1]->type, symbol, arms, arm_slots);
+  if (!by_class) cg_note_field_access(ctx.fn, pn->rvals.v[1], obj_sym, field_idx);  // ifa/200 A1, as at the read
 
   llvm::StructType *obj_struct = sym_to_llvm_struct(obj_sym);
   int slot_idx = llvm_fld(obj_sym, field_idx);
@@ -1338,22 +1343,39 @@ bool emit_send_setter(EmitCtx &ctx, PNode *pn) {
   if ((field_live || set_bit) && !obj) return false;
   if (!val && (field_live || res_live)) return false;
 
-  if (field_live) {
-    llvm::Value *gep =
-        Builder->CreateStructGEP(obj_struct, obj, slot_idx);
-    llvm::Type *field_ty = obj_struct->getElementType(slot_idx);
-    if (llvm::Value *a = nil_scalar_adapt(val, field_ty)) val = a;  // issues/048
-    if (val->getType() != field_ty) {
-      if (val->getType()->isIntegerTy() && field_ty->isPointerTy()) {
-        val = Builder->CreateIntToPtr(val, field_ty);
-      } else if (val->getType()->isPointerTy() && field_ty->isIntegerTy()) {
-        val = Builder->CreatePtrToInt(val, field_ty);
-      } else if (val->getType()->isIntegerTy() && field_ty->isIntegerTy()) {
-        val = int_width_cast(val, field_ty);
+  auto store_field = [&](llvm::StructType *st, int si) {
+    llvm::Value *v = val;
+    llvm::Value *gep = Builder->CreateStructGEP(st, obj, si);
+    llvm::Type *field_ty = st->getElementType(si);
+    if (llvm::Value *a = nil_scalar_adapt(v, field_ty)) v = a;  // issues/048
+    if (v->getType() != field_ty) {
+      if (v->getType()->isIntegerTy() && field_ty->isPointerTy()) {
+        v = Builder->CreateIntToPtr(v, field_ty);
+      } else if (v->getType()->isPointerTy() && field_ty->isIntegerTy()) {
+        v = Builder->CreatePtrToInt(v, field_ty);
+      } else if (v->getType()->isIntegerTy() && field_ty->isIntegerTy()) {
+        v = int_width_cast(v, field_ty);
       }
     }
-    Builder->CreateStore(val, gep);
-  }
+    Builder->CreateStore(v, gep);
+  };
+  if (by_class) {
+    llvm::Function *fn = Builder->GetInsertBlock()->getParent();
+    llvm::Value *tag = Builder->CreateLoad(llvm::PointerType::getUnqual(*TheContext), obj, "classtag");
+    for (int k = 0; k < arms.n; k++) {
+      llvm::StructType *st = sym_to_llvm_struct(arms[k]);
+      int si = llvm_fld(arms[k], arm_slots[k]);
+      if (!st || si >= (int)st->getNumElements()) return false;
+      llvm::BasicBlock *hit = llvm::BasicBlock::Create(*TheContext, "ustore.hit", fn);
+      llvm::BasicBlock *next = llvm::BasicBlock::Create(*TheContext, "ustore.next", fn);
+      Builder->CreateCondBr(Builder->CreateICmpEQ(tag, get_classtag_global(arms[k]), "tagcmp"), hit, next);
+      Builder->SetInsertPoint(hit);
+      store_field(st, si);
+      Builder->CreateBr(next);
+      Builder->SetInsertPoint(next);
+    }
+  } else if (field_live)
+    store_field(obj_struct, slot_idx);
   // issues/219: the field is set from now on.
   if (set_bit) {
     llvm::Type *i64 = llvm::Type::getInt64Ty(*TheContext);
