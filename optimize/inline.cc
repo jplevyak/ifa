@@ -460,6 +460,26 @@ static bool is_straight_control(PNode *n) {
   return n->code->kind == Code_LABEL || n->code->kind == Code_GOTO || const_if_successor(n) >= 0;
 }
 
+// The nodes `f` runs from entry to exit, in execution order; false when a
+// branch leaves the order open. `fa_all_PNodes` is not in execution order:
+// collect_Vars rebuilds it backwards from the exit after each inlining pass,
+// and a chain read from it ran its sends in reverse (issues/248).
+static bool straight_line_body(Fun *f, Vec<PNode *> &body) {
+  Vec<PNode *> seen;
+  for (PNode *n = f->entry; n;) {
+    if (!seen.set_add(n)) return false;  // a loop
+    body.add(n);
+    if (n == f->exit) return true;
+    int taken = n->code ? const_if_successor(n) : -1;
+    if (taken < 0) {
+      if (n->cfg_succ.n != 1) return false;
+      taken = 0;
+    }
+    n = n->cfg_succ[taken];
+  }
+  return false;
+}
+
 // ---------------------------------------------------------------------------
 // Chain-aware matcher (issue 006 / Gap B): match a straight-line
 // sequence of >=2 primitive SENDs feeding a single reply. Each chain
@@ -467,9 +487,10 @@ static bool is_straight_control(PNode *n) {
 // Returns the chain Vec on match, nullptr otherwise.
 // ---------------------------------------------------------------------------
 static Vec<PNode *> *match_prim_chain(Fun *f) {
-  Vec<PNode *> chain;
+  Vec<PNode *> chain, body;
+  if (!straight_line_body(f, body)) return nullptr;
   PNode *reply = nullptr;
-  for (PNode *n : f->fa_all_PNodes) {
+  for (PNode *n : body) {
     if (!n->code || !n->live || !n->fa_live) continue;
     if (n->code->kind == Code_MOVE || n->code->kind == Code_NOP) continue;
     if (is_straight_control(n)) continue;
@@ -575,6 +596,9 @@ static void inline_prim_chain(Fun *f, PNode *p, Fun *fn, Vec<PNode *> *chain) {
       Var *fresh = new_live_Var(body_lval->sym);
       fresh->type = body_lval->type;
       fresh->avars = body_lval->avars;
+      // A result nothing reads stays dead: it may have no C value at all
+      // (`_CG_writeln()` returns void).
+      fresh->live = body_lval->live;
       intermediates.add(fresh);
     }
   }
