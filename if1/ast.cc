@@ -393,8 +393,16 @@ static void merge(Vec<Sym *> &rdone, Vec<VSym *> &todo) {
   rdone.reverse();
   return;
 Lnotdone:;
-  Sym *c = 0;
-  for (VSym *y : todo) if (y->n && (c = candidate(y->v[0], todo))) break;
+  // `object` is the root, so it comes after every other class: a base that
+  // does not list it (pyc's dict and set) would otherwise follow it whenever
+  // a base before that one does, `class D(Mixin, dict)` (issues/242).
+  Sym *c = 0, *root = 0;
+  for (VSym *y : todo) if (y->n && (c = candidate(y->v[0], todo))) {
+    if (c != sym_object) break;
+    root = c;
+    c = 0;
+  }
+  if (!c) c = root;
   if (c) {
     for (VSym *y : todo) if (y->n && y->v[0] == c) y->remove_index(0);
     if (!rdone.in(c)) rdone.insert(0, c);
