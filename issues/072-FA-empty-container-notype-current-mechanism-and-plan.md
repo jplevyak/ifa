@@ -32,6 +32,22 @@ inference is write-driven).
   [134](134-remove-the-frontend-forced-split-opt-in.md).)
 - closed/160: `list.__eq__` against an empty literal.
 
+- issues/247 (2026-12-24): the loops of `dict`, `set` and `list.sort` carry the same
+  `!= 0` test, and `len` of a `make_seq` tuple whose sources yield nothing is 0.
+
+**What `dict_empty_next_to_populated` needs now is a separation, not a fold.** Reduced:
+
+```python
+print(dict([(1, 2)]))
+x = []
+for p in x:
+    print(p[0])
+```
+
+`unresolved member '__getitem__' of class 'int64'`: the unwritten `x` shares its
+CreationSet with the dict's lists of ints. With `("a", "b")` for `(1, 2)` it compiles
+and is right.
+
 ## Open fixtures
 
 | fixture | shape |

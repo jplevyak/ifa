@@ -905,7 +905,12 @@ switch (p->prim->index) {
           int ck = cs->sym->is_constant ? cs->sym->imm.const_kind : 0;
           if (ck == IF1_CONST_KIND_STRING || ck == IF1_CONST_KIND_BYTES)
             rtype = type_union(rtype, make_size_constant_type(cs->sym->imm.v_len));
-          else if (cs->no_static_arity || !cs->defs.n || (elem && elem->out != fa->type_world.bottom_type) ||
+          // issues/247: a make_seq container whose element is bottom, with no
+          // per-index vars either, was made from sources that yield nothing:
+          // `tuple([])` has length 0, as a never-written list has. A source
+          // that yields something later re-runs this through `elem`.
+          else if ((cs->no_static_arity && (cs->vars.n || !elem)) || !cs->defs.n ||
+              (elem && elem->out != fa->type_world.bottom_type) ||
               sym_string->specializers.set_in(cs->sym) || sym_bytes->specializers.set_in(cs->sym))
             rtype = type_union(rtype, fa->type_world.size_type);
           else
