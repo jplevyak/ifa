@@ -4685,7 +4685,7 @@ static void emit_send_call_impl(EmitCtx &ctx, PNode *pn) {
               // issues/250: a class attribute holding one of two functions:
               // the class does not tell which.
               if ((slots[ci] == -1 || rt_slots[ri] == -1) && !clones_interchangeable(class_funs[ci], fun_val))
-                codegen_fail(pn, "the receiver's class does not decide which of two functions this calls (issues/251)");
+                codegen_fail(pn, "the receiver's class does not decide which of two functions this calls (issues/252)");
               found = true;
               break;
             }
@@ -4908,7 +4908,8 @@ static void emit_send_call_impl(EmitCtx &ctx, PNode *pn) {
         llvm::Value *cres = slot_store_cast(callv, res_ty);
         if (cres->getType() == res_ty) Builder->CreateStore(cres, res_slot);
       };
-      auto emit_direct_call = [&](Fun *cfun) {
+      auto emit_direct_call = [&](Fun *cfun, Sym *cls = nullptr) {
+        int carrier_slot = cls ? cg_class_value_carrier_slot(cfun, pn, cls) : -1;
         llvm::Function *clf = TheModule->getFunction(cfun->cg_string);
         if (!clf) return;
         std::vector<llvm::Value *> cargs;
@@ -4926,7 +4927,15 @@ static void emit_send_call_impl(EmitCtx &ctx, PNode *pn) {
           if (cai >= clft->getNumParams()) break;
           int i = (int)Position2int(cp->pos[0]) - 1;
           if (i < 0 || i >= pn->rvals.n) { cargs_ok = false; break; }
-          llvm::Value *aval = value_for_var(ctx, pn->rvals[i]);
+          llvm::Value *aval;
+          if (!i && carrier_slot >= 0) {  // issues/251: the receiver holds the function's captured variables
+            if (!llvm_member_exists(cls, carrier_slot))
+              codegen_fail(pn, "e%d of '%s' is read by a call no read was planned for (issues/251)", carrier_slot,
+                           cls->name ? cls->name : "?");
+            aval = Builder->CreateLoad(
+                ptr_ty, Builder->CreateStructGEP(sym_to_llvm_struct(cls), recv, llvm_fld(cls, carrier_slot)), "carrier");
+          } else
+            aval = value_for_var(ctx, pn->rvals[i]);
           if (!aval) { cargs_ok = false; break; }
           llvm::Type *pt = clft->getParamType(cai);
           if (llvm::Value *a = nil_scalar_adapt(aval, pt)) aval = a;  // issues/048
@@ -5035,7 +5044,11 @@ static void emit_send_call_impl(EmitCtx &ctx, PNode *pn) {
           // method-pointer slot to indirect through -- see the
           // detection above); call it directly instead of the
           // slot-indirect emission below.
-          emit_direct_call(class_funs[ci]);
+          int carrier_slot = cg_class_value_carrier_slot(class_funs[ci], pn, classes[ci]);
+          if (carrier_slot >= 0 && class_recv_ridx[ci] >= 0 && class_recv_ridx[ci] < pn->rvals.n &&
+              pn->rvals[class_recv_ridx[ci]])
+            cg_note_arm_cast(classes[ci], pn->rvals[class_recv_ridx[ci]]->type, carrier_slot);
+          emit_direct_call(class_funs[ci], classes[ci]);
           Builder->CreateBr(merge_bb);
           Builder->SetInsertPoint(next_bb);
           continue;

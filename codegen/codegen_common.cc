@@ -1834,6 +1834,29 @@ static bool cg_class_value_holds(Sym *t, cchar *name, Fun *candidate) {
   return !known;
 }
 
+// pyc issues/251: on a method send whose arm for class `cls` calls `candidate`
+// directly, the first argument is the selector; a function with captured
+// variables wants the instance that carries them, which the receiver holds as
+// the attribute's value. Returns that field, or -1 when `candidate` reads no
+// such argument.
+int cg_class_value_carrier_slot(Fun *candidate, PNode *pn, Sym *cls) {
+  if (!candidate || !pn->rvals.n || !pn->rvals[0] || !pn->rvals[0]->sym || !pn->rvals[0]->sym->is_symbol) return -1;
+  cchar *name = pn->rvals[0]->sym->name;
+  if (!cg_class_value_attr(cls, name)) return -1;
+  MPosition p;
+  p.push(1);
+  Var *carrier = candidate->args.get(cannonicalize_mposition(p));
+  if (!carrier || !carrier->live || !carrier->type || !carrier->type->is_closure_class) return -1;
+  name = if1_cannonicalize_string(if1, name);
+  for (int k = 0; k < cls->has.n; k++)
+    if (cls->has[k] && cls->has[k]->name && if1_cannonicalize_string(if1, cls->has[k]->name) == name &&
+        cg_field_live(cls, k))
+      return k;
+  codegen_fail(pn, "the captured variables of '%s' on class '%s' are not stored (issues/251)", name,
+               cls->name ? cls->name : "?");
+  return -1;
+}
+
 void poly_dispatch_classtag_targets(Fun *candidate, PNode *pn, Vec<cchar *> &directly_owned, Vec<Sym *> &classes,
                                      Vec<int> &slots, Vec<int> &rval_idxs) {
   if (!candidate || !candidate->sym || !candidate->sym->name || !pn) return;
@@ -1876,13 +1899,6 @@ void poly_dispatch_classtag_targets(Fun *candidate, PNode *pn, Vec<cchar *> &dir
           !(pn->rvals.n > 1 && pn->rvals[1]->sym && pn->rvals[1]->sym->aspect)) {
         if (candidate->sym->has.n && candidate->sym->has[0]->must_specialize == pn->rvals[0]->sym) continue;
         if (!cg_class_value_holds(ccls, pn->rvals[0]->sym->name, candidate)) continue;
-        MPosition fp;
-        fp.push(1);
-        Var *carrier = candidate->args.get(cannonicalize_mposition(fp));
-        if (carrier && carrier->live && carrier->type && carrier->type->is_closure_class)
-          codegen_fail(pn, "'%s' is a function with captured variables on class '%s' and a method on another class "
-                           "this receiver may have: a call that chooses between them is not supported (issues/251)",
-                       pn->rvals[0]->sym->name, ccls->name ? ccls->name : "?");
         classes.add(ccls);
         slots.add(-1);  // a direct call
         rval_idxs.add((int)Position2int(cp->pos[0]) - 1);
@@ -4618,7 +4634,9 @@ static void cg_compute_slot_reads(FA *fa) {
           Vec<Sym *> rts;
           Vec<int> rt_slots, rt_ridxs;
           poly_dispatch_classtag_targets(cand, pn, directly_owned, rts, rt_slots, rt_ridxs);
-          for (int ri = 0; ri < rts.n; ri++) cg_note_slot_use(rts[ri], rt_slots[ri], 1);
+          for (int ri = 0; ri < rts.n; ri++)
+            cg_note_slot_use(rts[ri], rt_slots[ri] >= 0 ? rt_slots[ri] : cg_class_value_carrier_slot(cand, pn, rts[ri]),
+                             1);
           // The classes one dispatch spans are blind-cast to each other,
           // so they must agree on which slots exist. clone.cc's
           // collect_prefix_groups only inspects P_prim_period receivers

@@ -3056,7 +3056,7 @@ class CBackendEmitter : public VirtualCGEmitter {
               // issues/250: a class attribute holding one of two functions:
               // the class does not tell which.
               if ((slots[ci] == -1 || rt_slots[ri] == -1) && !clones_interchangeable(class_funs[ci], fun_val))
-                codegen_fail(pn, "the receiver's class does not decide which of two functions this calls (issues/251)");
+                codegen_fail(pn, "the receiver's class does not decide which of two functions this calls (issues/252)");
               found = true;
               break;
             }
@@ -3374,6 +3374,11 @@ class CBackendEmitter : public VirtualCGEmitter {
               Fun *cfun = class_funs[ci];
               emit_lhs(cfun);
               fprintf(fp, "%s(", cg_get_string(cfun));
+              int carrier_slot = cg_class_value_carrier_slot(cfun, pn, classes[ci]);
+              if (carrier_slot >= 0) {
+                cg_note_slot_use(classes[ci], carrier_slot, 1);
+                if (ci < recv_types.n) cg_note_arm_cast(classes[ci], recv_types[ci], carrier_slot);
+              }
               int wrote_one = 0;
               for (MPosition *p : cfun->positional_arg_positions) {
                 Var *av = cfun->args.get(p);
@@ -3382,7 +3387,9 @@ class CBackendEmitter : public VirtualCGEmitter {
                 cchar *ft = c_type(av), *at = c_type(pn->rvals[i]);
                 if (wrote_one) fputs(", ", fp);
                 wrote_one = 1;
-                if (!strcmp(ft, at))
+                if (!i && carrier_slot >= 0)  // issues/251: the receiver holds the function's captured variables
+                  fprintf(fp, "(%s)(void*)((%s)(void*)%s)->e%d", ft, cg_get_string(classes[ci]), recv_str, carrier_slot);
+                else if (!strcmp(ft, at))
                   fputs(cg_get_string(pn->rvals[i]), fp);
                 else if (cg_repr(av).scalar())
                   fprintf(fp, "(%s)%s", ft, cg_get_string(pn->rvals[i]));

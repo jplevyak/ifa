@@ -1273,7 +1273,14 @@ static void determine_layouts() {
         offset += size;
         continue;
       }
+      // pyc issues/251: a bound method whose function is an instance carrying
+      // captured variables for some receivers and the selector for others. The
+      // selector takes no storage: the call tells them apart by the receiver.
+      bool carrier = false;
+      if (cs->sym == sym_closure)
+        for (CreationSet *x : *iv->out->type) if (x && x->sym->is_closure_class) carrier = true;
       for (CreationSet *x : *iv->out->type) if (x) {
+        if (carrier && !x->sym->size && x->sym->is_symbol) continue;
         if (size && x->sym->size != size) {
           fprintf(stderr, "mismatched field members:");
           for (CreationSet *y : *iv->out->type) if (y)

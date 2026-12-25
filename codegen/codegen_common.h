@@ -354,6 +354,7 @@ void poly_dispatch_directly_owned(Vec<Fun *> *candidates, Vec<cchar *> &out);
 // through the same Fun. No-op (appends nothing) if `candidate`'s Sym
 // has no name: unnamed/lambda candidates never take the classtag
 // route.
+int cg_class_value_carrier_slot(Fun *candidate, PNode *pn, Sym *cls);
 void poly_dispatch_classtag_targets(Fun *candidate, PNode *pn, Vec<cchar *> &directly_owned, Vec<Sym *> &classes,
                                      Vec<int> &slots, Vec<int> &rval_idxs);
 
