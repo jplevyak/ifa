@@ -3852,17 +3852,6 @@ bool emit_send_primitive(EmitCtx &ctx, PNode *pn) {
     args.push_back(fmt);
     bool is_tuple = arg_var->type && arg_var->type->type_kind == Type_RECORD &&
                     !cg_has_classtag(arg_var->type) && arg_var->type->has.n > 0;
-    // issues/168: a format constant only HERE (propagated into str.__mod__)
-    // was never read by the frontend, so a number meeting its `%s` is
-    // unconverted, and _CG_format_string would read it as a pointer. Take
-    // the tagged path, which renders it, as for a format not known at all
-    // -- deciding BEFORE `coerce`, since a tagged argument keeps its own
-    // type. Mirrors format_string_codegen.
-    for (int i = 0; cfmt && i < convs.n; i++) {
-      if (!strchr("sra", convs[i])) continue;
-      Sym *at = is_tuple ? (i < arg_var->type->has.n ? arg_var->type->has[i]->type : nullptr) : arg_var->type;
-      if (is_num(at)) { cfmt = nullptr; convs.clear(); }
-    }
     if (is_tuple) {
       llvm::StructType *rec_ty = sym_to_llvm_struct(arg_var->type);
       llvm::Value *rec = value_for_var(ctx, arg_var);
@@ -3885,40 +3874,10 @@ bool emit_send_primitive(EmitCtx &ctx, PNode *pn) {
       av = coerce(av, arg_var->type, convs.n == 1 ? convs[0] : 0);
       args.push_back(av);
     }
-    // issues/165, the half left open: with a NON-constant format there is
-    // no conversion to match each argument against, so `coerce` above sees
-    // conv == 0 -- it widens an integer and leaves a FLOAT alone, and that
-    // double then meets `%d` in the wrong register class. Neither end can
-    // fix it alone: the emitter cannot see the format, the runtime cannot
-    // see the types. So pass the TYPES as a tag string and let
-    // _CG_format_string_tagged pair them up. Mirrors format_string_codegen
-    // in python_ifa_main.cc, kept in sync the way the rest of this
-    // primitive's logic already is.
-    llvm::FunctionType *ft;
-    llvm::FunctionCallee fn;
-    llvm::Value *res;
-    if (!cfmt) {
-      std::string tags;
-      auto tag_of = [&](Sym *t) -> char {
-        if (!is_num(t)) return 's';
-        if (t == sym_bool) return 'b';  // "%s" % True is "True", not "1"
-        return t->num_kind == IF1_NUM_KIND_FLOAT ? 'f' : 'i';
-      };
-      if (is_tuple)
-        for (int i = 0; i < arg_var->type->has.n; i++) tags += tag_of(arg_var->type->has[i]->type);
-      else
-        tags += tag_of(arg_var->type);
-      llvm::Value *tagv = Builder->CreateGlobalString(tags, ".tags");
-      args.insert(args.begin() + 1, tagv);
-      ft = llvm::FunctionType::get(ptr_ty, {ptr_ty, ptr_ty}, /*isVarArg=*/true);
-      fn = TheModule->getOrInsertFunction("_CG_format_string_tagged", ft);
-      res = Builder->CreateCall(ft, fn.getCallee(), args);
-    } else {
-      // Declare as varargs: ptr (char *str, ...)
-      ft = llvm::FunctionType::get(ptr_ty, {ptr_ty}, /*isVarArg=*/true);
-      fn = TheModule->getOrInsertFunction("_CG_format_string", ft);
-      res = Builder->CreateCall(ft, fn.getCallee(), args);
-    }
+    // Declare as varargs: ptr (char *str, ...)
+    llvm::FunctionType *ft = llvm::FunctionType::get(ptr_ty, {ptr_ty}, /*isVarArg=*/true);
+    llvm::FunctionCallee fn = TheModule->getOrInsertFunction("_CG_format_string", ft);
+    llvm::Value *res = Builder->CreateCall(ft, fn.getCallee(), args);
     if (pn->lvals.n > 0 && pn->lvals.v[0])
       put_result(ctx, pn->lvals.v[0], res);
     return true;
