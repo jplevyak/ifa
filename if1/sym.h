@@ -115,6 +115,8 @@ class BasicSym : public gc {
                                       // function value UNBOUND (P_prim_period's
                                       // bare-value rule) instead of binding
                                       // the receiver.
+  unsigned int is_class_value_name : 1;  // symbol: some class defines this name as a value (value_attrs)
+  unsigned int is_closure_class : 1;  // class of the instances that carry a function's captured variables
   unsigned int is_class_method : 1;   // fun Sym: Python @classmethod -- first
                                       // formal receives the CLASS value the
                                       // call was made through, not an instance.
@@ -265,6 +267,12 @@ class Sym : public BasicSym {
   // class-body members: methods, class data), which the class VALUE has
   // (`hasattr(C, "m")`); instance fields are not among them.   *type*
   Vec<cchar *> class_attrs;
+  // pyc issues/250: on the same prototype, the names whose definition in the
+  // class (its MRO's first) is a VALUE the class body computes, not a method:
+  // a read gets what the slot holds and is never dispatched to a method of
+  // that name. For those in bound_value_attrs no instance stores its own, so
+  // a function there was found on the class and binds the receiver.   *type*
+  Vec<cchar *> value_attrs, bound_value_attrs;
 
   void *temp;  // algorithmic temp             *type*
   llvm::Type *llvm_type;

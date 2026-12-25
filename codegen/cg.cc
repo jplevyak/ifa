@@ -3052,7 +3052,14 @@ class CBackendEmitter : public VirtualCGEmitter {
               added_any = true;
               bool found = false;
               for (int ci = 0; ci < classes.n; ci++)
-                if (cg_tag_family(classes[ci]) == cg_tag_family(rt)) { found = true; break; }
+                if (cg_tag_family(classes[ci]) == cg_tag_family(rt)) {
+              // issues/250: a class attribute holding one of two functions:
+              // the class does not tell which.
+              if ((slots[ci] == -1 || rt_slots[ri] == -1) && !clones_interchangeable(class_funs[ci], fun_val))
+                codegen_fail(pn, "the receiver's class does not decide which of two functions this calls (issues/251)");
+              found = true;
+              break;
+            }
               if (!found) {
                 classes.add(rt);
                 slots.add(rt_slots[ri]);

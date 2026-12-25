@@ -41,6 +41,8 @@ BasicSym::BasicSym(void)
       is_generator(0),
       is_static_method(0),
       is_class_method(0),
+      is_class_value_name(0),
+      is_closure_class(0),
       intent(0),
       is_meta_type(0),
       is_unique_type(0),

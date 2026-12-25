@@ -151,6 +151,36 @@ cchar *selector_cs_name(CreationSet *sel) {
   return nullptr;
 }
 
+// pyc issues/250: does class `cls` define `name` (canonical) as a value?
+static bool class_value_attr(Sym *cls, cchar *name) {
+  Sym *proto = cls ? cls->self : nullptr;
+  return proto && proto != cls && proto->var && proto->value_attrs.set_in((char *)name);
+}
+
+// Does a function found on a class bind the receiver?
+static bool class_value_binds(CreationSet *c) {
+  return c->sym->is_closure_class || (c->sym->fun && !c->sym->fun->sym->is_static_method);
+}
+
+// A read of a class attribute that is a value, held in `iv`. A function found
+// on the class binds the receiver, one with captured variables too, except a
+// static method. A bound method or partial application does not bind again,
+// and nothing binds when the class itself is read (`C.g`) or the function may
+// be the instance's own.
+static void read_class_value(PNode *p, AVar *iv, AVar *result, Sym *proto, cchar *name, bool partial,
+                             Vec<AVar *> &methods) {
+  if (!iv) return;
+  iv->arg_of_send.add(result);
+  Vec<CreationSet *> bound, plain;
+  bool binds = partial && p->rvals[1]->sym != proto && proto->bound_value_attrs.set_in((char *)name);
+  for (CreationSet *c : iv->out->sorted) {
+    (binds && class_value_binds(c) ? bound : plain).add(c);
+  }
+  flow_var_type_permit(result, plain.n ? make_AType(plain) : fa->type_world.bottom_type);
+  flow_vars(iv, result);
+  if (bound.n) methods.add(iv);
+}
+
 // ifa/221 step 1: what `obj.sel` binds to in contour `es`. Flows the data-valued
 // part of the read into `result` (as the period prim always has) and returns
 // the method values with the receiver each binds to: `funs[i]` bound to
@@ -158,7 +188,8 @@ cchar *selector_cs_name(CreationSet *sel) {
 static bool period_bindings(PNode *p, EntrySet *es, AVar *result, Vec<AVar *> &funs, Vec<AVar *> &recvs) {
   AVar *obj = make_AVar(p->rvals[1], es);
   AVar *selector = make_AVar(p->rvals[3], es);
-  Vec<AVar *> methods;
+  Vec<AVar *> methods, value_methods;
+  Vec<CreationSet *> value_css;
   bool may_unset = false;  // issues/219: some receiver may lack the field
   set_container(result, obj);
   bool partial = p->code->partial != Partial_NEVER;
@@ -255,6 +286,31 @@ static bool period_bindings(PNode *p, EntrySet *es, AVar *result, Vec<AVar *> &f
       }
       CreationSet *cs = ocs;
       AVar *iv = cs->var_map.get(symbol);
+      // pyc issues/250: the class defines the name as a value its body
+      // computes (`g = deco(f)`). The read gets the value, and a base's
+      // method of that name is hidden, whatever the value turns out to be.
+      // Under a static dispatch aspect (`super().g`) the aspect's class
+      // decides, and its prototype holds the value.
+      {
+        cchar *name = if1_cannonicalize_string(if1, symbol);
+        Sym *aspect = p->rvals[1]->sym ? p->rvals[1]->sym->aspect : nullptr;
+        bool own = class_value_attr(cs->sym, name);
+        Sym *from = aspect ? (class_value_attr(aspect, name) ? aspect : nullptr) : own ? cs->sym : nullptr;
+        if (from) {
+          meta_answered.set_add(cs);
+          value_css.add(cs);
+          if (!aspect)
+            read_class_value(p, iv, result, from->self, name, partial, value_methods);
+          else {
+            AVar *pav = make_AVar(from->self->var, es);
+            pav->arg_of_send.add(result);
+            for (CreationSet *pcs : pav->out->sorted)
+              if (pcs) read_class_value(p, pcs->var_map.get(symbol), result, from->self, name, partial, value_methods);
+          }
+          continue;
+        }
+        if (own) continue;  // the class's own value is not what super() reads
+      }
       if (p->prim->raiser && !may_unset && cs_field_may_be_unset(cs, symbol)) may_unset = true;
       if (iv) {
         iv->arg_of_send.add(result);
@@ -310,9 +366,46 @@ static bool period_bindings(PNode *p, EntrySet *es, AVar *result, Vec<AVar *> &f
       }
     }
   }
+  // pyc issues/250: a value found on the class binds the receivers of the
+  // classes that define it, and the selector dispatch below the others. Kept
+  // apart for any name some class defines as a value, whichever receivers have
+  // arrived: a call edge made on the first of them would keep the merged set.
+  AVar *value_recv = nullptr;
+  bool apart = false;
+  for (CreationSet *sel : selector->out->sorted) {
+    cchar *name = selector_cs_name(sel);
+    Sym *s = name ? if1->symbols.get(name) : nullptr;
+    if (s && s->is_class_value_name) apart = true;
+  }
+  if (apart) {
+    fill_tvals(es->fun, p, 8);
+    value_recv = make_AVar(p->tvals[4], es);
+    p->tvals[4]->sym->aspect = p->rvals[1]->sym ? p->rvals[1]->sym->aspect : nullptr;
+    flow_var_type_permit(value_recv, value_css.n ? make_AType(value_css) : fa->type_world.bottom_type);
+    flow_vars(obj, value_recv);
+    // What the call through the closure reads (partial_application): each
+    // function set with its own receivers, since a send matches every function
+    // in its operand with every receiver. Restricted here, and fed from the
+    // closure's fields there.
+    AVar *value_fun = make_AVar(p->tvals[5], es), *selector_fun = make_AVar(p->tvals[6], es);
+    AVar *selector_recv = make_AVar(p->tvals[7], es);
+    p->tvals[7]->sym->aspect = p->tvals[4]->sym->aspect;
+    flow_var_type_permit(selector_recv, fa->type_world.bottom_type);
+    flow_var_type_permit(value_fun, fa->type_world.bottom_type);
+    for (AVar *x : value_methods) {
+      Vec<CreationSet *> fns;
+      for (CreationSet *c : x->out->sorted) if (class_value_binds(c)) fns.add(c);
+      flow_var_type_permit(value_fun, make_AType(fns));
+    }
+    flow_var_type_permit(selector_fun, selector->out);
+  }
   for (AVar *x : methods) {
     funs.add(x);
     recvs.add(obj);
+  }
+  for (AVar *x : value_methods) {
+    funs.add(x);
+    recvs.add(value_recv);
   }
   // ifa/130 A1: a receiver whose member of this name holds DATA (no
   // function value) was answered above, by that member: its class's
@@ -340,6 +433,10 @@ static bool period_bindings(PNode *p, EntrySet *es, AVar *result, Vec<AVar *> &f
         if (!symbol) symbol = sel->sym->constant;
         if (!symbol) symbol = sel->sym->imm.v_string;
         AVar *iv = symbol ? cs->var_map.get(symbol) : nullptr;
+        // `super().g` reaches the base's method past the class's own value
+        // (a class whose value it reads is in meta_answered).
+        if (p->rvals[1]->sym && p->rvals[1]->sym->aspect && class_value_attr(cs->sym, if1_cannonicalize_string(if1, symbol)))
+          continue;
         if (iv && iv->out && iv->out->n &&
             type_intersection(iv->out, fa->type_world.function_type) == fa->type_world.bottom_type)
           data = true;
@@ -348,10 +445,12 @@ static bool period_bindings(PNode *p, EntrySet *es, AVar *result, Vec<AVar *> &f
       else dispatch.add(cs);
     }
     AVar *recv = obj;
-    if (data_only && dispatch.n) {
+    if ((data_only || apart) && dispatch.n) {
       fill_tvals(es->fun, p, 3);
       recv = make_AVar(p->tvals[2], es);
+      p->tvals[2]->sym->aspect = p->rvals[1]->sym ? p->rvals[1]->sym->aspect : nullptr;
       flow_var_type_permit(recv, make_AType(dispatch));
+      if (apart) flow_var_type_permit(make_AVar(p->tvals[7], es), make_AType(dispatch));
       flow_vars(obj, recv);
     }
     if (!data_only || dispatch.n) {

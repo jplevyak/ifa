@@ -704,7 +704,19 @@ static bool cg_slot_is_fn(Sym *t) {
   }
   return false;
 }
+// pyc issues/250: does the class of the record type `t` define `name` as a
+// value (Sym::value_attrs)? `t` may be a clone's own type.
+static bool cg_class_value_attr(Sym *t, cchar *name) {
+  if (!t || !name || t->type_kind != Type_RECORD) return false;
+  Sym *cls = t->creators.n && t->creators[0] ? t->creators[0]->sym : t;
+  Sym *proto = cls->self;
+  return proto && proto != cls && proto->value_attrs.set_in((char *)if1_cannonicalize_string(if1, name));
+}
+
 int cg_method_slot(Sym *ct, cchar *name, bool fn_only) {
+  // The member of that name is the value, which an inherited method that a
+  // constructor installs would overwrite.
+  if (cg_class_value_attr(ct, name)) return -1;
   int first = -1;
   for (int k = 0; k < ct->has.n; k++) {
     if (!ct->has[k] || ct->has[k]->name != name || !cg_field_live(ct, k)) continue;
@@ -1800,6 +1812,28 @@ void poly_dispatch_directly_owned(Vec<Fun *> *candidates, Vec<cchar *> &out) {
   }
 }
 
+// Does the attribute `name` of record type `t` hold `candidate`'s function (or
+// the instance carrying its captured variables)? Two classes' values can be
+// analysed as each other's when the functions do not say which class `self` is.
+static bool cg_class_value_holds(Sym *t, cchar *name, Fun *candidate) {
+  MPosition p;
+  p.push(1);
+  MPosition *cp = cannonicalize_mposition(p);
+  Vec<CreationSet *> fns;
+  for (EntrySet *es : candidate->ess)
+    if (AVar *a = es ? es->args.get(cp) : nullptr)
+      for (CreationSet *c : a->out->sorted) fns.set_add(c);
+  if (!fns.n) return true;
+  bool known = false;
+  for (CreationSet *cs : t->creators) {
+    AVar *iv = cs ? cs->var_map.get(if1_cannonicalize_string(if1, name)) : nullptr;
+    if (!iv || !iv->out->n) continue;
+    known = true;
+    for (CreationSet *c : iv->out->sorted) if (fns.set_in(c)) return true;
+  }
+  return !known;
+}
+
 void poly_dispatch_classtag_targets(Fun *candidate, PNode *pn, Vec<cchar *> &directly_owned, Vec<Sym *> &classes,
                                      Vec<int> &slots, Vec<int> &rval_idxs) {
   if (!candidate || !candidate->sym || !candidate->sym->name || !pn) return;
@@ -1820,7 +1854,9 @@ void poly_dispatch_classtag_targets(Fun *candidate, PNode *pn, Vec<cchar *> &dir
     Var *argv = candidate->args.get(cp);
     if (!argv || !argv->type) continue;
     Sym *csym = argv->type;
-    if (method_send && csym == sym_symbol) continue;  // the selector
+    // The selector's position. A function that is a class attribute's value
+    // (issues/250) has itself there, or what carries its captured variables.
+    if (method_send && (!pi || csym == sym_symbol)) continue;
     Vec<Sym *> members;  // classes to search: the type itself, or its union members
     bool from_union = csym->type_kind == Type_SUM;
     if (from_union) {
@@ -1833,6 +1869,31 @@ void poly_dispatch_classtag_targets(Fun *candidate, PNode *pn, Vec<cchar *> &dir
       // candidate keeps using that candidate's own override -- this
       // candidate's (looser, unioned) match must not steal it.
       if (from_union && ccls->name && directly_owned.set_in(ccls->name)) continue;
+      // pyc issues/250: the class defines the name as a value, so its
+      // instances have no method slot for it: they call the function the
+      // value is, and never a base's method, which the name hides.
+      if (method_send && cg_class_value_attr(ccls, pn->rvals[0]->sym->name) &&
+          !(pn->rvals.n > 1 && pn->rvals[1]->sym && pn->rvals[1]->sym->aspect)) {
+        if (candidate->sym->has.n && candidate->sym->has[0]->must_specialize == pn->rvals[0]->sym) continue;
+        if (!cg_class_value_holds(ccls, pn->rvals[0]->sym->name, candidate)) continue;
+        MPosition fp;
+        fp.push(1);
+        Var *carrier = candidate->args.get(cannonicalize_mposition(fp));
+        if (carrier && carrier->live && carrier->type && carrier->type->is_closure_class)
+          codegen_fail(pn, "'%s' is a function with captured variables on class '%s' and a method on another class "
+                           "this receiver may have: a call that chooses between them is not supported (issues/251)",
+                       pn->rvals[0]->sym->name, ccls->name ? ccls->name : "?");
+        classes.add(ccls);
+        slots.add(-1);  // a direct call
+        rval_idxs.add((int)Position2int(cp->pos[0]) - 1);
+        found = true;
+        continue;
+      }
+      // Such a function may accept other classes too (through `super().g`, or
+      // a function without a receiver type), but not as this name's method.
+      if (method_send && pn->rvals[0]->sym->is_class_value_name && candidate->sym->has.n &&
+          candidate->sym->has[0]->must_specialize != pn->rvals[0]->sym)
+        continue;
       int k = cg_method_slot(ccls, method_name, true);
       if (k >= 0) {
         classes.add(ccls);

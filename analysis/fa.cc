@@ -2857,7 +2857,30 @@ static int partial_application(PNode *p, EntrySet *es, CreationSet *cs, Vec<AVar
   } else
     closures = &c;
   closures->set_add(cs);
-  int r = all_applications(p, es, fun, a, n, 1, partial, def, closures);
+  // pyc issues/250: an attribute read that may bind a class's own value for
+  // some receivers and the selector for others (period_bindings) keeps the
+  // two pairs apart. The closure's fields hold the union of each, which would
+  // pair a base's method with a class that hides it.
+  EntrySet *des = (EntrySet *)cs->defs[0]->contour;
+  int r;
+  if (!(def->prim && def->prim->index == P_prim_period && cs->vars.n == 2 && def->tvals.n > 7 && def->tvals[7] &&
+        make_AVar(def->tvals[7], des)->restrict))
+    r = all_applications(p, es, fun, a, n, 1, partial, def, closures);
+  else {
+    fun->arg_of_send.add(result);
+    r = -2;
+    static const int pairs[2][2] = {{5, 4}, {6, 7}};  // the value and its receivers, the selector and its
+    for (auto &pr : pairs) {
+      AVar *f = make_AVar(def->tvals[pr[0]], des), *recv = make_AVar(def->tvals[pr[1]], des);
+      flow_vars(cs->vars[0], f);
+      flow_vars(cs->vars[1], recv);
+      f->arg_of_send.add(result);
+      recv->arg_of_send.add(result);
+      a[a.n - 1] = recv;
+      int x = all_applications(p, es, f, a, n, 1, partial, def, closures);
+      if (x > r) r = x;
+    }
+  }
   if (!r) cs->closure_used = 1;
   return r;
 }

@@ -681,7 +681,64 @@ static void inline_prim_chain(Fun *f, PNode *p, Fun *fn, Vec<PNode *> *chain) {
   inline_check(f);
 }
 
+// pyc issues/250: an attribute read that binds a function VALUE to the
+// receiver: a class attribute holding an instance that carries captured
+// variables. The function is not the one the selector names; it is what the
+// receiver's slot holds. So the read becomes two sends: the slot's load, and
+// a partial application of the loaded value to the receiver, which the
+// closure rewrite below and codegen treat like any other.
+static void split_bound_value_reads(Fun *f) {
+  Vec<PNode *> reads;
+  for (PNode *p : f->fa_all_PNodes)
+    if (p->live && p->fa_live && p->code && p->code->kind == Code_SEND && is_period_prim(p) && is_closure_create(p) &&
+        p->lvals[0]->live) {
+      Sym *t = p->lvals[0]->type;
+      Sym *fn = t->has.n == 2 && t->has[0] ? t->has[0]->type : nullptr;
+      if (fn && fn->is_closure_class) reads.add(p);
+    }
+  for (PNode *p : reads) {
+    inline_check(f);
+    Sym *t = p->lvals[0]->type->has[0]->type;
+    Sym *s = new_Sym();
+    s->nesting_depth = f->sym->nesting_depth + 1;
+    s->in = f->sym;
+    s->type = t;
+    Var *v = new_live_Var(s);
+    s->var = v;
+    PNode *n = new PNode(new Code(Code_SEND));
+    n->code->ast = p->code->ast;
+    n->lvals.move(p->lvals);
+    // A closure of given parts (issues/227), which both backends emit.
+    n->prim = prim_make;
+    for (Sym *k : {sym_primitive, sym_make, sym_closure}) n->rvals.add(k->var ? k->var : (k->var = new Var(k)));
+    n->rvals.add(v);
+    n->rvals.add(p->rvals[1]);
+    // `super().g` binds the parent's value, which the parent's prototype
+    // holds; the instance's own slot holds what overrides it.
+    if (Sym *asp = p->rvals[1]->sym ? p->rvals[1]->sym->aspect : nullptr)
+      if (asp->self && asp->self != asp && asp->self->var) p->rvals[1] = asp->self->var;
+    n->creates = p->creates;
+    n->live = n->fa_live = 1;
+    p->creates = nullptr;
+    p->lvals.clear();
+    p->lvals.add(v);
+    v->def = p;
+    n->lvals[0]->def = n;
+    for (PNode *x : p->cfg_succ) {
+      x->cfg_pred[x->cfg_pred.index(p)] = n;
+      n->cfg_succ.add(x);
+    }
+    p->cfg_succ.clear();
+    p->cfg_succ.add(n);
+    n->cfg_pred.add(p);
+    inline_check(f);
+  }
+  if (reads.n) f->collect_Vars(f->fa_all_Vars, &f->fa_all_PNodes);
+}
+
 static int inline_single_sends(FA *fa) {
+  for (Fun *f : fa->funs) split_bound_value_reads(f);
+
   Map<Fun *, PNode *> single_send;
   Map<Fun *, int> identity_send;
   Map<Fun *, Vec<PNode *> *> chain_send;  // chain of >=2 prim sends (issue 006)
@@ -837,7 +894,8 @@ static int inline_single_sends(FA *fa) {
             p->rvals.add(c->rvals.v[3]);
             p->rvals.add(c->rvals.v[1]);
           } else {
-            for (Var *v : c->rvals) p->rvals.add(v);
+            int parts = c->prim && c->prim->index == P_prim_make ? 3 : 0;  // `make closure`, as split_bound_value_reads writes it
+            for (int i = parts; i < c->rvals.n; i++) p->rvals.add(c->rvals[i]);
           }
           for (int i = 1; i < rvals.n; i++) p->rvals.add(rvals[i]);
           record_inline_event(INLINE_CLOSURE, f, p, 0); dbg_note_inline(INLINE_CLOSURE, f, p, 0);
