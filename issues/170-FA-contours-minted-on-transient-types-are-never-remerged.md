@@ -71,3 +71,36 @@ Step 2: msp_ss has no argument-vs-formal mismatch at the `ord('q')` site;
 `tests/cross_type_eq.py` and `tests/minmax_3arg.py` pass under
 `--fa-inline=0`. Step 3: `PYC_CSMERGE=1` on voronoi and bh converges
 without the pass cap, output unchanged, `css` down; then it defaults on.
+
+## A small repro (2026-12-24, from issues/249)
+
+```python
+class M:
+    def __init__(self, r):
+        self.r = r
+    def __mul__(self, o):
+        if isinstance(o, (int, float)):
+            return M(self.r * o)
+        if isinstance(o, M):
+            return M(self.r * o.r)
+        return NotImplemented
+    def __rmul__(self, o):
+        if isinstance(o, (int, float)):
+            return M(self.r * o)
+        if isinstance(o, M):
+            return M(self.r * o.r)
+        return NotImplemented
+
+print((2.5 * M(2)).r)
+m = M(3)
+m *= 4
+print(m.r)
+```
+
+`codegen: cannot resolve the call to '__mul__' (candidates: M.__mul__, M.__mul__)` at
+`m *= 4`. `m` never holds a float M. An early pass lets the float M that `2.5 * M(2)` makes
+reach `m`; `__mul__` then gets a contour for a float `self`, whose result is a float M and
+flows back into `m`. Nothing outside that loop supports it, and it is there at convergence.
+`IFA_DBG_FUNES=__mul__` shows the receiver `{M int, M float}` at line `m *= 4`. With
+`__rmul__ = __mul__` in place of the second method it compiles, but only while the class
+body's read of `__mul__` types a pass later (issues/249).
