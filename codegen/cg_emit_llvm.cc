@@ -698,8 +698,10 @@ static Sym *fun_sym_for_var(Var *v);
 // one of them), the value is that clone, the one this contour's own
 // calls of it reach -- not whichever clone `f->fun` is. A front end that
 // passes a function to C (langwb's thread spawn, which calls its runner)
-// needs the clone that matches the contour; anything else that only
-// compares the value sees the same function. nullptr: no such clone.
+// needs the clone that matches the contour. Only there: a value the program
+// itself compares, to choose what to call, must be one address wherever it
+// was taken (pyc issues/260). nullptr: no such clone.
+static bool external_call_args = false;  // emitting a registered primitive's operands
 static llvm::Value *fun_clone_called_in(Fun *in, Sym *f) {
   if (!in || !f || !f->fun) return nullptr;
   Fun *pick = nullptr;
@@ -726,7 +728,7 @@ llvm::Value *value_for_var(EmitCtx &ctx, Var *v) {
   if (v->type && v->type->is_fun)
     if (Sym *fs = fun_sym_for_var(v))
       if (fs->fun) {
-        if (llvm::Value *c = fun_clone_called_in(ctx.fn, fs)) return c;
+        if (llvm::Value *c = external_call_args ? fun_clone_called_in(ctx.fn, fs) : nullptr) return c;
         return fun_identity_token(fs);
       }
   // issues/219: a class used as a value is its class object's address,
@@ -796,7 +798,7 @@ llvm::Value *value_for_var(EmitCtx &ctx, Var *v) {
   // its value is the same address: dict.__setitem__'s `v` in `d[k] = f`.
   if (Sym *fs = fun_sym_for_var(v))
     if (fs->fun) {
-      if (llvm::Value *c = fun_clone_called_in(ctx.fn, fs)) return c;
+      if (llvm::Value *c = external_call_args ? fun_clone_called_in(ctx.fn, fs) : nullptr) return c;
       return fun_identity_token(fs);
     }
   if ((v->type && v->type == sym_nil_type) || (v->sym && (v->sym == sym_nil || v->sym == sym_nil_type))) {
@@ -926,6 +928,13 @@ static Sym *fun_sym_for_var(Var *v) {
   if (v->sym && v->sym->is_fun) return v->sym;
   if (v->type && v->type->is_fun) return v->type;
   return nullptr;
+}
+
+// A symbol as a value: its number, as the C backend's _CG_Symbol.
+static llvm::Value *symbol_token(Sym *s) {
+  if (!s || !s->is_symbol) return nullptr;
+  return llvm::ConstantExpr::getIntToPtr(llvm::ConstantInt::get(llvm::Type::getInt64Ty(*TheContext), (uint64_t)s->id),
+                                         llvm::PointerType::getUnqual(*TheContext));
 }
 
 // The identity of a function value, for id()/hash(). It must be the SAME
@@ -1093,7 +1102,7 @@ bool emit_send_period(EmitCtx &ctx, PNode *pn) {
     put_result(ctx, dst_var, dst);
 
     // e0 = selector (rvals[3]).
-    llvm::Value *sel = value_for_var(ctx, pn->rvals.v[3]);
+    llvm::Value *sel = symbol_token(symbols.n == 1 ? symbols.v[0] : pn->rvals.v[3]->sym);
     if (sel) {
       llvm::Value *e0 = Builder->CreateStructGEP(closure_struct, dst, 0);
       // Coerce selector to e0's field type (opaque-ptr-aware).
@@ -2869,7 +2878,9 @@ static bool emit_send_is(EmitCtx &ctx, PNode *pn) {
       rhs = llvm::ConstantInt::get(t, 0);
     }
   } else {
-    rhs = value_for_var(ctx, rhs_var);
+    // pyc issues/260: a callee compared with a selector or a function.
+    rhs = rhs_var->sym->is_fun ? fun_identity_token(rhs_var->sym) : symbol_token(rhs_var->sym);
+    if (!rhs) rhs = value_for_var(ctx, rhs_var);
     if (!rhs) return false;
     // Coerce to lhs's type if needed.
     if (lhs->getType() != rhs->getType()) {
@@ -3592,6 +3603,10 @@ void emit_none_check(EmitCtx &ctx, Var *recv, cchar *sel);
 static EmitCtx *g_active_emit_ctx = nullptr;
 
 bool emit_send_primitive(EmitCtx &ctx, PNode *pn) {
+  struct Args {
+    Args() { external_call_args = true; }
+    ~Args() { external_call_args = false; }
+  } args_scope;
   if (!pn || !pn->prim || pn->prim->index != P_prim_primitive) return false;
   if (pn->rvals.n < 2 || !pn->rvals.v[1] || !pn->rvals.v[1]->sym) return false;
 

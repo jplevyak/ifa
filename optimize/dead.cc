@@ -194,37 +194,41 @@ static void mark_live_avars(FA *fa) {
         // attribute read that marks it.
         // One class, or one and None, needs no slot: a null test and a
         // direct call decide it.
-        Vec<CreationSet *> recvs;
-        Vec<Sym *> classes;
-        auto add_receivers = [&](AVar *a) {
-          for (CreationSet *cs : a->out->sorted) {
-            if (!cs || !cs->sym || cs->sym->is_meta_type || !cs->type || cs->type->type_kind != Type_RECORD) continue;
-            recvs.set_add(cs);
-            if (!classes.in(cs->sym)) classes.add(cs->sym);
-          }
+        Map<cchar *, Vec<CreationSet *> *> recvs;
+        auto add_receivers = [&](cchar *selector, AVar *a) {
+          Vec<CreationSet *> *r = recvs.get(selector);
+          if (!r) recvs.put(selector, (r = new Vec<CreationSet *>));
+          for (CreationSet *cs : a->out->sorted)
+            if (cs && cs->sym && !cs->sym->is_meta_type && cs->type && cs->type->type_kind == Type_RECORD && !r->in(cs))
+              r->add(cs);
         };
-        cchar *selector = nullptr;
         if (p->rvals[0]->sym && p->rvals[0]->sym->is_symbol && p->rvals.n > 1) {
-          selector = p->rvals[0]->sym->name;
-          form_AVarMapElem(x, p->rvals[1]->avars) add_receivers(x->value);
+          form_AVarMapElem(x, p->rvals[1]->avars) add_receivers(p->rvals[0]->sym->name, x->value);
         } else {
           // pyc issues/255: a bound method kept as a value. The object it
           // holds decides, so the closure must keep it even when no method
-          // reads its `self` (split_bound_method_calls loads it).
+          // reads its `self` (split_callees loads it). And its
+          // first part, which says which method it is (issues/260).
           form_AVarMapElem(x, p->rvals[0]->avars) for (CreationSet *cs : x->value->out->sorted) {
-            if (!cs || cs->sym != sym_closure || cs->vars.n != 2 || cs->vars[0]->out->sorted.n != 1) continue;
+            if (!cs || cs->sym != sym_closure || !cs->vars.n || cs->vars[0]->out->sorted.n != 1) continue;
             Sym *s = cs->vars[0]->out->sorted[0]->sym;
-            if (!s || !s->is_symbol) continue;
-            selector = s->name;
+            if (!s) continue;
+            if (!cs->vars[0]->live) mark_live_avar(cs->vars[0]);
+            if (!s->is_symbol || cs->vars.n != 2) continue;
             if (!cs->vars[1]->live) mark_live_avar(cs->vars[1]);
-            add_receivers(cs->vars[1]);
+            add_receivers(s->name, cs->vars[1]);
           }
         }
-        if (selector && classes.n > 1)
-          for (CreationSet *cs : recvs) if (cs) {
-            AVar *iv = cs->var_map.get(selector);
-            if (iv && !iv->live) mark_live_avar(iv);
-          }
+        for (int i = 0; i < recvs.n; i++) {
+          if (!recvs[i].key) continue;
+          Vec<Sym *> classes;
+          for (CreationSet *cs : *recvs[i].value) if (!classes.in(cs->sym)) classes.add(cs->sym);
+          if (classes.n > 1)
+            for (CreationSet *cs : *recvs[i].value) {
+              AVar *iv = cs->var_map.get(recvs[i].key);
+              if (iv && !iv->live) mark_live_avar(iv);
+            }
+        }
         for (MPosition *pos : calls->v[0]->positional_arg_positions) {
           if (pos->pos.n != 1) continue;
           int i = (int)Position2int(pos->pos[0]) - 1;

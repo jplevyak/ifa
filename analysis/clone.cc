@@ -115,7 +115,7 @@ Sym *to_basic_type(Sym *t) {
   return 0;
 }
 
-static Sym *to_concrete_type(Sym *t) {
+Sym *to_concrete_type(Sym *t) {
   if (!t) return nullptr;
   if (t->type) t = t->type;
   if (t->is_symbol) return sym_symbol;

@@ -424,12 +424,25 @@ static cchar *c_rhs(Var *v) {
     Sym *fs = v->sym;
     if (fs->fun && !fs->fun->live)
       snprintf(s, sizeof(s), "(_CG_function)&_CG_fnid<%d>::token", fs->id);
-    else if (cchar *name = cg_get_string(v) ? cg_get_string(v) : fs->fun ? cg_get_string(fs->fun) : nullptr)
+    // The function's own name, not the Var's: that may be a global holding it
+    // (`plain is fs[0]` compared g49 with &g49).
+    else if (cchar *name = fs->fun ? cg_get_string(fs->fun) : cg_get_string(v))
       snprintf(s, sizeof(s), "(_CG_function)&%s", name);
     else
       return "NULL";
     return dupstr(s);
   }
+}
+
+// The value of a Var that can only be one function -- it is the function's
+// own Sym, is typed by it (a function is its own type), or folded to it. Such a Var may have
+// no store, as LLVM's value_for_var says: `fs[0]` folds away.
+static cchar *c_fun_value(Var *v) {
+  Sym *k = get_constant(v);
+  Sym *fs = v->sym->is_fun ? v->sym : v->type && v->type->is_fun ? v->type : k && k->is_fun ? k : nullptr;
+  if (!fs || !fs->fun) return nullptr;
+  Var of(fs);
+  return c_rhs(&of);
 }
 
 // A type's own ->size is 0 for a Type_SUM (a union has no single
@@ -451,14 +464,16 @@ static int resolve_uniform_size(Sym *t) {
   if (!t) return 0;
   if (cg_nil_scalar(t)) return cg_repr(t).width;  // issues/048: S and a None flag
   if (t->size) return t->size;
+  if (t->is_fun) return if1->pointer_size;  // a function's address (pyc issues/260)
   if (t->type_kind != Type_SUM || !t->has.n) return 0;
   int common = 0;
   for (Sym *m : t->has) {
     if (!m) continue;
     Sym *mt = m->type ? m->type : m;
-    if (!mt->size) return 0;
-    if (!common) common = mt->size;
-    else if (common != mt->size) return 0;
+    int size = mt->is_fun ? if1->pointer_size : mt->size;
+    if (!size) return 0;
+    if (!common) common = size;
+    else if (common != size) return 0;
   }
   return common;
 }
@@ -2445,9 +2460,11 @@ class CBackendEmitter : public VirtualCGEmitter {
       if (pn->lvals.n && cg_get_string(pn->lvals[0])) {
         // The class value first: a numeric class's own string is its C type.
         cchar *lhs = cg_builtin_class_value(pn->rvals[2]);
+        if (!lhs) lhs = c_fun_value(pn->rvals[2]);
         if (!lhs) lhs = cg_get_string(pn->rvals[2]);
         if (!lhs) lhs = cg_get_string(pn->rvals[2]->sym);
         cchar *rhs = cg_builtin_class_value(pn->rvals[3]);
+        if (!rhs) rhs = c_fun_value(pn->rvals[3]);
         if (!rhs) rhs = cg_get_string(pn->rvals[3]);
         if (!rhs) rhs = cg_get_string(pn->rvals[3]->sym);
         // A numeric operand (bool/int/float) is a value, not a pointer:
