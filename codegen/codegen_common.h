@@ -153,7 +153,11 @@ int cg_isinstance_tag_targets(PNode *pn, Sym *cls_type, Vec<Sym *> &concrete);
 // `concrete`. `guard_null` says the operand may be None, which has no tag
 // to read: the tag compare must then be guarded by `x != NULL`. Refuses as
 // cg_isinstance_tag_targets does.
-int cg_isinstance_plan(PNode *pn, bool &nil_test, bool &guard_null, Vec<Sym *> &concrete);
+int cg_isinstance_plan(PNode *pn, bool &nil_test, bool &guard_null, Vec<Sym *> &concrete, Sym *meta = nullptr);
+// pyc issues/258: the class operand is one of several classes: their meta
+// types, each planned alone (cg_isinstance_plan's `meta`) and joined by a test
+// of which one the operand is. Empty when it is one class or a tuple.
+void cg_isinstance_class_arms(PNode *pn, Vec<Sym *> &metas);
 
 // Is field i of record s live (present in the emitted struct)?
 // Shared by struct emission, field access elision, and the
@@ -176,6 +180,13 @@ Sym *resolve_union_store(Sym *obj, cchar *symbol);
 // issues/184: the prototype global of the class a class value (a receiver
 // typed by a META type) names -- where `cls.attr` is read -- or null.
 Var *cg_meta_proto_var(Sym *meta);
+// pyc issues/258: an attribute read through a value that is one of several
+// classes (`for c in [A, B]: c.n`). One arm per class: `classes[i]`'s class
+// object is what the value is compared with, `protos[i]` the prototype its
+// attribute is read from, at `slots[i]`. False when the receiver is not one;
+// `why` is set when it is and cannot be read.
+bool cg_class_read_arms(Sym *recv, cchar *symbol, Vec<Sym *> &classes, Vec<Var *> &protos, Vec<int> &slots,
+                        std::string &why);
 Var *cg_tuple_instance_proto_var(Sym *obj);  // issues/220: a NamedTuple instance's class
 void cg_note_slot_use(Sym *t, int i, int is_read);
 
@@ -362,6 +373,16 @@ void poly_dispatch_classtag_targets(Fun *candidate, PNode *pn, Vec<cchar *> &dir
 // sym_nil_type? If so, returns true and sets *rval_idx to that
 // formal's call-site operand index.
 bool poly_dispatch_is_nil_receiver(Fun *candidate, PNode *pn, int *rval_idx);
+// pyc issues/258: a class value (`c(9)`, `c.make()`, c one of several
+// classes) is the address of its class object. If `candidate` is dispatched on
+// one, appends the classes it accepts and sets *rval_idx to the receiver's
+// operand; its arms compare the address, as a plain function's do.
+bool poly_dispatch_class_values(Fun *candidate, PNode *pn, Vec<Sym *> &classes, int *rval_idx);
+// Adds `candidate`'s class value arms to `plains`, with the class each one tests
+// in the parallel `plain_classes` (null for a plain function). Two functions for
+// one class are refused, unless they are interchangeable clones.
+bool poly_dispatch_add_class_arms(Fun *candidate, PNode *pn, Vec<Fun *> &plains, Vec<Sym *> &plain_classes,
+                                  int *rval_idx);
 // ifa/102 step 3: does a classtag dispatch claim every member of its
 // receiver's union? Each member must be claimed by the None arm
 // (`nil_fn`), a tag compare over `classes` (their tag families), a plain
@@ -370,7 +391,7 @@ bool poly_dispatch_is_nil_receiver(Fun *candidate, PNode *pn, int *rval_idx);
 // AttributeError (*nil_unclaimed: the caller emits the None check, as a
 // direct call does, ifa/165); anything else unclaimed is returned in
 // `unclaimed`, and the caller refuses the compile.
-void poly_dispatch_coverage(PNode *pn, Var *recv, Fun *nil_fn, Vec<Sym *> &classes, Vec<Fun *> &plains, Fun *direct,
+void poly_dispatch_coverage(PNode *pn, Var *recv, Fun *nil_fn, Vec<Sym *> &classes, Vec<Fun *> &plains, Vec<Sym *> &plain_classes, Fun *direct,
                             bool *nil_unclaimed, Vec<Sym *> &unclaimed);
 // The selector the None check reports: the send's selector symbol, or the
 // candidates' method name for a closure-call shape.

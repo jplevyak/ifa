@@ -1124,6 +1124,50 @@ bool emit_send_period(EmitCtx &ctx, PNode *pn) {
     return true;
   }
 
+  {  // issues/258: one of several classes; each arm reads that class's prototype
+    Vec<Sym *> classes;
+    Vec<Var *> protos;
+    Vec<int> slots;
+    std::string why;
+    if (cg_class_read_arms(pn->rvals.v[1]->type, symbol, classes, protos, slots, why)) {
+      if (!dst_var->live) return true;
+      if (why.size())
+        codegen_fail(pn, "the attribute '%s' cannot be read through a class known only at run time: %s (issues/258)",
+                     symbol, why.c_str());
+      llvm::Value *cv = value_for_var(ctx, pn->rvals.v[1]);
+      llvm::Type *dst_ty = sym_to_llvm_type(dst_var->type);
+      if (!cv || !dst_ty || dst_ty->isVoidTy()) return false;
+      llvm::Value *res = nullptr;
+      for (int k = classes.n - 1; k >= 0; k--) {
+        Sym *pt = protos[k]->type;
+        if (!cg_field_live(pt, slots[k]) || !llvm_member_exists(pt, slots[k]))
+          codegen_fail(pn, "the class attribute '%s' of '%s' has no value to read (issues/258)", symbol,
+                       classes[k]->name);
+        cg_note_slot_use(pt, slots[k], 1);
+        llvm::StructType *st = sym_to_llvm_struct(pt);
+        int si = llvm_fld(pt, slots[k]);
+        llvm::Value *proto = value_for_var(ctx, protos[k]);
+        if (!st || !proto || si >= (int)st->getNumElements()) return false;
+        llvm::Value *v = Builder->CreateLoad(st->getElementType(si), Builder->CreateStructGEP(st, proto, si), "cread");
+        if (v->getType() != dst_ty) {
+          if (v->getType()->isIntegerTy() && dst_ty->isIntegerTy())
+            v = int_width_cast(v, dst_ty);
+          else if (v->getType()->isPointerTy() && dst_ty->isIntegerTy())
+            v = Builder->CreatePtrToInt(v, dst_ty);
+          else if (v->getType()->isIntegerTy() && dst_ty->isPointerTy())
+            v = Builder->CreateIntToPtr(v, dst_ty);
+          else
+            codegen_fail(pn, "the class attribute '%s' has one representation in one class and another in another, "
+                             "which is not supported (issues/258)", symbol);
+        }
+        res = res ? Builder->CreateSelect(Builder->CreateICmpEQ(cv, get_class_object_global(classes[k]), "iscls"), v, res)
+                  : v;
+      }
+      put_result(ctx, dst_var, res);
+      return true;
+    }
+  }
+
   // ifa/206 step 2: the union's members disagree about this field's layout
   // or representation, so no one member's layout reads it. Each arm reads
   // through the object's own layout, chosen by its tag (mirrors cg.cc).
@@ -2731,10 +2775,12 @@ static bool emit_send_is(EmitCtx &ctx, PNode *pn) {
     // isinstance() clone, where the formal itself carries no
     // concrete type_kind).
     // One class or a tuple of them (cg_isinstance_plan, pyc issues/224).
+    llvm::Type *ptr_ty = llvm::PointerType::getUnqual(*TheContext);
+    // The test for one class (`meta`), or for the operand's own.
+    auto test = [&](Sym *meta) -> llvm::Value * {
     bool nil_test = false, guard_null = false;
     Vec<Sym *> concrete;
-    int decided = cg_isinstance_plan(pn, nil_test, guard_null, concrete);
-    llvm::Type *ptr_ty = llvm::PointerType::getUnqual(*TheContext);
+    int decided = cg_isinstance_plan(pn, nil_test, guard_null, concrete, meta);
     llvm::Value *res;
     if (decided >= 0) {
       res = decided ? llvm::ConstantInt::getTrue(*TheContext) : llvm::ConstantInt::getFalse(*TheContext);
@@ -2777,6 +2823,22 @@ static bool emit_send_is(EmitCtx &ctx, PNode *pn) {
         phi->addIncoming(res, tag_end);
         res = phi;
       }
+    }
+    return res;
+    };
+    Vec<Sym *> metas;
+    cg_isinstance_class_arms(pn, metas);  // issues/258: one of several classes
+    llvm::Value *res = metas.n ? nullptr : test(nullptr);
+    for (Sym *m : metas) {
+      llvm::Value *t = test(m);
+      Sym *c = cg_class_value_of(m);
+      llvm::Value *id = c ? (llvm::Value *)get_class_object_global(c)
+                          : Builder->CreateIntToPtr(Builder->getInt64(2 * m->meta_type->id + 1), ptr_ty);
+      llvm::Value *cv = value_for_var(ctx, rhs_var);
+      if (!cv) codegen_fail(pn, "isinstance: the class operand has no value (issues/258)");
+      if (cv->getType()->isIntegerTy()) cv = Builder->CreateIntToPtr(cv, ptr_ty);
+      t = Builder->CreateAnd(Builder->CreateICmpEQ(cv, id, "iscls"), t);
+      res = res ? Builder->CreateOr(res, t) : t;
     }
     llvm::Type *dst_ty = sym_to_llvm_type(dst_var->type);
     if (dst_ty && res->getType() != dst_ty && dst_ty->isIntegerTy()) res = Builder->CreateZExtOrTrunc(res, dst_ty);
@@ -4625,6 +4687,8 @@ static void emit_send_call_impl(EmitCtx &ctx, PNode *pn) {
     // mixing support (mixing was never LLVM-supported at all before
     // this, independent of the closure-carrier case specifically).
     Vec<Fun *> plains;
+    Vec<Sym *> plain_classes;  // ... and the class value each arm tests, or null (issues/258)
+    bool class_values = false;
     llvm::Value *recv = nullptr;
     // Seed recv from rvals[0] up front for a plain-function-style
     // call site (not a method send, where rvals[0] is the selector
@@ -4648,6 +4712,16 @@ static void emit_send_call_impl(EmitCtx &ctx, PNode *pn) {
     for (int fi = 0; fi < callees->n && ok; fi++) {
       Fun *fun_val = (*callees)[fi];
       if (!fun_val || !fun_val->sym) { ok = false; break; }  // a lambda has no name (ifa/200 A3)
+      int cv_ridx = -1;
+      if (fun_val->cg_string && TheModule->getFunction(fun_val->cg_string) &&
+          poly_dispatch_add_class_arms(fun_val, pn, plains, plain_classes, &cv_ridx)) {
+        class_values = true;
+        if (!recv) {
+          recv_var = pn->rvals[cv_ridx];
+          recv = value_for_var(ctx, recv_var);
+        }
+        continue;
+      }
       Vec<Sym *> rts;
       Vec<int> rt_slots;
       Vec<int> rt_ridxs;
@@ -4766,6 +4840,7 @@ static void emit_send_call_impl(EmitCtx &ctx, PNode *pn) {
       if (fun_val->cg_string && TheModule->getFunction(fun_val->cg_string) && pn->rvals.n && pn->rvals.v[0] &&
           !pn->rvals.v[0]->sym->is_symbol) {
         plains.add(fun_val);
+        plain_classes.add(nullptr);
         continue;
       }
       // ifa/issues/088: last resort before bailing -- see default_fn's
@@ -4866,7 +4941,7 @@ static void emit_send_call_impl(EmitCtx &ctx, PNode *pn) {
                          "distinguish None from 0/0.0/False (issues/048)",
                      sel ? sel : "call", scalar_member->name ? scalar_member->name : "scalar");
     }
-    if (ok && (classes.n || nil_fn || default_fn) && recv) {
+    if (ok && (classes.n || nil_fn || default_fn || class_values) && recv) {
       {  // ifa/206: what this site calls directly; the rest go through the slot
         Vec<Fun *> direct;
         if (nil_fn) direct.add(nil_fn);
@@ -4879,7 +4954,7 @@ static void emit_send_call_impl(EmitCtx &ctx, PNode *pn) {
       {  // ifa/102 step 3: every member of the receiver's union has an arm (as cg.cc)
         bool nil_unclaimed = false;
         Vec<Sym *> unclaimed;
-        poly_dispatch_coverage(pn, recv_var, nil_fn, classes, plains, default_fn, &nil_unclaimed, unclaimed);
+        poly_dispatch_coverage(pn, recv_var, nil_fn, classes, plains, plain_classes, default_fn, &nil_unclaimed, unclaimed);
         if (unclaimed.n) poly_dispatch_refuse_unclaimed(pn, poly_dispatch_selector(pn, callees), unclaimed);
         // None has no such method: CPython's AttributeError, raised before
         // the classtag load below dereferences it (ifa/165).
@@ -5014,7 +5089,8 @@ static void emit_send_call_impl(EmitCtx &ctx, PNode *pn) {
         if (!plf) continue;
         llvm::BasicBlock *phit_bb = llvm::BasicBlock::Create(*TheContext, "poly.phit", cur_fn);
         llvm::BasicBlock *pnext_bb = llvm::BasicBlock::Create(*TheContext, "poly.pnext", cur_fn);
-        llvm::Value *pcmp = Builder->CreateICmpEQ(recv, plf, "fncmp");
+        llvm::Value *id = plain_classes[pi] ? (llvm::Value *)get_class_object_global(plain_classes[pi]) : plf;
+        llvm::Value *pcmp = Builder->CreateICmpEQ(recv, id, "fncmp");
         Builder->CreateCondBr(pcmp, phit_bb, pnext_bb);
         Builder->SetInsertPoint(phit_bb);
         emit_direct_call(pfun);
@@ -5146,6 +5222,13 @@ static void emit_send_call_impl(EmitCtx &ctx, PNode *pn) {
     // by VALUE IDENTITY with a direct call per candidate.
     Var *v0 = pn->rvals.v[0];
     if (!v0 || !v0->sym || v0->sym->is_symbol) return;
+    {  // issues/258: a class is no function's address
+      Vec<Sym *> unclaimed;
+      if (v0->type && v0->type->type_kind == Type_SUM)
+        for (Sym *m : v0->type->has)
+          if (m && m->is_meta_type) unclaimed.add(m);
+      if (unclaimed.n) poly_dispatch_refuse_unclaimed(pn, poly_dispatch_selector(pn, callees), unclaimed);
+    }
     llvm::Value *fv0 = value_for_var(ctx, v0);
     // Issue 036: a callable that is a compile-time function
     // constant (sym->fun) has no runtime slot in the LLVM world

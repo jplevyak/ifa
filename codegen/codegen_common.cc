@@ -517,7 +517,22 @@ static void isinstance_class_types(Sym *cls, Sym *t, Vec<Sym *> &out, int depth)
 }
 
 // See codegen_common.h.
-int cg_isinstance_plan(PNode *pn, bool &nil_test, bool &guard_null, Vec<Sym *> &concrete) {
+void cg_isinstance_class_arms(PNode *pn, Vec<Sym *> &metas) {
+  Sym *t = pn->rvals.n >= 4 && pn->rvals[3] ? pn->rvals[3]->type : nullptr;
+  if (!t || t->type_kind != Type_SUM) return;
+  bool one_kind = true;
+  Vec<Sym *> ms;
+  for (Sym *m : t->has)
+    if (m && !ms.in(m)) ms.add(m), one_kind = one_kind && m->is_meta_type;
+  if (ms.n < 2) return;
+  if (!one_kind)
+    codegen_fail(pn, "isinstance: the second argument may be a class or something else, which is not supported "
+                     "(issues/258)");
+  for (Sym *m : ms) metas.add(m);
+}
+
+// See codegen_common.h.
+int cg_isinstance_plan(PNode *pn, bool &nil_test, bool &guard_null, Vec<Sym *> &concrete, Sym *meta) {
   nil_test = false;
   guard_null = false;
   if (Sym *t = pn->rvals[2]->type) {
@@ -527,7 +542,10 @@ int cg_isinstance_plan(PNode *pn, bool &nil_test, bool &guard_null, Vec<Sym *> &
   }
   Vec<Sym *> classes;
   Var *rv = pn->rvals[3];
-  isinstance_class_types(rv->sym, rv->type, classes, 0);
+  if (meta)
+    isinstance_class_types(meta, meta, classes, 0);
+  else
+    isinstance_class_types(rv->sym, rv->type, classes, 0);
   bool runtime = false;
   for (Sym *cls_type : classes) {
     Vec<Sym *> c;
@@ -1932,7 +1950,71 @@ static void poly_dispatch_members(Sym *t, Vec<Sym *> &out) {
   out.set_add(t);
 }
 
-void poly_dispatch_coverage(PNode *pn, Var *recv, Fun *nil_fn, Vec<Sym *> &classes, Vec<Fun *> &plains, Fun *direct,
+// Is the function that prototype type `t` holds as attribute `name` the one
+// `candidate` is a contour or a clone of?
+static bool class_attribute_is(Sym *t, cchar *name, Fun *candidate) {
+  bool known = false;
+  name = if1_cannonicalize_string(if1, name);
+  for (CreationSet *cs : t->creators) {
+    AVar *iv = cs ? cs->var_map.get(name) : nullptr;
+    if (!iv || !iv->out->n) continue;
+    known = true;
+    for (CreationSet *c : iv->out->sorted)
+      if (c->sym == candidate->sym || (c->sym->ast && c->sym->ast == candidate->sym->ast)) return true;
+  }
+  return !known;
+}
+
+bool poly_dispatch_class_values(Fun *candidate, PNode *pn, Vec<Sym *> &classes, int *rval_idx) {
+  if (!candidate || !candidate->sym || !pn || !pn->rvals.n || !pn->rvals[0] || !pn->rvals[0]->sym) return false;
+  int ridx = pn->rvals[0]->sym->is_symbol ? 1 : 0;
+  Var *recv = ridx < pn->rvals.n ? pn->rvals[ridx] : nullptr;
+  if (!recv || !recv->type || recv->type->type_kind != Type_SUM) return false;
+  MPosition p;
+  p.push(ridx + 1);
+  Var *av = candidate->args.get(cannonicalize_mposition(p));
+  if (!av || !av->type) return false;
+  Vec<Sym *> ms, found;
+  poly_dispatch_members(av->type, ms);
+  for (Sym *m : ms) {
+    if (!m) continue;
+    Sym *c = m->is_meta_type ? cg_class_value_of(m) : nullptr;
+    if (!c) return false;
+    // A classmethod's `cls` is an ordinary parameter, which every class at
+    // the call reaches: only those whose attribute is this function call it.
+    if (ridx && candidate->sym->is_class_method) {
+      Var *pv = cg_meta_proto_var(m);
+      if (pv && pv->type && !class_attribute_is(pv->type, pn->rvals[0]->sym->name, candidate)) continue;
+    }
+    if (!found.in(c)) found.add(c);
+  }
+  *rval_idx = ridx;
+  if (!found.n) return true;  // on a class value, and of none of these classes
+  qsort_by_id(found);
+  for (Sym *c : found) classes.add(c);
+  *rval_idx = ridx;
+  return true;
+}
+
+bool poly_dispatch_add_class_arms(Fun *candidate, PNode *pn, Vec<Fun *> &plains, Vec<Sym *> &plain_classes,
+                                  int *rval_idx) {
+  Vec<Sym *> cs;
+  if (!poly_dispatch_class_values(candidate, pn, cs, rval_idx)) return false;
+  for (Sym *c : cs) {
+    int at = -1;
+    for (int i = 0; i < plain_classes.n && at < 0; i++)
+      if (plain_classes[i] == c) at = i;
+    if (at < 0) {
+      plains.add(candidate);
+      plain_classes.add(c);
+    } else if (!identical_c_signature(plains[at], candidate) || !clones_interchangeable(plains[at], candidate))
+      codegen_fail(pn, "the class value '%s' does not decide which of two functions this calls (issues/258)",
+                   c->name ? c->name : "?");
+  }
+  return true;
+}
+
+void poly_dispatch_coverage(PNode *pn, Var *recv, Fun *nil_fn, Vec<Sym *> &classes, Vec<Fun *> &plains, Vec<Sym *> &plain_classes, Fun *direct,
                             bool *nil_unclaimed, Vec<Sym *> &unclaimed) {
   *nil_unclaimed = false;
   if (!recv || !recv->type) return;
@@ -1979,7 +2061,9 @@ void poly_dispatch_coverage(PNode *pn, Var *recv, Fun *nil_fn, Vec<Sym *> &class
         if (!strcmp(t, tn)) { claimed = true; break; }
     }
     for (int i = 0; i < plains.n && !claimed; i++)
-      if (plains[i]->sym == m || plains[i]->sym->type == m) claimed = true;
+      if (plain_classes[i] ? m->is_meta_type && cg_class_value_of(m) == plain_classes[i]
+                           : plains[i]->sym == m || plains[i]->sym->type == m)
+        claimed = true;
     if (!claimed && dms.set_in(m)) claimed = true;
     if (!claimed) unclaimed.add(m);
   }
@@ -4389,6 +4473,40 @@ Var *cg_meta_proto_var(Sym *meta) {
   return cls->self->var;
 }
 
+bool cg_class_read_arms(Sym *recv, cchar *symbol, Vec<Sym *> &classes, Vec<Var *> &protos, Vec<int> &slots,
+                        std::string &why) {
+  if (!recv || recv->type_kind != Type_SUM || !symbol) return false;
+  Vec<Sym *> metas;
+  Sym *other = nullptr;
+  for (Sym *m : recv->has)
+    if (m && m->is_meta_type) metas.add(m);
+    else if (m && m != sym_nil_type) other = m;  // None raised before the read
+  if (!metas.n || (metas.n == 1 && !other)) return false;
+  if (other) {
+    why = std::string("the value may be a class or an instance ('") + (other->name ? other->name : "?") + "')";
+    return true;
+  }
+  for (Sym *m : metas) {
+    Sym *c = cg_class_value_of(m);
+    Var *pv = cg_meta_proto_var(m);
+    Sym *pt = pv ? pv->type : nullptr;
+    int slot = -1;
+    if (c && pt)
+      for (int i = 0; i < pt->has.n; i++)
+        if (pt->has[i] && symbol == pt->has[i]->name) slot = i;
+    if (slot < 0) {
+      why = std::string("it is not an attribute kept by class '") +
+            (m->meta_type && m->meta_type->name ? m->meta_type->name : "?") + "'";
+      return true;
+    }
+    if (classes.in(c)) continue;
+    classes.add(c);
+    protos.add(pv);
+    slots.add(slot);
+  }
+  return true;
+}
+
 // issues/220: a tuple instance of a class (a NamedTuple) holds only its
 // elements; a class attribute read through it (`p._fields`) reads the
 // class's prototype, as FA's P_prim_period does.
@@ -4560,6 +4678,15 @@ static void cg_compute_slot_reads(FA *fa) {
             if (!dup) grp->add(mem);
           }
           if (grp->n > 1) cg_recv_groups.add(grp);
+        }
+        if (symbol && pn->rvals[1]->type) {  // issues/258
+          Vec<Sym *> cs;
+          Vec<Var *> protos;
+          Vec<int> cslots;
+          std::string why;
+          if (cg_class_read_arms(pn->rvals[1]->type, symbol, cs, protos, cslots, why))
+            for (int i = 0; i < cs.n; i++)
+              if (cg_field_live(protos[i]->type, cslots[i])) cg_note_slot_use(protos[i]->type, cslots[i], 1);
         }
         if (symbol && pn->rvals[1]->type) {
           Sym *obj = resolve_union_receiver(pn->rvals[1]->type, symbol);

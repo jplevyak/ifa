@@ -786,6 +786,9 @@ static int c_prim_period(FILE *fp, FA *fa, Fun *f, PNode *n) {
       // walk and its "not a field" refusal, not a null deref.
       Vec<Sym *> arms;  // ifa/206 step 2, below
       Vec<int> arm_slots;
+      Vec<Sym *> cv_classes;  // issues/258
+      Vec<Var *> cv_protos;
+      std::string cv_why;
       if (n->lvals[0]->type && n->lvals[0]->type->type_kind == Type_FUN && n->creates) {  // creates a closure
         // ifa/issues/184: a read kept live only for its None check (the
         // closure itself unused -- `f = x.m; f(1)` where f(1) resolved to
@@ -799,6 +802,28 @@ static int c_prim_period(FILE *fp, FA *fa, Fun *f, PNode *n) {
         } else {
           for (int i = 0; i < n->rvals.n; i++)
             fprintf(fp, "  %s->e%d = %s;\n", cg_get_string(n->lvals[0]), i, cg_get_string(n->rvals.v[i]));
+        }
+      } else if (cg_class_read_arms(n->rvals[1]->type, symbol, cv_classes, cv_protos, arm_slots, cv_why)) {
+        if (!cg_get_string(n->lvals[0]) || !n->lvals[0]->live) goto Lgetter_found;
+        if (cv_why.size())
+          codegen_fail(n, "the attribute '%s' cannot be read through a class known only at run time: %s (issues/258)",
+                       symbol, cv_why.c_str());
+        for (int k = 0; k < cv_classes.n; k++) {
+          Sym *pt = cv_protos[k]->type;
+          if (!cg_field_live(pt, arm_slots[k]))
+            codegen_fail(n, "the class attribute '%s' of '%s' has no value to read (issues/258)", symbol,
+                         cv_classes[k]->name);
+          cg_note_slot_use(pt, arm_slots[k], 1);
+          cchar *fct = c_type(pt->has[arm_slots[k]]);
+          if (strcmp(fct, t) && (cg_nil_scalar(n->lvals[0]) ||
+                                 cg_float_crossing(cg_repr(n->lvals[0]), cg_value_repr(pt->has[arm_slots[k]]))))
+            codegen_fail(n, "the class attribute '%s' is a '%s' in one class and not in another, which is not supported "
+                            "(issues/258)", symbol, fct);
+          fprintf(fp, "  %s", k ? "else " : "");
+          if (k < cv_classes.n - 1)
+            fprintf(fp, "if ((void*)%s == (void*)&%s) ", cg_get_string(n->rvals[1]), cg_class_object_name(cv_classes[k]));
+          fprintf(fp, "%s = (%s)((%s)%s)->e%d; /* %s, class attribute */\n", cg_get_string(n->lvals[0]), t,
+                  cg_get_string(pt), cg_get_string(cv_protos[k]), arm_slots[k], symbol);
         }
       } else if (cg_get_string(n->lvals[0]) && cg_union_read_arms(f, n->rvals[1]->type, symbol, arms, arm_slots)) {
         // ifa/206 step 2: the union's members disagree about this field's
@@ -2525,37 +2550,42 @@ class CBackendEmitter : public VirtualCGEmitter {
         // value-vs-type-Sym split takes ->meta_type. Empirically these are
         // NOT interchangeable: ->meta_type of a concrete class is a
         // DIFFERENT (meta-level, has.n==0) Sym whose implementors are empty.
-        bool nil_test = false, guard_null = false;
-        Vec<Sym *> concrete;
-        int decided = cg_isinstance_plan(pn, nil_test, guard_null, concrete);
-        fprintf(fp, "  %s = ", cg_get_string(pn->lvals[0]));
-        if (decided >= 0) {
-          fprintf(fp, "%d;\n", decided);
-        } else if (nil_test && opnd && cg_nil_scalar(pn->rvals[2])) {
-          fprintf(fp, "!%s.none;\n", opnd);  // issues/048: the None flag
-        } else if (nil_test && opnd) {
-          fprintf(fp, "((void*)%s != 0);\n", opnd);
-        } else if (nil_test) {
-          codegen_fail(pn, "isinstance against a {None, T} value with no operand to test");
-        } else if (!opnd || !concrete.n) {
-          fputs("0;\n", fp);
-        } else {
+        // The test for one class (`meta`), or for the operand's own.
+        auto test = [&](Sym *meta) -> std::string {
+          bool nil_test = false, guard_null = false;
+          Vec<Sym *> concrete;
+          int decided = cg_isinstance_plan(pn, nil_test, guard_null, concrete, meta);
+          if (decided >= 0) return decided ? "1" : "0";
+          std::string x = opnd ? opnd : "";
+          if (nil_test && opnd && cg_nil_scalar(pn->rvals[2])) return "!" + x + ".none";  // issues/048: the None flag
+          if (nil_test && opnd) return "((void*)" + x + " != 0)";
+          if (nil_test) codegen_fail(pn, "isinstance against a {None, T} value with no operand to test");
+          if (!opnd || !concrete.n) return "0";
           // A None operand has no tag word: test it first (t11's shape, a
           // global holding {A, B, None}, segfaulted reading None's tag).
-          if (guard_null) fprintf(fp, "(void*)%s != 0 && ", opnd);
-          fputs("(0", fp);
+          std::string r = guard_null ? "(void*)" + x + " != 0 && (0" : "(0";
           std::set<std::string> tested;
           for (Sym *impl : concrete) {
             Vec<Sym *> ms;
             cg_tag_family_members(impl, ms);  // ifa/206: a split family's every tag
             for (Sym *m : ms) {
               std::string tn = cg_tag_name(m);
-              if (!tested.insert(tn).second) continue;
-              fprintf(fp, " || (*(_CG_TypeObject**)(void*)%s) == &%s", opnd, tn.c_str());
+              if (tested.insert(tn).second) r += " || (*(_CG_TypeObject**)(void*)" + x + ") == &" + tn;
             }
           }
-          fputs(");\n", fp);
+          return r + ")";
+        };
+        Vec<Sym *> metas;
+        cg_isinstance_class_arms(pn, metas);  // issues/258: one of several classes
+        std::string e = metas.n ? "" : test(nullptr);
+        for (Sym *m : metas) {
+          Sym *c = cg_class_value_of(m);
+          std::string id = c ? std::string("(void*)&") + cg_class_object_name(c)
+                             : "(void*)(intptr_t)" + std::to_string(2 * m->meta_type->id + 1);
+          if (e.size()) e += " || ";
+          e += std::string("((void*)") + cg_get_string(pn->rvals[3]) + " == " + id + " && (" + test(m) + "))";
         }
+        fprintf(fp, "  %s = %s;\n", cg_get_string(pn->lvals[0]), e.c_str());
       } else {
         fputs("  ;\n", fp);
       }
@@ -2899,6 +2929,7 @@ class CBackendEmitter : public VirtualCGEmitter {
         Vec<Fun *> class_funs;  // ... and the candidate Fun bound at that slot (issues/025 kanoodle:
                                  // needed to pass this branch's OWN non-receiver arguments -- see emission below)
         Vec<Fun *> plains;   // plain-function partition
+        Vec<Sym *> plain_classes;  // ... and the class value each arm tests, or null (issues/258)
         Fun *nil_fn = nullptr;  // nil-receiver candidate (None method on a nil|record union)
         Vec<Fun *> directs;  // untagged-receiver method candidates (see below)
         // issue 026: pre-pass -- which classes are DIRECTLY, singularly
@@ -2929,6 +2960,19 @@ class CBackendEmitter : public VirtualCGEmitter {
         for (int fi = 0; fi < fns->n && ok; fi++) {
           Fun *fun_val = (*fns)[fi];
           if (!fun_val || !fun_val->sym) { ok = false; break; }
+          int cv_ridx = -1;
+          if (cg_get_string(fun_val) && poly_dispatch_add_class_arms(fun_val, pn, plains, plain_classes, &cv_ridx)) {
+            for (MPosition *p : fun_val->positional_arg_positions) {
+              Var *av = fun_val->args.get(p);
+              if (!av->live) continue;
+              int i = (int)Position2int(p->pos[0]) - 1;
+              if (i < 0 || i >= pn->rvals.n || !cg_get_string(pn->rvals[i]) ||
+                  (strcmp(c_type(av), c_type(pn->rvals[i])) && !cg_dispatch_arg_castable(av, pn->rvals[i])))
+                ok = false;
+            }
+            if (!recv_str) recv_str = cg_get_string(pn->rvals[cv_ridx]);
+            continue;
+          }
           // Classtag route: find the candidate's receiver type --
           // the first formal whose concrete type carries a live
           // field named like the method. Deliberately does NOT
@@ -3086,6 +3130,7 @@ class CBackendEmitter : public VirtualCGEmitter {
             }
             if (compat) {
               plains.add(fun_val);
+              plain_classes.add(nullptr);
               continue;
             }
           }
@@ -3196,7 +3241,7 @@ class CBackendEmitter : public VirtualCGEmitter {
                 rv = pn->rvals[i];
             bool nil_unclaimed = false;
             Vec<Sym *> unclaimed;
-            poly_dispatch_coverage(pn, rv, nil_fn, classes, plains, directs.n ? directs[0] : nullptr, &nil_unclaimed,
+            poly_dispatch_coverage(pn, rv, nil_fn, classes, plains, plain_classes, directs.n ? directs[0] : nullptr, &nil_unclaimed,
                                    unclaimed);
             if (unclaimed.n) poly_dispatch_refuse_unclaimed(pn, poly_dispatch_selector(pn, fns), unclaimed);
             // None has no such method: CPython's AttributeError, raised
@@ -3327,7 +3372,8 @@ class CBackendEmitter : public VirtualCGEmitter {
           // function pointer.
           for (int fi = 0; fi < plains.n; fi++, nb++) {
             Fun *fv = plains[fi];
-            fprintf(fp, "  %sif ((void*)%s == (void*)&%s) {\n", nb ? "else " : "", recv_str, cg_get_string(fv));
+            fprintf(fp, "  %sif ((void*)%s == (void*)&%s) {\n", nb ? "else " : "", recv_str,
+                    plain_classes[fi] ? cg_class_object_name(plain_classes[fi]) : cg_get_string(fv));
             fputs("    ", fp);
             emit_lhs(fv);
             fprintf(fp, "%s(", cg_get_string(fv));
