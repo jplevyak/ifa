@@ -3152,7 +3152,10 @@ void virtual_cg_emit_send(VirtualCGEmitter *emitter, PNode *pn) {
   // ifa/issues/184: before the constant-fold early-out -- a read whose
   // value is a known constant still raises when its receiver is None.
   cchar *nil_sel = nullptr;
-  if (Var *recv = nil_period_receiver(pn, &nil_sel)) emitter->emit_none_check(recv, nil_sel);
+  if (Var *recv = nil_period_receiver(pn, &nil_sel)) {
+    emitter->emit_none_check(recv, nil_sel);
+    if (pn->prim->index == P_prim_setter && recv->type == sym_nil_type) return;  // always None: no store
+  }
   if (virtual_cg_is_const_folded_send(pn)) return;
   if (pn->prim) {
     int idx = pn->prim->index;

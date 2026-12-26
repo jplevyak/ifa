@@ -17538,7 +17538,10 @@ Var *nil_receiver_var(PNode *pn, Fun *fn) {
 // (`__str__`, `__eq__`, ...) are never checked. Returns null otherwise.
 Var *nil_period_receiver(PNode *pn, cchar **selector) {
   if (selector) *selector = nullptr;
-  if (!pn || !pn->prim || pn->prim->index != P_prim_period || pn->rvals.n < 4) return nullptr;
+  if (!pn || !pn->prim || pn->rvals.n < 4) return nullptr;
+  // pyc issues/262: a store (`x.name = v`) too. None has no attribute to set.
+  bool store = pn->prim->index == P_prim_setter;
+  if (!store && pn->prim->index != P_prim_period) return nullptr;
   Var *recv = pn->rvals[1], *sel = pn->rvals[3];
   if (!recv || !sel) return nullptr;
   Vec<CreationSet *> nils;
@@ -17550,14 +17553,14 @@ Var *nil_period_receiver(PNode *pn, cchar **selector) {
       else if (cs->sym->type && cs->sym->type->num_kind) return nullptr;
       else has_obj = true;
     }
-  if (!nils.n || !has_obj) return nullptr;
+  if (!nils.n || (!has_obj && !store)) return nullptr;
   cchar *name = nullptr;
   form_AVarMapElem(x, sel->avars) if (x->value && x->value->out)
     for (CreationSet *scs : x->value->out->sorted) {
       if (!scs || !scs->sym) continue;
       cchar *nm = scs->sym->name ? scs->sym->name : scs->sym->constant ? scs->sym->constant : scs->sym->imm.v_string;
       if (!nm) return nullptr;
-      for (CreationSet *n : nils) if (n && n->var_map.get(nm)) return nullptr;
+      if (!store) for (CreationSet *n : nils) if (n && n->var_map.get(nm)) return nullptr;
       name = nm;
     }
   if (!name && sel->sym && sel->sym->is_symbol) name = sel->sym->name;
