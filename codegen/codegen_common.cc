@@ -2803,7 +2803,8 @@ static int cg_has_attr_answer(Sym *m, cchar *name, int *index) {
   if (m->is_meta_type) {  // a class value: its class's attributes (cs_has_member)
     Sym *cls = m->meta_type, *proto = cls ? cls->self : nullptr;
     if (proto && proto != cls && proto->unset_analyzed)
-      return proto->class_attrs.set_in((char *)name) ? CG_HAS_YES : CG_HAS_NO;
+      return proto->class_attrs.set_in((char *)name) || if1->callback->has_computed_member(cls, name) ? CG_HAS_YES
+                                                                                                      : CG_HAS_NO;
     if (cls)
       for (Sym *x : cls->has)
         if (x && x->name == name) return CG_HAS_YES;
@@ -2812,7 +2813,11 @@ static int cg_has_attr_answer(Sym *m, cchar *name, int *index) {
   int fi = -1;
   for (int i = 0; i < m->has.n && fi < 0; i++)
     if (m->has[i] && m->has[i]->name == name) fi = i;
-  if (fi < 0) return type_has_method(m, name) ? CG_HAS_YES : CG_HAS_NO;  // cs_has_member
+  if (fi < 0) {  // cs_has_member; the methods are the class's, not its clone's
+    Sym *cls = cg_tag_family(m);
+    if (!cls) cls = m;
+    return type_has_method(cls, name) || if1->callback->has_computed_member(cls, name) ? CG_HAS_YES : CG_HAS_NO;
+  }
   if (m->type_kind != Type_RECORD || !cg_family_may_lack(cg_tag_family(m), name)) return CG_HAS_YES;
   // A field this clone never holds (no type) is never set in it.
   if (!m->has[fi]->type) return CG_HAS_NO;

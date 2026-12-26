@@ -96,14 +96,17 @@ int cs_has_member(CreationSet *cs, cchar *name) {
   if (cs->sym->is_meta_type) {  // a class value: the class's attributes
     Sym *cls = cs->sym->meta_type, *proto = cls ? cls->self : nullptr;
     if (proto && proto != cls && proto->unset_analyzed)
-      return proto->class_attrs.set_in((char *)name) ? CS_MEMBER_YES : CS_MEMBER_NO;
+      return proto->class_attrs.set_in((char *)name) || if1->callback->has_computed_member(cls, name) ? CS_MEMBER_YES
+                                                                                                      : CS_MEMBER_NO;
     if (cls)  // a library class: its members
       for (Sym *m : cls->has)
         if (m && m->name == name) return CS_MEMBER_YES;
     return CS_MEMBER_NO;
   }
   if (cs->sym->type == sym_nil_type) return CS_MEMBER_NO;
-  if (!cs->var_map.get(name)) return type_has_method(cs->sym, name) ? CS_MEMBER_YES : CS_MEMBER_NO;
+  if (!cs->var_map.get(name))
+    return type_has_method(cs->sym, name) || if1->callback->has_computed_member(cs->sym, name) ? CS_MEMBER_YES
+                                                                                               : CS_MEMBER_NO;
   return cs_field_may_be_unset(cs, name) ? CS_MEMBER_MAYBE : CS_MEMBER_YES;
 }
 

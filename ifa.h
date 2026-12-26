@@ -124,6 +124,9 @@ class IFACallbacks : public gc {
   // function made from one lambda).
   virtual Var *narrowing_test(PNode *def, Sym **arg) { return nullptr; }
   virtual bool narrowing_test_holds(Sym *arg, CreationSet *cs) { return true; }
+  // For `has_attr` (issues/263): does an object of type `t` have an attribute
+  // `name` that is neither a field nor a method (pyc: a property)?
+  virtual bool has_computed_member(Sym *t, cchar *name) { return false; }
   virtual int formal_to_generic(Sym *s, Sym **ret_generic, int *ret_bind_to_value) { return false; }
   virtual Sym *instantiate(Sym *, Map<Sym *, Sym *> &substitutions) { return 0; }
   virtual Fun *order_wrapper(Fun *, Map<MPosition *, MPosition *> &substitutions) { return 0; }
