@@ -188,6 +188,28 @@ static void mark_live_avars(FA *fa) {
         // (nil_receiver_var's mapping), so look through the closure.
         Vec<Var *> direct;
         direct_send_rvals(p, direct);
+        // pyc issues/254: a direct send (`o + 2`) reads no attribute, but
+        // its dispatch calls through the slot of the selector's name in each
+        // receiver class, so that slot is read here. `o.__add__(2)` has the
+        // attribute read that marks it.
+        // One class, or one and None, needs no slot: a null test and a
+        // direct call decide it.
+        if (p->rvals[0]->sym && p->rvals[0]->sym->is_symbol && p->rvals.n > 1) {
+          Vec<CreationSet *> recvs;
+          Vec<Sym *> classes;
+          form_AVarMapElem(x, p->rvals[1]->avars) {
+            for (CreationSet *cs : x->value->out->sorted) {
+              if (!cs || !cs->sym || cs->sym->is_meta_type || !cs->type || cs->type->type_kind != Type_RECORD) continue;
+              recvs.set_add(cs);
+              if (!classes.in(cs->sym)) classes.add(cs->sym);
+            }
+          }
+          if (classes.n > 1)
+            for (CreationSet *cs : recvs) if (cs) {
+              AVar *iv = cs->var_map.get(p->rvals[0]->sym->name);
+              if (iv && !iv->live) mark_live_avar(iv);
+            }
+        }
         for (MPosition *pos : calls->v[0]->positional_arg_positions) {
           if (pos->pos.n != 1) continue;
           int i = (int)Position2int(pos->pos[0]) - 1;
