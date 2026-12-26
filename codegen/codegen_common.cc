@@ -1900,6 +1900,12 @@ void poly_dispatch_classtag_targets(Fun *candidate, PNode *pn, Vec<cchar *> &dir
   // never emitted, and `None == v` on a {V, None} receiver read a tag
   // through NULL (chull's `fv.vertex[i] != e.endpts[0]`).
   const bool method_send = pn->rvals.n && pn->rvals[0] && pn->rvals[0]->sym && pn->rvals[0]->sym->is_symbol;
+  // Is it a method of the selector's name? A wrapper that fills in default
+  // arguments is what it wraps (issues/261).
+  Fun *method = candidate;
+  while (method->wraps) method = method->wraps;
+  const bool method_of_name =
+      method_send && method->sym->has.n && method->sym->has[0]->must_specialize == pn->rvals[0]->sym;
   for (int pi = 0; pi < candidate->sym->has.n + 2 && !found; pi++) {
     MPosition *cp = cannonicalize_mposition(argp);
     argp.inc();
@@ -1926,7 +1932,7 @@ void poly_dispatch_classtag_targets(Fun *candidate, PNode *pn, Vec<cchar *> &dir
       // value is, and never a base's method, which the name hides.
       if (method_send && cg_class_value_attr(ccls, pn->rvals[0]->sym->name) &&
           !(pn->rvals.n > 1 && pn->rvals[1]->sym && pn->rvals[1]->sym->aspect)) {
-        if (candidate->sym->has.n && candidate->sym->has[0]->must_specialize == pn->rvals[0]->sym) continue;
+        if (method_of_name) continue;
         if (!cg_class_value_holds(ccls, pn->rvals[0]->sym->name, candidate)) continue;
         classes.add(ccls);
         slots.add(-1);  // a direct call
@@ -1936,9 +1942,7 @@ void poly_dispatch_classtag_targets(Fun *candidate, PNode *pn, Vec<cchar *> &dir
       }
       // Such a function may accept other classes too (through `super().g`, or
       // a function without a receiver type), but not as this name's method.
-      if (method_send && pn->rvals[0]->sym->is_class_value_name && candidate->sym->has.n &&
-          candidate->sym->has[0]->must_specialize != pn->rvals[0]->sym)
-        continue;
+      if (method_send && pn->rvals[0]->sym->is_class_value_name && candidate->sym->has.n && !method_of_name) continue;
       int k = cg_method_slot(ccls, method_name, true);
       if (k >= 0) {
         classes.add(ccls);

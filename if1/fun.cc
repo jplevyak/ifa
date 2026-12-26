@@ -31,6 +31,7 @@ void Fun::init_fun() {
   nmap = 0;
   vmap = 0;
   wraps = 0;
+  forwards = 0;
   size = -1;
   live = 0;
   can_raise = 0;
@@ -225,6 +226,7 @@ Fun *Fun::copy(int copy_ast, VarMap *var_map) {
   f->nmap = new Map<PNode *, PNode *>;
   f->vmap = var_map ? new VarMap(*var_map) : new VarMap();
   f->wraps = wraps;
+  f->forwards = forwards;
 
   Vec<PNode *> nodes;
 

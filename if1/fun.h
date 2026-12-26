@@ -149,6 +149,7 @@ class Fun : public gc {
 
   // wrappers and instantiations
   Fun *wraps;
+  Fun *forwards;  // pyc issues/261: the class method this one calls for an instance
 
   // loop
   LoopGraph *loops;

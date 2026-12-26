@@ -181,6 +181,36 @@ static void read_class_value(PNode *p, AVar *iv, AVar *result, Sym *proto, cchar
   if (bound.n) methods.add(iv);
 }
 
+// The field of `symbol` that a read `p` of the receiver `cs` finds: the
+// receiver's own, or, under a static dispatch aspect (`super().g`), the
+// aspect's class's. Null when there is none yet.
+static AVar *member_found(PNode *p, EntrySet *es, CreationSet *cs, cchar *symbol) {
+  Sym *aspect = p->rvals[1]->sym ? p->rvals[1]->sym->aspect : nullptr;
+  if (!aspect && !(cs->sym->is_meta_type && cs->sym->meta_type)) return cs->var_map.get(symbol);
+  Sym *cls = aspect ? aspect : cs->sym;
+  if (cls->is_meta_type) cls = cls->meta_type;
+  if (!cls) return nullptr;
+  if (!cls->self || cls->self == cls || !cls->self->var) return nullptr;
+  for (CreationSet *pcs : make_AVar(cls->self->var, es)->out->sorted)
+    if (pcs)
+      if (AVar *iv = pcs->var_map.get(symbol)) return iv;
+  return nullptr;
+}
+
+static bool only_static_methods(AVar *iv) {
+  if (!iv || !iv->out->n) return false;
+  for (CreationSet *c : iv->out->sorted)
+    if (!c->sym->fun || !c->sym->is_static_method) return false;
+  return true;
+}
+
+// See fa.h.
+Sym *static_method_read(PNode *p, EntrySet *es, CreationSet *cs) {
+  cchar *symbol = p->rvals[3]->sym->is_symbol ? p->rvals[3]->sym->name : nullptr;
+  AVar *iv = symbol && cs ? member_found(p, es, cs, symbol) : nullptr;
+  return only_static_methods(iv) && iv->out->sorted.n == 1 ? iv->out->sorted[0]->sym : nullptr;
+}
+
 // ifa/221 step 1: what `obj.sel` binds to in contour `es`. Flows the data-valued
 // part of the read into `result` (as the period prim always has) and returns
 // the method values with the receiver each binds to: `funs[i]` bound to
@@ -205,6 +235,9 @@ static bool period_bindings(PNode *p, EntrySet *es, AVar *result, Vec<AVar *> &f
   auto proto_css = [&](CreationSet *cs, Vec<CreationSet *> &out) {
     if (!cs || !cs->sym || !cs->sym->is_meta_type) return false;
     Sym *cls = cs->sym->meta_type;
+    // `super().g` in a class method (issues/261): the aspect's class answers.
+    if (Sym *aspect = p->rvals[1]->sym ? p->rvals[1]->sym->aspect : nullptr)
+      cls = aspect->is_meta_type ? aspect->meta_type : aspect;
     if (!cls || !cls->self || cls->self == cls || !cls->self->var) return false;
     AVar *pav = make_AVar(cls->self->var, es);
     pav->arg_of_send.add(result);
@@ -222,6 +255,18 @@ static bool period_bindings(PNode *p, EntrySet *es, AVar *result, Vec<AVar *> &f
       if (!f || !f->is_fun || f->has.n < 2 || f->has[0]->must_specialize != sel) continue;
       Sym *r = f->has[1]->must_specialize;
       if (r && r->is_meta_type && r->specializers.set_in(ocs->sym)) return true;
+    }
+    return false;
+  };
+  // Is there a function dispatched on `sel` and an instance of `cls` that
+  // forwards to `target`?
+  auto has_forwarder = [&](Sym *sel, Sym *cls, Fun *target) {
+    if (!sel || !target) return false;
+    for (Sym *f : sel->specializers) {
+      if (!f || !f->is_fun || !f->fun || f->fun->forwards != target || f->has.n < 2 || f->has[0]->must_specialize != sel)
+        continue;
+      Sym *r = f->has[1]->must_specialize;
+      if (r && (r == cls || r->specializers.set_in(cls))) return true;
     }
     return false;
   };
@@ -343,6 +388,17 @@ static bool period_bindings(PNode *p, EntrySet *es, AVar *result, Vec<AVar *> &f
           // fixpoint stays monotone.
           AType *fnpart = type_intersection(iv->out, fa->type_world.function_type);
           bool all_bare = fnpart != fa->type_world.bottom_type;
+          // pyc issues/261: a class method is called on an instance through
+          // its own function dispatched on the instance's class
+          // (build_instance_forwarder), which the selector dispatch below
+          // finds. The same function in another field is a plain value.
+          bool forwarded = all_bare;
+          for (CreationSet *fcs : fnpart->sorted) forwarded = forwarded && has_forwarder(sel->sym, cs->sym, fcs->sym->fun);
+          if (forwarded) {
+            flow_var_type_permit(result, type_diff(iv->out, fa->type_world.function_type));
+            flow_vars(iv, result);
+            continue;
+          }
           for (CreationSet *fcs : fnpart->sorted) {
             Fun *ff = fcs->sym->fun;
             if (!ff) { all_bare = false; break; }

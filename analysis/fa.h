@@ -1063,6 +1063,11 @@ bool cs_field_may_be_unset(CreationSet *cs, cchar *name);
 // value answers for its class's attributes (its prototype's members).
 enum { CS_MEMBER_NO = 0, CS_MEMBER_YES = 1, CS_MEMBER_MAYBE = 2 };
 int cs_has_member(CreationSet *cs, cchar *name);
+
+// pyc issues/261: the static method that the member read `p` finds for the
+// receiver `cs`, which is a plain function: the read's value is the function
+// itself. Null when it finds anything else.
+Sym *static_method_read(PNode *p, EntrySet *es, CreationSet *cs);
 // issues/219: is there a method `name` for receivers of type `t` -- a
 // function dispatched on that selector whose receiver formal `t` matches?
 // How a builtin type (list, str) has its methods: they are not members.
