@@ -1330,10 +1330,21 @@ Sym *closure_fun_type(Var *v) {
 int is_closure_var(Var *v) { return closure_fun_type(v) != nullptr; }
 
 Sym *closure_const_slot(Var *v, Var *index) {
-  Sym *ct = closure_fun_type(v);
-  if (!ct || !index || !index->sym || !index->sym->constant) return nullptr;
+  if (!index || !index->sym || !index->sym->constant) return nullptr;
   int i = atoi(index->sym->constant);
-  return i >= 0 && i < ct->has.n ? ct : nullptr;
+  if (Sym *ct = closure_fun_type(v)) return i >= 0 && i < ct->has.n ? ct : nullptr;
+  // One of several closures (issues/255): any one's layout reads the slot when
+  // it and what is before it are pointers in each.
+  Sym *t = v->type, *first = nullptr;
+  if (i < 0 || !t || t->type_kind != Type_SUM) return nullptr;
+  for (Sym *m : t->has) {
+    if (m == sym_nil_type) continue;
+    if (!m || m->type_kind != Type_FUN || m->fun || i >= m->has.n) return nullptr;
+    for (int k = 0; k <= i; k++)
+      if (!m->has[k] || !m->has[k]->type || (!m->has[k]->type->is_symbol && cg_repr(m->has[k]->type).scalar())) return nullptr;
+    if (!first) first = m;
+  }
+  return first;
 }
 
 // issues/112: two clones of one source function can reach a call site

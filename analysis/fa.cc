@@ -16178,7 +16178,19 @@ static void remove_unused_closures(Var *v) {
     }
 }
 
-static void remove_unused_closures() { foreach_var(remove_unused_closures); }
+// pyc issues/255: a closure nothing calls still says "not None" where the two
+// meet: dropping it there made `cb is None` true of `cb = o.g if c else None`.
+static void keep_closures_beside_nil(Var *v) {
+  form_AVarMapElem(x, v->avars) {
+    if (!x->value || !x->value->out->in(fa->type_world.nil_type->sorted[0])) continue;
+    for (CreationSet *cs : x->value->out->sorted) if (cs->sym == sym_closure) cs->closure_used = 1;
+  }
+}
+
+static void remove_unused_closures() {
+  foreach_var(keep_closures_beside_nil);
+  foreach_var(remove_unused_closures);
+}
 
 // ifa/issues/098's invariant check, gated on IFA_DBG_EDGEARGS (same
 // zero-cost-when-off shape as the PYC_DBG_* probes elsewhere in this

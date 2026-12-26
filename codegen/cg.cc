@@ -1269,6 +1269,8 @@ static int c_prim_index_load(FILE *fp, FA *fa, Fun *f, PNode *n) {
       Sym *e = n->lvals[0]->type;
       if (Sym *ct = closure_const_slot(n->rvals[o], n->rvals[o + 1])) {
         // A closure's part, as the LLVM backend reads it (emit_send_index_load).
+        if (t->type_kind == Type_SUM && t->has.in(sym_nil_type))  // issues/255
+          fprintf(fp, "if (!%s) _CG_none_receiver(\"__call__\");\n  ", cg_get_string(n->rvals[o]));
         if (n->lvals[0]->live && cg_get_string(n->lvals[0]))
           fprintf(fp, "%s = (%s)((%s)%s)->e%d;\n", cg_get_string(n->lvals[0]), c_type(n->lvals[0]), cg_get_string(ct),
                   cg_get_string(n->rvals[o]), atoi(n->rvals[o + 1]->sym->constant));

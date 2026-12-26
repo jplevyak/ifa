@@ -394,6 +394,7 @@ static void inline_single_pnode(Fun *f, PNode *p, Fun *fn, PNode *s) {
     if (i >= p->rvals.n) return;
     if (inline_rval_constant(p->rvals[i])) continue;
     if (p->rvals[i]->type == v->type) continue;
+    if (!p->rvals[i]->type || !v->type) return;
     if (p->rvals[i]->type->type_kind == Type_SUM &&
         v->type->type_kind == Type_SUM) return;
   }
@@ -933,6 +934,91 @@ static int inline_single_sends(FA *fa) {
   return 0;
 }
 
+// The type of the object that a bound method `v` holds, and its selector.
+// Null when `v` is anything else. `v` may be None, or one of several closures
+// of one selector (each analysed apart).
+static Sym *bound_object_type(Var *v, Sym *&selector) {
+  Sym *t = v ? v->type : nullptr;
+  if (!t) return nullptr;
+  selector = nullptr;
+  Vec<Sym *> closures, objects;
+  if (t->type_kind == Type_SUM) {
+    for (Sym *m : t->has) if (m != sym_nil_type) closures.add(m);
+  } else
+    closures.add(t);
+  for (Sym *c : closures) {
+    if (!c || c->type_kind != Type_FUN || c->fun || c->has.n != 2 || !c->has[1] || !c->has[1]->type) return nullptr;
+    for (CreationSet *cs : c->creators) {
+      AVar *a = cs && cs->vars.n == 2 ? cs->vars[0] : nullptr;
+      if (!a || a->out->sorted.n != 1) return nullptr;
+      Sym *s = a->out->sorted[0]->sym;
+      if (!s || !s->is_symbol || (selector && selector != s)) return nullptr;
+      selector = s;
+    }
+    Sym *o = c->has[1]->type;
+    if (o->type_kind == Type_SUM) {
+      for (Sym *m : o->has) objects.set_add(m);
+    } else
+      objects.set_add(o);
+  }
+  return selector ? concrete_type_set_to_type(objects) : nullptr;
+}
+
+// pyc issues/255: a call of a bound method that stays a value (`m = o.g`
+// called twice, or passed on), where the object's class decides the method.
+// The object is loaded from the closure and the call becomes the method send
+// `[g, o, args]`, which both backends already dispatch.
+static void split_bound_method_calls(Fun *f) {
+  Vec<PNode *> sends;
+  for (PNode *p : f->fa_all_PNodes) {
+    if (!p->live || !p->fa_live || !p->code || p->code->kind != Code_SEND || p->prim || !p->rvals.n || p->phi.n) continue;
+    Vec<Fun *> *calls = f->calls.get(p);
+    Sym *sel;
+    if (calls && calls->n > 1 && bound_object_type(p->rvals[0], sel)) sends.add(p);
+  }
+  for (PNode *p : sends) {
+    inline_check(f);
+    Sym *sel, *t = bound_object_type(p->rvals[0], sel);
+    Sym *s = new_Sym();
+    s->nesting_depth = f->sym->nesting_depth + 1;
+    s->in = f->sym;
+    s->type = t;
+    Var *v = new_live_Var(s);
+    s->var = v;
+    Immediate imm;
+    imm.v_int64 = 1;
+    imm.const_kind = IF1_NUM_KIND_INT;
+    imm.num_index = IF1_INT_TYPE_64;
+    Sym *one = if1_const(if1, sym_int64, "1", &imm);
+    PNode *n = new PNode(new Code(Code_SEND));
+    n->code->ast = p->code->ast;
+    n->prim = prim_index_object;
+    Sym *op = if1_make_symbol(if1, "index_object");
+    n->rvals.add(op->var ? op->var : (op->var = new Var(op)));
+    n->rvals.add(p->rvals[0]);
+    n->rvals.add(one->var ? one->var : (one->var = new Var(one)));
+    n->rvals[2]->type = one->type;
+    n->lvals.add(v);
+    n->live = n->fa_live = 1;
+    v->def = n;
+    for (PNode *x : p->cfg_pred) {
+      x->cfg_succ[x->cfg_succ.index(p)] = n;
+      n->cfg_pred.add(x);
+    }
+    p->cfg_pred.clear();
+    p->cfg_pred.add(n);
+    n->cfg_succ.add(p);
+    if (f->entry == p) f->entry = n;
+    Vec<Var *> rvals;
+    rvals.move(p->rvals);
+    p->rvals.add(sel->var ? sel->var : (sel->var = new Var(sel)));
+    p->rvals.add(v);
+    for (int i = 1; i < rvals.n; i++) p->rvals.add(rvals[i]);
+    inline_check(f);
+  }
+  if (sends.n) f->collect_Vars(f->fa_all_Vars, &f->fa_all_PNodes);
+}
+
 int simple_inlining(FA *fa) {
   // Issue 022: iterate `inline_single_sends` until a pass
   // produces no new INLINE events.  The first pass collapses
@@ -954,6 +1040,7 @@ int simple_inlining(FA *fa) {
     inline_single_sends(fa);
     if (inline_n_applied == before) break;
   }
+  for (Fun *f : fa->funs) split_bound_method_calls(f);
   // ifa/issues/112: the DECISIONS themselves, in the order taken.
   static int dbg_ev = -1;
   if (dbg_ev < 0) dbg_ev = getenv("IFA_DBG_BODIES") ? 1 : 0;

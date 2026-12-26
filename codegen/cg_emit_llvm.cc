@@ -2289,6 +2289,8 @@ static void bounds_guard_join(llvm::BasicBlock *join) {
   Builder->SetInsertPoint(join);
 }
 
+void emit_none_check(EmitCtx &ctx, Var *recv, cchar *sel);
+
 bool emit_send_index_load(EmitCtx &ctx, PNode *pn) {
   if (!pn || !pn->prim || pn->prim->index != P_prim_index_object)
     return false;
@@ -2390,6 +2392,8 @@ bool emit_send_index_load(EmitCtx &ctx, PNode *pn) {
       return false;
     }
     unsigned i = (unsigned)ci->getSExtValue();
+    if (ov && ov->type && ov->type->type_kind == Type_SUM && ov->type->has.in(sym_nil_type))
+      emit_none_check(ctx, ov, "__call__");  // issues/255
     llvm::Value *gep = Builder->CreateStructGEP(cs, obj, i);
     llvm::Value *loaded = Builder->CreateLoad(cs->getElementType(i), gep,
                                               cg_get_string(dst_v) ? cg_get_string(dst_v) : "");
@@ -4221,6 +4225,15 @@ class LLVMEmitter : public VirtualCGEmitter {
       // check (already emitted, codegen_common) has a dead result and
       // nothing to load.
       if (pn->lvals.n && pn->lvals.v[0] && !pn->lvals.v[0]->live) return true;
+      // issues/255: a bound method nothing calls (its closure was dropped,
+      // remove_unused_closures). No test reads the value, only its type.
+      bool dropped = false;
+      if (pn->lvals.n && pn->lvals.v[0] && !pn->lvals.v[0]->type)
+        form_AVarMapElem(x, pn->lvals.v[0]->avars) dropped = dropped || (x->value && x->value->unused_closures);
+      if (dropped) {
+        put_result(ctx, pn->lvals.v[0], value_for_var(ctx, pn->rvals.v[1]));
+        return true;
+      }
       // ifa/102, as in cg.cc: a live read on a receiver that can only be
       // None is CPython's AttributeError. Nothing to load after it, but the
       // result needs a value for the code after it to emit.

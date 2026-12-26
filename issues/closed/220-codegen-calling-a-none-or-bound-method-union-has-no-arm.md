@@ -1,10 +1,10 @@
 # 220 — calling a {None, bound method} value whose target depends on the bound object's class has no codegen arm
 
-**Status: open, filed 2026-12-16.** Found while reducing shedskin's visitor
-(`ast_utils.py`'s `visit`, [issues/196](../../issues/196-compiling-shedskin-with-pyc.md)).
+**Status: closed 2026-12-25** by [issues/255](../../../issues/closed/255-a-bound-method-kept-in-a-variable-from-one-of-several-classes.md):
+the object is loaded from the closure, and the call becomes a method send. Filed 2026-12-16. Found while reducing shedskin's visitor
+(`ast_utils.py`'s `visit`, [issues/196](../../../issues/196-compiling-shedskin-with-pyc.md)).
 Not on shedskin's critical path yet: its analysis fails first. Test:
-`tests/getattr_default_bound_method_union.py` (a `.known_issue`; its
-`.exec.check` is CPython's output, so it flips to PASS when this is fixed).
+`tests/getattr_default_bound_method_union.py` (a `.known_issue` until then).
 
 ## Repro
 
