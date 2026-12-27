@@ -81,6 +81,10 @@ static void dbg_log_from_pass() {
 // dispatched to the wrong function in the generated code (a list-length
 // fold called the list-reversing fold's clone and returned a pointer).
 static bool settle_pass_pending = false;
+// Set when a split stage moved a call by a "stable" ledger route: one it does
+// not call progress (ifa/issues/055), so it may be all the last pass did. The
+// contour it moved the call to has not seen it either: settle.
+static bool stable_route_moved = false;
 FA *fa = nullptr;
 static Timer pass_timer, match_timer, extend_timer;
 static long fa_rounds_total();  // ifa/207
@@ -7883,6 +7887,7 @@ static ESSplitDecision *decide_entry_set_split(AVar *av, int fsetters, int fmark
         // cap, which starves SETTER and everything after it. Do the
         // routing, but do not call it progress.
         if (!stable_route || routestable_enabled() == 0) split = 1;
+        else stable_route_moved = true;
         log(LOG_SPLITTING, "SPLIT ES %d (ledger) %s %d from %d -> %d\n", es->id,
             es->fun->sym->name ? es->fun->sym->name : "", es->fun->sym->id, x->pnode->lvals[0]->sym->id,
             x->to->id);
@@ -15139,8 +15144,9 @@ static void probe_invalidation_closure() {
       log(LOG_SPLITTING, "STALL GUARD re-armed at pass %d: %d violations\n", analysis_pass, v);
     }
   }
+  stable_route_moved = false;
   if (!fa->pass_limit_hit) analyze_again = run_split_stages();
-  const bool split_this_pass = analyze_again != 0;
+  const bool split_this_pass = analyze_again != 0 || stable_route_moved;
   probe_invalidation_closure();  // ifa/issues/111 M1 (IFA_DBG_CLOSURE)
   extend_timer.stop();
   if (analyze_again) {
@@ -15282,7 +15288,8 @@ static void probe_invalidation_closure() {
   // that can do it without wiping the converged results the caller
   // needs when this returns 0.
   if (split_this_pass && !analyze_again) {
-    // A guard stopped the analysis after this pass split: settle first.
+    // A guard stopped the analysis after this pass split, or all it did was
+    // move calls to contours they had before: settle first.
     settle_pass_pending = true;
     analyze_again = 1;
   }
@@ -17268,6 +17275,15 @@ static void analyze_to_convergence() {
         html_finalize_fa_pass(fa, pass_before_extend);
       }
       loop_again = (ext || rea || fil || ret || ow || raise_grew || arity_flipped);
+      // ifa/234: extend_analysis settles when it stops past the cap. A split made ON
+      // the last allowed pass is stopped by the loop condition below
+      // instead, and needs the settling pass just as much: without it a
+      // call kept its edge to a contour nothing had analyzed, and clone()
+      // sent it to another contour's body (a wrong answer, silently).
+      if (ext && !settle_pass_pending && analysis_pass > fa->pass_limit) {
+        fa->pass_limit_hit = true;
+        settle_pass_pending = true;
+      }
       // issues/196: at quiescence, a repeated read narrowed on a receiver
       // that is not tuple-only is disabled and the analysis runs again.
       // Asked only here: mid-analysis a receiver can hold a start-merged

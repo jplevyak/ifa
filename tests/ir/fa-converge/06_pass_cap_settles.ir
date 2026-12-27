@@ -1,5 +1,6 @@
-;; pass-limit: 0
-;; 06_pass_cap_settles.ir — 03_cascade.ir with the pass cap at 0, so the
+;; pass-limit: 1
+;; 06_pass_cap_settles.ir — 03_cascade.ir with the pass cap at 1 (at 0 it
+;; now stops before the second split, with violations left), so the
 ;; cap stops the analysis in the same pass whose type stage splits %fwd:
 ;; the split rebinds %fwd's call of %add to a new, not yet analyzed
 ;; EntrySet. FA must run one more (split-free) pass before returning, or
