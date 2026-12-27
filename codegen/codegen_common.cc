@@ -325,8 +325,21 @@ int cg_builtin_class_id(Var *v) {
     if (!s || !s->is_meta_type) return 0;
   }
   if (cg_class_value_of(s)) return 0;
-  Sym *k = s->is_meta_type && s->meta_type ? s->meta_type : s;
-  return 2 * k->id + 1;
+  return cg_builtin_class_id_of(s->is_meta_type && s->meta_type ? s->meta_type : s);
+}
+
+int cg_builtin_class_id_of(Sym *cls) { return 2 * cls->id + 1; }
+
+Fun *cg_value_fun(Fun *f) {
+  if (!f) return f;
+  while (f->wraps) f = f->wraps;
+  return f->sym && f->sym->fun ? f->sym->fun : f;
+}
+
+Sym *cg_class_arm_of(Sym *m) {
+  if (!m || !m->is_meta_type) return nullptr;
+  if (Sym *c = cg_class_value_of(m)) return c;
+  return m->meta_type;
 }
 
 Sym *cg_make_kind(PNode *n) {
@@ -1993,7 +2006,7 @@ bool poly_dispatch_class_values(Fun *candidate, PNode *pn, Vec<Sym *> &classes, 
   poly_dispatch_members(av->type, ms);
   for (Sym *m : ms) {
     if (!m) continue;
-    Sym *c = m->is_meta_type ? cg_class_value_of(m) : nullptr;
+    Sym *c = cg_class_arm_of(m);
     if (!c) return false;
     // A classmethod's `cls` is an ordinary parameter, which every class at
     // the call reaches: only those whose attribute is this function call it.
@@ -2032,6 +2045,12 @@ bool poly_dispatch_add_class_arms(Fun *candidate, PNode *pn, Vec<Fun *> &plains,
 void poly_dispatch_coverage(PNode *pn, Var *recv, Fun *nil_fn, Vec<Sym *> &classes, Vec<Fun *> &plains, Vec<Sym *> &plain_classes, Fun *direct,
                             bool *nil_unclaimed, Vec<Sym *> &unclaimed) {
   *nil_unclaimed = false;
+  for (int i = 0; i < plains.n; i++)
+    for (int j = 0; j < i; j++)
+      if (!plain_classes[i] && !plain_classes[j] && cg_value_fun(plains[i]) == cg_value_fun(plains[j]) &&
+          (!identical_c_signature(plains[i], plains[j]) || !clones_interchangeable(plains[i], plains[j])))
+        codegen_fail(pn, "the value '%s' does not decide which of its two versions this calls (issues/270)",
+                     plains[i]->sym && plains[i]->sym->name ? plains[i]->sym->name : "?");
   if (!recv || !recv->type) return;
   Vec<Sym *> ms;
   poly_dispatch_members(recv->type, ms);
@@ -2076,8 +2095,8 @@ void poly_dispatch_coverage(PNode *pn, Var *recv, Fun *nil_fn, Vec<Sym *> &class
         if (!strcmp(t, tn)) { claimed = true; break; }
     }
     for (int i = 0; i < plains.n && !claimed; i++)
-      if (plain_classes[i] ? m->is_meta_type && cg_class_value_of(m) == plain_classes[i]
-                           : plains[i]->sym == m || plains[i]->sym->type == m)
+      if (plain_classes[i] ? cg_class_arm_of(m) == plain_classes[i]
+                           : cg_value_fun(plains[i])->sym == m || cg_value_fun(plains[i])->sym->type == m)
         claimed = true;
     if (!claimed && dms.set_in(m)) claimed = true;
     if (!claimed) unclaimed.add(m);

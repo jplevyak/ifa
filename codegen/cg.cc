@@ -2186,7 +2186,15 @@ static Fun *get_target_fun(PNode *n, Fun *f) {
 static void simple_move(FILE *fp, Var *lhs, Var *rhs) {
   if (!lhs->live) return;
   // issues/219: a class used as a value moves like any other value.
-  if (lhs->sym->type_kind || (rhs->sym->type_kind && !cg_class_value_of(rhs->sym))) return;
+  // So does a builtin one (issues/270): dropped, `return int` beside a
+  // `return None` returned None.
+  if (lhs->sym->type_kind) return;
+  if (rhs->sym->type_kind && !cg_class_value_of(rhs->sym)) {
+    cchar *bc = cg_builtin_class_value(rhs);
+    if (bc && cg_get_string(lhs) && lhs->type && !strcmp(c_type(lhs), "_CG_any") && !get_constant(lhs))
+      fprintf(fp, "  %s = %s;\n", cg_get_string(lhs), bc);
+    return;
+  }
   if (!cg_get_string(lhs) || !cg_get_string(rhs)) return;
   // A null ->type means FA never resolved a type for this Var at all
   // (e.g. the value lives only on a branch arm FA proved unreachable
@@ -3383,8 +3391,17 @@ class CBackendEmitter : public VirtualCGEmitter {
           // function pointer.
           for (int fi = 0; fi < plains.n; fi++, nb++) {
             Fun *fv = plains[fi];
-            fprintf(fp, "  %sif ((void*)%s == (void*)&%s) {\n", nb ? "else " : "", recv_str,
-                    plain_classes[fi] ? cg_class_object_name(plain_classes[fi]) : cg_get_string(fv));
+            char id[300];
+            Sym *cls = plain_classes[fi];
+            if (cls && !cg_class_value_of(cls))
+              snprintf(id, sizeof(id), "(intptr_t)%d", cg_builtin_class_id_of(cls));  // issues/270
+            else if (cls)
+              snprintf(id, sizeof(id), "&%s", cg_class_object_name(cls));
+            else {
+              Var of(cg_value_fun(fv)->sym);
+              snprintf(id, sizeof(id), "%s", c_rhs(&of));
+            }
+            fprintf(fp, "  %sif ((void*)%s == (void*)%s) {\n", nb ? "else " : "", recv_str, id);
             fputs("    ", fp);
             emit_lhs(fv);
             fprintf(fp, "%s(", cg_get_string(fv));

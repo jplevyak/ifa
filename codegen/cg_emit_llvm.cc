@@ -209,6 +209,12 @@ static llvm::GlobalVariable *get_class_object_global(Sym *cls) {
   return type_object_global(cg_class_object_name(cls), cls->name, nullptr);
 }
 
+// The value of a builtin class (cg_builtin_class_id).
+static llvm::Constant *builtin_class_constant(int id) {
+  return llvm::ConstantExpr::getIntToPtr(llvm::ConstantInt::get(llvm::Type::getInt64Ty(*TheContext), id),
+                                         llvm::PointerType::getUnqual(*TheContext));
+}
+
 static llvm::GlobalVariable *get_classtag_global(Sym *cls) {
   Sym *c = cg_class_value_of(cls);
   return type_object_global(cg_tag_name(cls), cls && cls->name ? cls->name : "?",
@@ -738,9 +744,7 @@ llvm::Value *value_for_var(EmitCtx &ctx, Var *v) {
   if (Sym *k = get_constant(v))
     if (k->is_meta_type)
       if (Sym *c = cg_class_value_of(k)) return get_class_object_global(c);
-  if (int id = cg_builtin_class_id(v))
-    return llvm::ConstantExpr::getIntToPtr(llvm::ConstantInt::get(llvm::Type::getInt64Ty(*TheContext), id),
-                                           llvm::PointerType::getUnqual(*TheContext));
+  if (int id = cg_builtin_class_id(v)) return builtin_class_constant(id);
   // The None value itself is a constant, whatever its Var's slot: the C
   // backend names it `nullptr` before anything else. A Var whose sym is
   // None can be typed by the union it reaches ({None, int}, issues/048), and
@@ -3552,7 +3556,8 @@ void emit_move(EmitCtx &ctx, PNode *pn) {
     if (!lhs || !rhs) continue;
     if (!lhs->live) continue;
     if (lhs->sym && lhs->sym->type_kind) continue;
-    if (rhs->sym && rhs->sym->type_kind) continue;
+    // A class used as a value moves like any other (issues/219, 270).
+    if (rhs->sym && rhs->sym->type_kind && !cg_class_value_of(rhs->sym) && !cg_builtin_class_id(rhs)) continue;
     if (rhs->type == sym_void || lhs->type == sym_void) continue;
     if (get_constant(lhs)) continue;
     // Alloca consolidation is handled exclusively by
@@ -5117,7 +5122,10 @@ static void emit_send_call_impl(EmitCtx &ctx, PNode *pn) {
         if (!plf) continue;
         llvm::BasicBlock *phit_bb = llvm::BasicBlock::Create(*TheContext, "poly.phit", cur_fn);
         llvm::BasicBlock *pnext_bb = llvm::BasicBlock::Create(*TheContext, "poly.pnext", cur_fn);
-        llvm::Value *id = plain_classes[pi] ? (llvm::Value *)get_class_object_global(plain_classes[pi]) : plf;
+        Sym *cls = plain_classes[pi];
+        llvm::Value *id = !cls                     ? fun_identity_token(cg_value_fun(pfun)->sym)
+                          : cg_class_value_of(cls) ? (llvm::Value *)get_class_object_global(cls)
+                                                   : builtin_class_constant(cg_builtin_class_id_of(cls));  // issues/270
         llvm::Value *pcmp = Builder->CreateICmpEQ(recv, id, "fncmp");
         Builder->CreateCondBr(pcmp, phit_bb, pnext_bb);
         Builder->SetInsertPoint(phit_bb);

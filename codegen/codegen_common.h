@@ -77,6 +77,16 @@ Sym *cg_builtin_class_named(Var *v);
 // null (a class is truthy), never an object's address, and equal only to
 // itself. The Var names the class or its meta sym, or FA folded it to one.
 int cg_builtin_class_id(Var *v);
+// The same id for the class itself, one cg_class_value_of has no object for.
+int cg_builtin_class_id_of(Sym *cls);
+// The class a dispatch arm tests for, for a member `m` of a union that is a
+// class value: user class or builtin (pyc issues/270). Null for any other. An
+// arm compares with the class object's address, or with the builtin's id.
+Sym *cg_class_arm_of(Sym *m);
+// The function whose address a value that calls `f` holds. Not `f` itself when
+// that is one of several clones (every clone has the Sym's one value), nor a
+// wrapper that fills in default arguments (`for g in (sorted, list)`).
+Fun *cg_value_fun(Fun *f);
 // issues/220: the kind a `make` builds. A type named in place, or, when the
 // operand is a class value (a constructor's `cls`), that class: each
 // contour sees one class, the analysis having split it per argument type.
