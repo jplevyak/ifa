@@ -1897,6 +1897,11 @@ static bool route_by_class(AEdge *e, Vec<AEdge *> &edges, EntrySet *split = null
     if (AType *ff = e->match->formal_filters.get(p)) t = type_intersection(t, ff);
     if (!t->sorted.n) continue;
     if (split) {
+      // The edge stands for the part of its argument `split` accepts, not for
+      // the whole union: a call on {Num, Neg, Add} has one edge per class, and
+      // the one in Neg's contour, taken out of it, went to Num's (issues/275).
+      if (AType *sf = split->filters.get(p)) t = type_intersection(t, sf);
+      if (!t->sorted.n) continue;
       Sym *only = nullptr;
       bool several = false;
       for (CreationSet *c : t->sorted)
