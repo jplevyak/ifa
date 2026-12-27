@@ -414,7 +414,11 @@ stage numbering stays stable):
    differ in roots), and `ifa_demand_site_separation(type)`
    (`split_css_by_sites`: objects of `type` made at different creation
    points get CreationSets apart, for a language that names an object by
-   where it is made). Each splits only
+   where it is made). `ifa_demand_content_separation(held)` is no actuator of
+   its own: it makes a type confluence on the content of a CreationSet that
+   may hold a `held`, at any depth, a demand for the partition above
+   (`holds_content_demanded`), which otherwise declines a confluence nothing
+   observes. Each splits only
    where the program makes the distinction; a front end that names
    nothing (pyc) is unaffected.
    *(Retired: `SETTER` and `SETTER_OF_SETTER` — `Setters`, `AVar::setters`,

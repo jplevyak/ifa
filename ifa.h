@@ -250,7 +250,7 @@ void ifa_reset();
 extern int ifa_live_marked;
 int ifa_analyze(cchar *fn);
 // Demands a front end names before ifa_analyze (IFA.md §6, CS_DEF_PARTITION);
-// both are cleared by ifa_reset. Store separation: the objects of `type`
+// all are cleared by ifa_reset. Store separation: the objects of `type`
 // written after construction are kept in CreationSets apart from those that
 // are not, so a language can treat the unwritten ones as immutable.
 void ifa_demand_store_separation(Sym *type);
@@ -260,6 +260,10 @@ void ifa_demand_site_separation(Sym *type);
 // Root separation: objects of `type` reached from different roots (functions:
 // a language's tasks) are kept in different CreationSets.
 void ifa_demand_root_separation(Sym *type, Sym *root);
+// Content separation: objects that may hold an object of type `held`, at any
+// depth, are kept in different CreationSets by what they hold, where they are
+// made with different contents.
+void ifa_demand_content_separation(Sym *held);
 int ifa_optimize();
 void ifa_phase(cchar *tag);  // PYC_DBG_PHASES=1: wall seconds since the last call, per pipeline stage
 void ifa_dbg_bodies(cchar *tag);  // ifa/issues/112: per-Fun body-membership fingerprint
