@@ -1487,6 +1487,7 @@ bool emit_send_setter(EmitCtx &ctx, PNode *pn) {
 // and get no flag. pyc's own code that relies on wrapping goes through
 // _CG_hash_mix, which wraps in unsigned arithmetic.
 static bool int_op_is_nsw(Var *dst_v, llvm::Value *operand) {
+  if (fint_wraps) return false;
   if (!dst_v || !dst_v->type || !operand || !operand->getType()->isIntegerTy()) return false;
   if (dst_v->type->num_kind != IF1_NUM_KIND_INT) return false;
   return operand->getType()->getIntegerBitWidth() >= 32;

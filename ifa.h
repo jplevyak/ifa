@@ -283,6 +283,8 @@ extern bool fdce_if1;
 // C++'s forward progress). Off: a loop that never ends still hangs. On:
 // such a loop may be removed, and LLVM functions are marked `mustprogress`.
 extern bool fassume_loops_terminate;
+// Signed integer arithmetic wraps, instead of being undefined as in C (langwb).
+extern bool fint_wraps;
 // The allocator generated code calls (codegen/cg_emit_llvm.cc). By default
 // `GC_malloc(size)`; a front end may name its own, which must return zeroed
 // memory, and with `tagged` it is called `alloc(size, kind)` with the kind

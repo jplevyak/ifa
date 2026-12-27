@@ -312,6 +312,8 @@ Ldone:
 }
 
 bool fassume_loops_terminate = false;
+// Signed integer arithmetic wraps, instead of being undefined as in C (langwb).
+bool fint_wraps = false;
 
 // FT-38: the tests that leave a loop. Whether a loop ends is observable (a
 // loop that never ends hangs the program), so unless the language assumes
