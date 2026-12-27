@@ -28,7 +28,9 @@
 #include "llvm/ExecutionEngine/Orc/ThreadSafeModule.h"
 #include "llvm/ExecutionEngine/Orc/ExecutionUtils.h"
 #include "llvm/ExecutionEngine/Orc/CompileUtils.h"
+#include "llvm/ExecutionEngine/JITLink/JITLink.h"
 #include "llvm/ExecutionEngine/ObjectCache.h"
+#include "llvm/ExecutionEngine/Orc/ObjectLinkingLayer.h"
 #include "llvm/Support/Error.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/MemoryBuffer.h"
@@ -36,6 +38,8 @@
 
 #include <cerrno>
 #include <cstring>
+#include <map>
+#include <mutex>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -62,6 +66,79 @@ bool llvm_jit_read_cache(const char *path) {
   return true;
 }
 
+#ifdef USE_GC
+namespace {
+// The collector finds a built program's globals by itself (the data segments
+// of the executable and its libraries), but not JIT memory. An object only a
+// JIT global holds (a nullary constructor's one value) was collected, and its
+// memory reused, at the first collection. So the writable data of all the
+// code a JIT links is a root while the JIT holds it.
+class GCRootsPlugin : public llvm::orc::ObjectLinkingLayer::Plugin {
+ public:
+  void modifyPassConfig(llvm::orc::MaterializationResponsibility &mr, llvm::jitlink::LinkGraph &,
+                        llvm::jitlink::PassConfiguration &config) override {
+    config.PostFixupPasses.push_back([this, &mr](llvm::jitlink::LinkGraph &g) -> llvm::Error {
+      for (auto &sec : g.sections()) {
+        if (!(static_cast<unsigned>(sec.getMemProt()) & static_cast<unsigned>(llvm::orc::MemProt::Write))) continue;
+        if (sec.getMemLifetime() == llvm::orc::MemLifetime::NoAlloc) continue;
+        llvm::jitlink::SectionRange r(sec);
+        if (r.empty()) continue;
+        char *b = r.getStart().toPtr<char *>(), *e = r.getEnd().toPtr<char *>();
+        if (auto err = mr.withResourceKeyDo([&](llvm::orc::ResourceKey k) {
+              std::lock_guard<std::mutex> hold(lock_);
+              roots_[k].push_back({b, e});
+            }))
+          return err;
+        GC_add_roots(b, e);
+      }
+      return llvm::Error::success();
+    });
+  }
+  llvm::Error notifyFailed(llvm::orc::MaterializationResponsibility &mr) override {
+    return mr.withResourceKeyDo([&](llvm::orc::ResourceKey k) { remove(k); });
+  }
+  // Asked before the memory is unmapped: the collector must not scan it then.
+  llvm::Error notifyRemovingResources(llvm::orc::JITDylib &, llvm::orc::ResourceKey k) override {
+    remove(k);
+    return llvm::Error::success();
+  }
+  void notifyTransferringResources(llvm::orc::JITDylib &, llvm::orc::ResourceKey dst,
+                                   llvm::orc::ResourceKey src) override {
+    std::lock_guard<std::mutex> hold(lock_);
+    auto it = roots_.find(src);
+    if (it == roots_.end()) return;
+    auto moved = std::move(it->second);
+    roots_.erase(it);
+    auto &to = roots_[dst];
+    to.insert(to.end(), moved.begin(), moved.end());
+  }
+
+ private:
+  void remove(llvm::orc::ResourceKey k) {
+    std::lock_guard<std::mutex> hold(lock_);
+    auto it = roots_.find(k);
+    if (it == roots_.end()) return;
+    for (auto &r : it->second) GC_remove_roots(r.first, r.second);
+    roots_.erase(it);
+  }
+  std::mutex lock_;
+  std::map<llvm::orc::ResourceKey, std::vector<std::pair<char *, char *>>> roots_;
+};
+}  // namespace
+#endif
+
+// False when this JIT can't tell the collector about its globals.
+static bool jit_register_gc_roots(llvm::orc::LLJIT &jit) {
+#ifdef USE_GC
+  auto *layer = llvm::dyn_cast<llvm::orc::ObjectLinkingLayer>(&jit.getObjLinkingLayer());
+  if (!layer) return false;
+  layer->addPlugin(std::make_shared<GCRootsPlugin>());
+#else
+  (void)jit;
+#endif
+  return true;
+}
+
 // Run the module's `main` with argc/argv: the program's sys.argv.
 static int llvm_jit_execute_impl(int argc, char **argv, bool do_fork) {
   // Ensure LLVM knows about the native target.  This is a no-op when the
@@ -78,6 +155,7 @@ static int llvm_jit_execute_impl(int argc, char **argv, bool do_fork) {
   if (!jit_exp)
     fail("JIT: %s", llvm::toString(jit_exp.takeError()).c_str());
   auto &jit = *jit_exp;
+  if (!jit_register_gc_roots(*jit)) fail("JIT: no way to register its globals with the collector");
 
   // Expose all process symbols — GC (already linked into pyc), pyc_runtime
   // helpers (linked in via pyc_runtime.o + -rdynamic in Makefile).
@@ -213,6 +291,7 @@ std::unique_ptr<llvm::orc::LLJIT> make_persistent_jit(llvm::ObjectCache *cache) 
     return nullptr;
   }
   auto jit = std::move(*jit_exp);
+  if (!jit_register_gc_roots(*jit)) return nullptr;
   char prefix = jit->getDataLayout().getGlobalPrefix();
   auto gen = llvm::orc::DynamicLibrarySearchGenerator::GetForCurrentProcess(prefix);
   if (!gen) {
