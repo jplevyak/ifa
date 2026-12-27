@@ -1952,6 +1952,51 @@ static bool route_by_class(AEdge *e, Vec<AEdge *> &edges, EntrySet *split = null
 // silently). Give each such CreationSet its class's contour, as binding would.
 typedef MapElem<Fun *, Vec<MPosition *> *> MapElemFunPositions;
 
+// One call, one class, one contour. Every edge of a call has the call's own
+// arguments, so nothing but the class sets two of them apart, and at run time
+// nothing else can choose: a second contour for a class (made by a split that
+// took only some of the call's edges, or for a CreationSet of the class that
+// came later) left the call undispatchable (issues/275). Its edges join the
+// first, whose filter takes what theirs did.
+static int join_class_contours() {
+  int n = 0;
+  form_Map(MapElemFunPositions, x, class_partition_demand) {
+    Fun *callee = x->key;
+    if (!callee) continue;
+    Vec<AEdge *> in;
+    for (EntrySet *es : callee->ess) if (es)
+      for (AEdge *e : es->edges) if (e && e->to == es && e->from && e->pnode && e->match) in.add(e);
+    qsort_by_id(in);
+    for (MPosition *p : *x->value)
+      for (AEdge *e : in) {
+        AType *ef = e->to->filters.get(p);
+        if (!ef || !ef->sorted.n) continue;
+        Sym *cls = ef->sorted[0]->sym;
+        auto only = [&](AType *f) {
+          if (!f || !f->sorted.n) return false;
+          for (CreationSet *c : f->sorted) if (c->sym != cls) return false;
+          return true;
+        };
+        if (!only(ef)) continue;
+        Vec<AEdge *> *m = e->from->out_edge_map.get(e->pnode);
+        if (!m || !e->from->out_edges.set_in(e)) continue;
+        EntrySet *first = e->to;
+        for (AEdge *g : *m)
+          if (g && g->to && g->to->fun == callee && g->match == e->match && e->from->out_edges.set_in(g) &&
+              g->to->id < first->id && only(g->to->filters.get(p)))
+            first = g->to;
+        if (first == e->to) continue;
+        first->filters.put(p, type_union(first->filters.get(p), ef));
+        e->to->edges.del(e);
+        e->to = 0;
+        e->filtered_args.clear();
+        set_entry_set(e, first);
+        ++n;
+      }
+  }
+  return n;
+}
+
 static int route_new_classes() {
   int n = 0;
   form_Map(MapElemFunPositions, x, class_partition_demand) {
@@ -5498,6 +5543,7 @@ static int reroute_uncovered_edges() {
   // After the stale check, which would unbind a copy made here before it
   // has ever run.
   n += route_new_classes();
+  n += join_class_contours();
   return n;
 }
 
