@@ -5604,9 +5604,7 @@ bool mixed_basics(AVar *av) { return atype_repr(av->out).mixed_basics(); }
 // What counts as None here is `repr_is_unit`.
 bool scalar_with_pointer(AType *t) { return atype_repr(t).scalar_with_pointer(); }
 
-static bool is_only_used_by_phy_or_phi(Var *v) {
-  if (!v) return false;
-  if (!v->uses.n) return true;
+static bool only_phy_or_phi_uses(Var *v) {
   for (PNode *p : v->uses) {
     if (p->code) {
       if (p->code->kind == Code_SEND && p->prim && 
@@ -5619,7 +5617,21 @@ static bool is_only_used_by_phy_or_phi(Var *v) {
   return true;
 }
 
+// A property of the Var, asked once per contour. A variable with many uses
+// that all qualify (pyc's exception slot: a test after every call) is
+// answered from a memo, or the scan is contours x uses. The memo lasts one
+// collection.
+static std::unordered_map<Var *, bool> only_phy_or_phi_memo;
+static bool is_only_used_by_phy_or_phi(Var *v) {
+  if (!v) return false;
+  if (v->uses.n <= 8) return only_phy_or_phi_uses(v);
+  auto it = only_phy_or_phi_memo.find(v);
+  if (it == only_phy_or_phi_memo.end()) it = only_phy_or_phi_memo.emplace(v, only_phy_or_phi_uses(v)).first;
+  return it->second;
+}
+
 static void collect_var_type_violations() {
+  only_phy_or_phi_memo.clear();
   // collect NOTYPE violations
   for (EntrySet *es : fa->ess) {
     for (Var *v : es->fun->fa_all_Vars) {
@@ -6320,11 +6332,13 @@ static bool union_shares_user_ancestor(AType *t) {
 // differs'). The receiver's formal must be split by class, so stage 0 does
 // not hoist it. Computed once per pass, on the converged types.
 static Vec<AVar *> correlated_receivers;
+static std::unordered_set<void *> correlated_contours;  // theirs
 static int correlated_receivers_pass = -1;
 static AVar *receiver_formal(AVar *recv);
 static bool receiver_reads_correlated_field(AVar *av) {
   if (correlated_receivers_pass != analysis_pass) {
     correlated_receivers.clear();
+    correlated_contours.clear();
     correlated_receivers_pass = analysis_pass;
     // The union may form upstream: a caller that brings all of it passes
     // its own formal down (array's `__str__(self)` calls `_repr(self)`),
@@ -6418,7 +6432,11 @@ static bool receiver_reads_correlated_field(AVar *av) {
           if (o && o->out && union_shares_user_ancestor(o->out)) exempt(o);
       }
     }
+    for (AVar *a : correlated_receivers) if (a) correlated_contours.insert(a->contour);
   }
+  // receiver_formal stays in av's contour, so where that has none of them
+  // the walk (up to 200 steps, for every copy of a union) has no answer to find.
+  if (!correlated_contours.count(av->contour)) return false;
   // The confluence may be a copy of the formal inside the contour (SSU
   // renames `a` at each definition): ask about the formal it comes from,
   // which is what the reads above recorded. Asked about the copy, the
@@ -8177,10 +8195,21 @@ static void clear_cs(CreationSet *cs) {
 // the post-convergence users of foreach_var (set_void_lub_types_to_void,
 // remove_unused_closures) just visit some extra bottom-typed AVars,
 // which are no-ops for both.
+//
+// Each Var once. A global is in the Vars of every function that uses it, and
+// `pfn` walks all of a Var's AVars: visited per function, a global all of the
+// library uses (pyc's exception slot) made this functions x contours.
 static void foreach_var(void (*pfn)(Var *)) {
-  for (Sym *s : fa->pdb->if1->allsyms) if (s->var) pfn(s->var);
-  for (Fun *f : fa->pdb->funs) for (Var *v : f->fa_all_Vars) pfn(v);
-  for (Var *v : fa_internal_vars) pfn(v);
+  static int walk = 0;
+  ++walk;
+  auto once = [&](Var *v) {
+    if (v->visit == walk) return;
+    v->visit = walk;
+    pfn(v);
+  };
+  for (Sym *s : fa->pdb->if1->allsyms) if (s->var) once(s->var);
+  for (Fun *f : fa->pdb->funs) for (Var *v : f->fa_all_Vars) once(v);
+  for (Var *v : fa_internal_vars) once(v);
 }
 
 struct ClearVarFn {

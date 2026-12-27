@@ -26,6 +26,7 @@ class Var : public gc {
   int id;
   Sym *type;
   int mark;  // used by ssu.cpp
+  int visit = 0;  // foreach_var (fa.cc): the walk that saw it last
   PNode *def;
   Vec<PNode *> uses;
   AVarMap avars;                // used by fa.cpp
