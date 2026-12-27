@@ -546,6 +546,11 @@ void codegen_fail(Var *v, cchar *fmt, ...) __attribute__((noreturn, format(print
 // stub, for debugging only. Returns only in that case.
 void codegen_unresolved_send(PNode *pn, Vec<Fun *> *candidates, cchar *why);
 
+// Whether `pn` makes a closure that nothing calls or reads
+// (remove_unused_closures took it out of its result, which has no type but
+// may still be passed around): any value will do for it.
+bool codegen_makes_unused_closure(PNode *pn);
+
 // -------------------------------------------------------------
 // Primitive emission contract (phase 2.3 stub)
 // -------------------------------------------------------------

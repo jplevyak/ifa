@@ -4553,6 +4553,11 @@ static void emit_send_call_impl(EmitCtx &ctx, PNode *pn) {
     // it next declined too (ifa/issues/181: `print(x[0:2])` on a
     // {list, tuple} union). Trap at run time, and give the result a
     // defined value so the code after it still emits.
+    if (codegen_makes_unused_closure(pn)) {
+      if (pn->lvals[0]->live)
+        put_result(ctx, pn->lvals[0], llvm::ConstantPointerNull::get(llvm::PointerType::getUnqual(*TheContext)));
+      return;
+    }
     codegen_unresolved_send(pn, callees, "the analysis found no target");
     emit_salvage_trap(ctx, "matching_function_not_found", pn->lvals.n ? pn->lvals.v[0] : nullptr);
     return;

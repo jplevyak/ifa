@@ -3551,6 +3551,10 @@ class CBackendEmitter : public VirtualCGEmitter {
       // get_target_fun. Failing there refused every legitimate
       // polymorphic call (a generator's `e.__str__()` on the exception
       // slot) before dispatch was even tried.
+      if ((!fns || !fns->n) && codegen_makes_unused_closure(pn)) {
+        if (pn->lvals[0]->live && cg_get_string(pn->lvals[0])) fprintf(fp, "  %s = 0;\n", cg_get_string(pn->lvals[0]));
+        return;
+      }
       codegen_unresolved_send(pn, fns, fns && fns->n ? "no dispatch plan can tell the candidates apart at run time"
                                                      : "the analysis found no target");
       fputs(cg_trap_c("  assert(!\"runtime error: matching function not found\");\n"), fp);
