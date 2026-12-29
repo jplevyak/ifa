@@ -96,6 +96,21 @@ and were not attributed.
   upper bound for that too, and GENERICS.md's own estimate for othello3
   (20% of FA) is close to othello3's 21% here.
 
+## A second use: restarting an experiment from a deep pass (2026-12-28)
+
+shedskin (pyc [issues/226](../../issues/226-a-constants-value-over-the-whole-ast-walk.md)) takes about an
+hour to reach the pass under study, and every experiment paid it again. The author suggested
+restarting from the recorded split structure, as Concert did.
+
+For debugging one unchanged compiler, a cheaper form was built first, on the investigation's copy
+and not in this tree: before a chosen flow the process forks a frozen copy of itself, which wakes for
+each request, forks a worker, loads a plugin (hooks on `update_in`, `creation_point`, the start and
+end of a flow, and the split stages) and continues. Nothing is serialised, so the state is exact: on
+`tests/deepcopy_objects.py` two resumed compiles, one with a plugin, gave C identical to an
+uninterrupted one. The limits: it needs the memory of each frozen process, it does not survive a
+reboot, and it cannot resume into a changed `fa.cc`. That last one is what this issue's snapshot
+would give.
+
 ## Stop condition
 
 A second compile of an unchanged program converges in one pass with
