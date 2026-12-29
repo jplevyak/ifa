@@ -2860,7 +2860,7 @@ class CBackendEmitter : public VirtualCGEmitter {
       // through `((recv_type)(void*)recv)->eN`.
       Vec<Fun *> *fns = f->calls.get(pn);
       Vec<ArityDispatchCase *> arity_cases;
-      if (fns && fns->n > 1 && pn->rvals.n && poly_dispatch_arity_plan(pn, fns, arity_cases)) {
+      if (fns && fns->n > 1 && pn->rvals.n && poly_dispatch_arity_plan(f, pn, fns, arity_cases)) {
         // ifa/185: dispatch on the operands' tuple arity
         // (poly_dispatch_arity_plan). Tuples have no classtag, so each
         // case tests the length header, after a null test for None.
@@ -2911,7 +2911,8 @@ class CBackendEmitter : public VirtualCGEmitter {
             cchar *ft = c_type(av), *at = c_type(pn->rvals[i]);
             if (wrote_one) fputs(", ", fp);
             wrote_one = 1;
-            if (!strcmp(ft, at))
+            // A function's name is the function, not the pointer its type says.
+            if (!strcmp(ft, at) && !(pn->rvals[i]->sym && pn->rvals[i]->sym->fun))
               fputs(cg_get_string(pn->rvals[i]), fp);
             else if (cg_repr(av).scalar())
               fprintf(fp, "(%s)%s", ft, cg_get_string(pn->rvals[i]));

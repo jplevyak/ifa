@@ -1382,12 +1382,17 @@ static void determine_clones() {
               if (e1 && e2 && e1->match->fun == e2->match->fun && e1->to->equiv != e2->to->equiv) {
                 for (MPosition *p : e1->match->fun->positional_arg_positions) {
                   Vec<CreationSet *> d1, d2;
-                  AVar *a1 = e1->args.get(p), *a2 = e2->args.get(p);
+                  // What each edge delivers, not what the call passes: one call
+                  // fanned out over its argument's CreationSets has the whole
+                  // union on every edge (issues/276).
+                  AVar *a1 = e1->filtered_args.get(p), *a2 = e2->filtered_args.get(p);
+                  if (!a1) a1 = e1->args.get(p);
+                  if (!a2) a2 = e2->args.get(p);
                   if (!a1 || !a2) continue;
                   a1->out->set_difference(*a2->out, d1);
                   a2->out->set_difference(*a1->out, d2);
-                  for (CreationSet *c1 : d1) {
-                    for (CreationSet *c2 : d2) {
+                  for (CreationSet *c1 : d1) if (c1) {  // hash sets: empty slots are null
+                    for (CreationSet *c2 : d2) if (c2) {
                       if (c1->equiv == c2->equiv) make_not_equiv(c1, c2);
                     }
                   }

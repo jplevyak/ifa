@@ -1673,10 +1673,11 @@ static int clone_classes_ready = 0;
 static std::string clone_body_key(Fun *f, bool with_callees) {
   std::string k;
   Map<Var *, int> vnum;
+  int nvars = 0;  // not vnum.n, which is its table's size (issues/276)
   auto var = [&](Var *v) {
     if (!v) { k += "_;"; return; }
     int id = vnum.get(v);
-    if (!id) { id = vnum.n + 1; vnum.put(v, id); }
+    if (!id) vnum.put(v, (id = ++nvars));
     k += "v" + std::to_string(id) + ":" + std::to_string(v->type ? v->type->id : 0) + (v->live ? "L" : "d");
     Sym *c = v->constant ? v->constant : (v->sym && v->sym->is_constant ? v->sym : nullptr);
     if (c) k += std::string("=") + (c->constant ? c->constant : "?") + "#" + std::to_string(c->type ? c->type->id : 0);
@@ -2042,15 +2043,20 @@ bool poly_dispatch_add_class_arms(Fun *candidate, PNode *pn, Vec<Fun *> &plains,
   return true;
 }
 
-void poly_dispatch_coverage(PNode *pn, Var *recv, Fun *nil_fn, Vec<Sym *> &classes, Vec<Fun *> &plains, Vec<Sym *> &plain_classes, Fun *direct,
-                            bool *nil_unclaimed, Vec<Sym *> &unclaimed) {
-  *nil_unclaimed = false;
+void poly_dispatch_refuse_one_value(PNode *pn, Vec<Fun *> &plains, Vec<Sym *> *plain_classes) {
   for (int i = 0; i < plains.n; i++)
     for (int j = 0; j < i; j++)
-      if (!plain_classes[i] && !plain_classes[j] && cg_value_fun(plains[i]) == cg_value_fun(plains[j]) &&
+      if (!(plain_classes && ((*plain_classes)[i] || (*plain_classes)[j])) &&
+          cg_value_fun(plains[i]) == cg_value_fun(plains[j]) &&
           (!identical_c_signature(plains[i], plains[j]) || !clones_interchangeable(plains[i], plains[j])))
         codegen_fail(pn, "the value '%s' does not decide which of its two versions this calls (issues/270)",
                      plains[i]->sym && plains[i]->sym->name ? plains[i]->sym->name : "?");
+}
+
+void poly_dispatch_coverage(PNode *pn, Var *recv, Fun *nil_fn, Vec<Sym *> &classes, Vec<Fun *> &plains, Vec<Sym *> &plain_classes, Fun *direct,
+                            bool *nil_unclaimed, Vec<Sym *> &unclaimed) {
+  *nil_unclaimed = false;
+  poly_dispatch_refuse_one_value(pn, plains, &plain_classes);
   if (!recv || !recv->type) return;
   Vec<Sym *> ms;
   poly_dispatch_members(recv->type, ms);
@@ -2298,6 +2304,75 @@ static bool formal_tagged_classes(Var *av, Vec<Sym *> &out) {
   return out.n > 0;
 }
 
+// issues/276: may the call `pn` in `f` send every call whose argument at `p`
+// has concrete type `t` to clone `g`? Yes when `g` was analysed with all of
+// that type the call passes there, and with all it passes at every OTHER
+// position, since `t` says nothing about those: `self.visit(node)` has one
+// class of `self` for every clone, and `node` chooses. The type alone is not
+// enough at `p` either: two CreationSets of one type can differ in what is
+// known of their contents.
+static bool clone_analysed_with(Fun *f, PNode *pn, Fun *g, MPosition *p, Sym *t) {
+  bool matched = false;
+  for (Fun *c : *f->calls.get(pn))
+    if (c)
+      for (EntrySet *es : c->ess)
+        if (es)
+          for (AEdge *e : es->edges) {
+            if (!e || !e->from || !e->pnode || e->pnode->code != pn->code || !f->ess.in(e->from)) continue;
+            for (MPosition *q : g->positional_arg_positions) {
+              AVar *a = e->args.get(q);
+              if (!a || !a->out) continue;
+              if (q == p) matched = true;
+              for (CreationSet *cs : a->out->sorted) {
+                if (!cs || (q == p && (cs->type ? cs->type : cs->sym) != t)) continue;
+                bool in = false;
+                for (EntrySet *ge : g->ess) {
+                  AVar *ga = ge ? ge->args.get(q) : nullptr;
+                  if (ga && ga->out && ga->out->set_in(cs)) { in = true; break; }
+                }
+                if (!in) return false;
+              }
+            }
+          }
+  return matched;
+}
+
+// issues/219, 276: which of `fns`, clones of one function, takes an argument
+// of concrete type `t` at `p`: its index, or -1. Several can, when the
+// analysis bound the call to overlapping contours; one that was analysed with
+// all the call can pass then is right, and so is any when they are the same
+// program. The tag plan and the dispatch both ask here.
+static int clone_for_arg_type(Fun *f, PNode *pn, Vec<Fun *> *fns, MPosition *p, Sym *t) {
+  Vec<int> takers;
+  for (int k = 0; k < fns->n; k++) {
+    Var *av = (*fns)[k]->args.get(p);
+    if (!av || !av->type) continue;
+    if (av->type == t || (av->type->type_kind == Type_SUM && av->type->has.in(t))) takers.add(k);
+  }
+  if (!takers.n) return -1;
+  if (takers.n == 1) return takers[0];
+  for (int k : takers)
+    if (clone_analysed_with(f, pn, (*fns)[k], p, t)) return k;
+  for (int i = 1; i < takers.n; i++)
+    if (!identical_c_signature((*fns)[takers[0]], (*fns)[takers[i]]) ||
+        !clones_interchangeable((*fns)[takers[0]], (*fns)[takers[i]]))
+      return -1;
+  return takers[0];
+}
+
+// Does a type in `passed` with tag `t` have a clone in `fns` that takes it, so
+// that no other type sharing the tag has to stand in for it?
+static bool tag_is_passed(Vec<Sym *> &passed, cchar *t, Vec<Fun *> *fns, MPosition *p) {
+  for (Sym *m : passed) {
+    if (!m || !cg_has_classtag(m) || strcmp(cg_tag_name(m), t)) continue;
+    for (Fun *g : *fns) {
+      Var *av = g->args.get(p);
+      if (av && av->type && (av->type == m || (av->type->type_kind == Type_SUM && av->type->has.in(m)))) return true;
+    }
+  }
+  return false;
+}
+
 // issues/219: clones of ONE function, chosen by the class of an ARGUMENT
 // (`self.visit(node)` with `node` a union of node classes, where the
 // analysis split `visit` by node class so each knows its node's
@@ -2307,15 +2382,15 @@ static bool formal_tagged_classes(Var *av, Vec<Sym *> &out) {
 // cover what the call passes. Each case tests that tag and calls its clone
 // directly. Refuses anything else, so receiver polymorphism keeps its own
 // dispatch.
-static bool poly_dispatch_class_plan(PNode *pn, Vec<Fun *> *fns, Vec<ArityDispatchCase *> &cases) {
+static bool poly_dispatch_class_plan(Fun *f, PNode *pn, Vec<Fun *> *fns, Vec<ArityDispatchCase *> &cases) {
   const bool dbg = getenv("PYC_DBG_ARITYDISPATCH") != nullptr;
   auto refuse = [&](cchar *why) {
     if (dbg) fprintf(stderr, "ARITYDISPATCH class refuse pn=%d: %s\n", pn->id, why);
     return false;
   };
   Fun *f0 = (*fns)[0];
-  for (Fun *f : *fns)
-    if (!f || f->sym != f0->sym) return refuse("candidates are not clones of one function");
+  for (Fun *g : *fns)
+    if (!g || g->sym != f0->sym) return refuse("candidates are not clones of one function");
   // The call-site operands each candidate's formals read, in position order.
   int receiver = -1;
   for (MPosition *p : f0->positional_arg_positions) {
@@ -2323,6 +2398,11 @@ static bool poly_dispatch_class_plan(PNode *pn, Vec<Fun *> *fns, Vec<ArityDispat
     int i = (int)Position2int(p->pos[0]) - 1;
     if (i < 0 || i >= pn->rvals.n || !pn->rvals[i] || pn->rvals[i]->sym->is_symbol) continue;
     if (receiver < 0) receiver = i;
+    Sym *at = pn->rvals[i]->type;
+    if (!at) continue;
+    Vec<Sym *> passed;
+    if (at->type_kind == Type_SUM) for (Sym *m : at->has) passed.add(m);
+    else passed.add(at);
     // Does the argument at i choose the clone?
     Vec<Vec<Sym *> *> tags;
     Vec<cchar *> all;
@@ -2331,9 +2411,9 @@ static bool poly_dispatch_class_plan(PNode *pn, Vec<Fun *> *fns, Vec<ArityDispat
     // class partition gives None a part of its own) is chosen by a null
     // test, emitted first, so the tag reads after it are null-safe.
     int nil_clone = -1;
-    for (Fun *f : *fns) {
+    for (int k = 0; k < fns->n; k++) {
       Vec<Sym *> cls;
-      Var *fv = f->args.get(p);
+      Var *fv = (*fns)[k]->args.get(p);
       if (fv && fv->type == sym_nil_type) {
         if (nil_clone >= 0) { ok = false; break; }
         nil_clone = tags.n;
@@ -2347,7 +2427,14 @@ static bool poly_dispatch_class_plan(PNode *pn, Vec<Fun *> *fns, Vec<ArityDispat
       Vec<Sym *> *ts = new Vec<Sym *>;
       Vec<cchar *> mine;
       for (Sym *m : cls) {
+        int to = clone_for_arg_type(f, pn, fns, p, m);
+        const bool is_passed = passed.in(m);
+        if (to < 0 && is_passed) ok = false;
+        if (to != k) continue;
         cchar *t = if1_cannonicalize_string(if1, cg_tag_name(m));
+        // A type this call never passes needs no test, and may share its tag
+        // with one it does pass, or with another it never passes (issues/276).
+        if (!is_passed && (all.set_in((char *)t) || tag_is_passed(passed, t, fns, p))) continue;
         if (mine.set_in((char *)t)) continue;  // clones sharing a tag: one test
         mine.set_add((char *)t);
         if (all.set_in((char *)t)) ok = false;  // two clones take one class
@@ -2358,11 +2445,6 @@ static bool poly_dispatch_class_plan(PNode *pn, Vec<Fun *> *fns, Vec<ArityDispat
     }
     if (!ok) continue;
     // Everything the call passes there must reach one of them.
-    Sym *at = pn->rvals[i]->type;
-    if (!at) continue;
-    Vec<Sym *> passed;
-    if (at->type_kind == Type_SUM) for (Sym *m : at->has) passed.add(m);
-    else passed.add(at);
     for (Sym *m : passed) {
       if (m == sym_nil_type) {
         if (nil_clone < 0) ok = false;
@@ -2390,7 +2472,7 @@ static bool poly_dispatch_class_plan(PNode *pn, Vec<Fun *> *fns, Vec<ArityDispat
       cases.add(c);
     }
     for (int k = 0; k < fns->n; k++) {
-      if (k == nil_clone) continue;
+      if (k == nil_clone || !tags[k]->n) continue;
       ArityDispatchCase *c = new ArityDispatchCase;
       c->fun = (*fns)[k];
       ArityDispatchTest t;
@@ -2407,7 +2489,7 @@ static bool poly_dispatch_class_plan(PNode *pn, Vec<Fun *> *fns, Vec<ArityDispat
 }
 
 // See codegen_common.h.
-bool poly_dispatch_arity_plan(PNode *pn, Vec<Fun *> *fns, Vec<ArityDispatchCase *> &cases) {
+bool poly_dispatch_arity_plan(Fun *caller, PNode *pn, Vec<Fun *> *fns, Vec<ArityDispatchCase *> &cases) {
   if (!pn || !fns || fns->n < 2) return false;
   bool any = false;
   for (Fun *f : *fns) {
@@ -2429,7 +2511,7 @@ bool poly_dispatch_arity_plan(PNode *pn, Vec<Fun *> *fns, Vec<ArityDispatchCase 
     }
     fprintf(stderr, "\n");
   }
-  if (!any) return poly_dispatch_layout_plan(pn, fns, cases) || poly_dispatch_class_plan(pn, fns, cases);
+  if (!any) return poly_dispatch_layout_plan(pn, fns, cases) || poly_dispatch_class_plan(caller, pn, fns, cases);
   Vec<int> nlen, ndyn;
   for (Fun *f : *fns) {
     ArityDispatchCase *c = new ArityDispatchCase;
@@ -4200,14 +4282,8 @@ static void cg_arg_dispatch_demand(Fun *f, PNode *n, Vec<Sym *> &split, bool dbg
     if (at->type_kind != Type_SUM) continue;
     // Which clone takes each type the call passes here.
     Map<Sym *, int> owner;
-    for (int k = 0; k < fns->n; k++) {
-      Var *av = (*fns)[k]->args.get(p);
-      if (!av || !av->type) continue;
-      if (av->type->type_kind == Type_SUM) {
-        for (Sym *m : av->type->has) owner.put(m, k + 1);
-      } else
-        owner.put(av->type, k + 1);
-    }
+    for (Sym *m : at->has)
+      if (m && cg_has_classtag(m)) owner.put(m, clone_for_arg_type(f, n, fns, p, m) + 1);
     for (int a = 0; a < at->has.n; a++)
       for (int b = a + 1; b < at->has.n; b++) {
         Sym *x = at->has[a], *y = at->has[b];

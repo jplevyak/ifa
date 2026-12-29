@@ -379,6 +379,11 @@ int cg_class_value_carrier_slot(Fun *candidate, PNode *pn, Sym *cls);
 void poly_dispatch_classtag_targets(Fun *candidate, PNode *pn, Vec<cchar *> &directly_owned, Vec<Sym *> &classes,
                                      Vec<int> &slots, Vec<int> &rval_idxs);
 
+// Two versions of one function that a call can reach through the function's
+// value alone: nothing at run time says which, so refuse the program unless
+// they are the same program (issues/270, 276).
+void poly_dispatch_refuse_one_value(PNode *pn, Vec<Fun *> &plains, Vec<Sym *> *plain_classes);
+
 // For ONE poly-dispatch candidate: is its receiver formal literally
 // sym_nil_type? If so, returns true and sets *rval_idx to that
 // formal's call-site operand index.
@@ -452,7 +457,7 @@ struct ArityDispatchCase {
   Fun *fun;
   Vec<ArityDispatchTest> tests;
 };
-bool poly_dispatch_arity_plan(PNode *pn, Vec<Fun *> *fns, Vec<ArityDispatchCase *> &cases);
+bool poly_dispatch_arity_plan(Fun *caller, PNode *pn, Vec<Fun *> *fns, Vec<ArityDispatchCase *> &cases);
 
 // issues/048/171: the scalar member when `pn` dispatches on a {None, scalar}
 // union (no representation), else nullptr. `recv_var` may be null, in

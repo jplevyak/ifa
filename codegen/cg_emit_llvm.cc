@@ -4565,7 +4565,7 @@ static void emit_send_call_impl(EmitCtx &ctx, PNode *pn) {
   }
   Fun *single_target = get_target_fun_core(pn, ctx.fn);
   Vec<ArityDispatchCase *> arity_cases;
-  if (!single_target && callees->n > 1 && poly_dispatch_arity_plan(pn, callees, arity_cases)) {
+  if (!single_target && callees->n > 1 && poly_dispatch_arity_plan(ctx.fn, pn, callees, arity_cases)) {
     // ifa/185: dispatch on the operands' tuple arity (mirrors cg.cc;
     // poly_dispatch_arity_plan). Tuples have no classtag, so each case
     // tests the length header (u32 at obj-12), after a null test.
@@ -5283,7 +5283,7 @@ static void emit_send_call_impl(EmitCtx &ctx, PNode *pn) {
     // then folds statically, mirroring the C backend's cg-string
     // comparison chain.
     if ((!fv0 || !fv0->getType()->isPointerTy()) && v0->sym->fun && v0->sym->fun->cg_string)
-      fv0 = TheModule->getFunction(v0->sym->fun->cg_string);
+      fv0 = fun_identity_token(v0->sym);
     if (!fv0 || !fv0->getType()->isPointerTy()) return;
     // A value that may be a closure of one of several functions (a SUM of
     // closure types, e.g. one record field holding either): a closure is a
@@ -5314,6 +5314,7 @@ static void emit_send_call_impl(EmitCtx &ctx, PNode *pn) {
     // Plain candidates first, then closures (see above).
     std::vector<llvm::Function *> cands;
     std::vector<Fun *> order;
+    Vec<Fun *> by_value;
     for (int pass = 0; pass < 2; pass++) {
       for (int fi = 0; fi < callees->n; fi++) {
         Fun *fv = (*callees)[fi];
@@ -5324,8 +5325,10 @@ static void emit_send_call_impl(EmitCtx &ctx, PNode *pn) {
         if (!lf) return;
         cands.push_back(lf);
         order.push_back(fv);
+        if (!is_clo) by_value.add(fv);
       }
     }
+    poly_dispatch_refuse_one_value(pn, by_value, nullptr);  // issues/276
     llvm::BasicBlock *fmerge_bb = llvm::BasicBlock::Create(*TheContext, "fnid.merge", cur_fn);
     llvm::AllocaInst *fres_slot = nullptr;
     if (res_ty) {
@@ -5340,7 +5343,9 @@ static void emit_send_call_impl(EmitCtx &ctx, PNode *pn) {
       if (ct && !clo_fn) clo_fn = Builder->CreateLoad(llvm::PointerType::getUnqual(*TheContext), clo_ptr, "clo_fn");
       llvm::BasicBlock *hit_bb = llvm::BasicBlock::Create(*TheContext, "fnid.hit", cur_fn);
       llvm::BasicBlock *next_bb = llvm::BasicBlock::Create(*TheContext, "fnid.next", cur_fn);
-      llvm::Value *cmp = Builder->CreateICmpEQ(ct ? clo_fn : fv0, lf, "fncmp");
+      // A function has one value whatever its clones (cg_value_fun).
+      llvm::Value *id = ct ? nullptr : fun_identity_token(cg_value_fun(fv)->sym);
+      llvm::Value *cmp = Builder->CreateICmpEQ(ct ? clo_fn : fv0, id && id->getType()->isPointerTy() ? id : lf, "fncmp");
       Builder->CreateCondBr(cmp, hit_bb, next_bb);
       Builder->SetInsertPoint(hit_bb);
       // Route live formals from the call-site rvals, coercing to
