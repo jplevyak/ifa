@@ -9110,8 +9110,12 @@ static void recv_formal_positions(EntrySet *es, AVar *r, CreationSet *L, Vec<MPo
 //
 // Bounded: three levels of nested query, 4000 walk states and 64 objects
 // per query, memoized per pass. Past a bound the answer is "any object",
-// which can only over-approximate.
-static const int kHeapDepth = 3, kHeapStates = 4000, kHeapObjs = 64;
+// which can only over-approximate. The memo is per call context, and a
+// recursive reader has thousands: once kHeapOverflows contexts of one
+// receiver and container passed a bound, the rest of the pass answers "any
+// object" for that pair at once (issues/226: 42 pairs asked 40,000 times, 3
+// in 4 past the bound, 4000 states each; the analysis did not end).
+static const int kHeapDepth = 3, kHeapStates = 4000, kHeapObjs = 64, kHeapOverflows = 16;
 static CallCtx *callctx_step(AVar *a, AVar *x, CallCtx *c, bool &ok, int walk);
 static bool is_load_result(AVar *a);
 static bool av_holds(AVar *y, CreationSet *L) { return y && y->out && y->out->type && y->out->type->set_in(L); }
@@ -9122,11 +9126,13 @@ static const ObjVec *heap_pts(AVar *R, CallCtx *C, CreationSet *L) {
   static int depth = 0, gen = -1;
   static std::map<std::tuple<AVar *, CallCtx *, CreationSet *>, const ObjVec *> memo;
   CallIndex &ix = callindex();
-  if (gen != ix.gen) { memo.clear(); gen = ix.gen; }
+  static std::map<std::pair<AVar *, CreationSet *>, int> overflows;
+  if (gen != ix.gen) { memo.clear(); overflows.clear(); gen = ix.gen; }
   if (!R || !L || depth >= kHeapDepth) return nullptr;
   auto key = std::make_tuple(R, C, L);
   auto m = memo.find(key);
   if (m != memo.end()) return m->second;
+  if (auto o = overflows.find({R, L}); o != overflows.end() && o->second >= kHeapOverflows) return nullptr;
   memo[key] = nullptr;  // a query reached from itself: any object
   ++depth;
   ObjVec out;
@@ -9151,6 +9157,7 @@ static const ObjVec *heap_pts(AVar *R, CallCtx *C, CreationSet *L) {
       }
   }
   --depth;
+  if (overflow) ++overflows[{R, L}];
   const ObjVec *r = overflow ? nullptr : objvec_intern(out);
   memo[key] = r;
   return r;
