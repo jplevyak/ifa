@@ -5149,7 +5149,7 @@ static void emit_send_call_impl(EmitCtx &ctx, PNode *pn) {
         llvm::Value *cmp = nullptr;
         {
           Vec<Sym *> ms;
-          cg_tag_family_members(classes[ci], ms);  // ifa/206: a split family's every tag
+          dispatch_arm_tag_members(pn, classes[ci], ms);  // ifa/206: a split family's every tag
           for (Sym *m : ms) {
             llvm::Value *c = Builder->CreateICmpEQ(tag, get_classtag_global(m), "tagcmp");
             cmp = cmp ? Builder->CreateOr(cmp, c) : c;
@@ -5165,7 +5165,8 @@ static void emit_send_call_impl(EmitCtx &ctx, PNode *pn) {
           // detection above); call it directly instead of the
           // slot-indirect emission below.
           int carrier_slot = cg_class_value_carrier_slot(class_funs[ci], pn, classes[ci]);
-          if (carrier_slot >= 0 && class_recv_ridx[ci] >= 0 && class_recv_ridx[ci] < pn->rvals.n &&
+          if (carrier_slot >= 0 && ci < class_recv_ridx.n && class_recv_ridx[ci] >= 0 &&
+              class_recv_ridx[ci] < pn->rvals.n &&
               pn->rvals[class_recv_ridx[ci]])
             cg_note_arm_cast(classes[ci], pn->rvals[class_recv_ridx[ci]]->type, carrier_slot);
           emit_direct_call(class_funs[ci], classes[ci]);
@@ -6632,8 +6633,6 @@ bool cg_emit_llvm(FA *fa, Fun *main_fun) {
   // consumed by emit_send_clone (slot stores) and emit_send_call
   // (classtag dispatch). Shared with the C backend.
   cg_plan_concrete_tags(fa);  // ifa/206 step 2: before any tag is named
-  cg_build_new_to_val_map(fa);
-  cg_build_dispatch_arm_plans(fa);  // ifa/121
 
   // Pass 0: declare module-level globals so per-Fun emit can
   // resolve global Var operands.  Without this, loads/stores

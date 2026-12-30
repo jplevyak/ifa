@@ -289,10 +289,13 @@ struct PolymorphicSlot {
 extern Map<Fun *, Vec<PolymorphicSlot> *> cg_new_to_val_map;
 void cg_build_new_to_val_map(FA *fa);
 // ifa/121: how each class-tag arm of a dispatch calls its target (see
-// codegen_common.cc). Built after cg_build_new_to_val_map, before emission.
-enum { ARM_SLOT = 0, ARM_DIRECT = 1, ARM_AMBIGUOUS = 2 };
+// codegen_common.cc). Built after cg_build_new_to_val_map, by cg_plan_concrete_tags.
+enum { ARM_SLOT = 0, ARM_DIRECT = 1, ARM_AMBIGUOUS = 2, ARM_BY_TYPE = 3 };
 void cg_build_dispatch_arm_plans(FA *fa);
 int dispatch_arm_plan(PNode *pn, Sym *cls);
+// The concrete types whose tags select the arm for `cls` at this call: its
+// family's, or for an ARM_BY_TYPE arm the types that take the same clone.
+void dispatch_arm_tag_members(PNode *pn, Sym *cls, Vec<Sym *> &out);
 // Rewrite a dispatch's class-tag arms by those plans: an ARM_DIRECT arm
 // becomes a direct call to the site's clone (slot -1, the route a closure
 // carrier already takes); an ARM_AMBIGUOUS one is refused.

@@ -1104,8 +1104,11 @@ void cg_build_new_to_val_map(FA *fa) {
 //                right (and ifa/186 can make the whole chain one call);
 //   ARM_DIRECT   the site has one clone for the class and the slot may hold
 //                another: call the site's clone directly after the tag test;
-//   ARM_AMBIGUOUS the site itself has two non-interchangeable clones for one
-//                class, which no tag test separates.
+//   ARM_BY_TYPE  the site has several clones for the class, but one for each
+//                of its concrete types: the family's types get their own tags
+//                (cg_plan_concrete_tags), one arm for each clone (issues/277);
+//   ARM_AMBIGUOUS one object reaches two non-interchangeable clones, which no
+//                tag test separates.
 //
 // The objects reaching an arm are those whose tag is that class's
 // (cg_tag_name, shared by all clones of a class), so the installed
@@ -1113,9 +1116,11 @@ void cg_build_new_to_val_map(FA *fa) {
 struct ArmPlanRec {
   int plan;
   Fun *fun;  // ARM_DIRECT: the clone the site chose for the class
+  Vec<Sym *> types;      // ARM_BY_TYPE: the concrete types that reach the site,
+  Vec<Fun *> type_funs;  // and the clone each takes
 };
 static Map<PNode *, Map<Sym *, ArmPlanRec *> *> dispatch_arm_plans;  // keyed by tag family
-static int arm_plan_counts[3];
+static int arm_plan_counts[4];
 
 // The clones the constructors of `cs` install in its slot for `method_name`.
 static void installed_slot_clones(CreationSet *cs, cchar *method_name, Vec<Fun *> &out) {
@@ -1145,6 +1150,8 @@ static void installed_slot_clones(CreationSet *cs, cchar *method_name, Vec<Fun *
   }
 }
 
+static void poly_dispatch_members(Sym *t, Vec<Sym *> &out);
+
 static bool all_interchangeable(Vec<Fun *> &v, Fun *with) {
   for (Fun *g : v)
     if (g && !clones_interchangeable(with, g)) return false;
@@ -1153,7 +1160,7 @@ static bool all_interchangeable(Vec<Fun *> &v, Fun *with) {
 
 void cg_build_dispatch_arm_plans(FA *fa) {
   dispatch_arm_plans.clear();
-  arm_plan_counts[0] = arm_plan_counts[1] = arm_plan_counts[2] = 0;
+  for (int &c : arm_plan_counts) c = 0;
   const bool dbg = getenv("IFA_DBG_DISPATCHARMS") != nullptr;
   for (Fun *f : fa->funs) {
     if (!f || !f->live) continue;
@@ -1168,6 +1175,7 @@ void cg_build_dispatch_arm_plans(FA *fa) {
       // class with two clones split by creation point is resolved per object.
       Map<CreationSet *, Vec<Fun *> *> by_cs;
       Map<Sym *, Vec<Sym *> *> types_of;  // tag family -> its concrete types
+      Map<Sym *, int> recv_at;            // tag family -> the receiver's rval, plus one
       Vec<Sym *> names;
       for (Fun *c : *fns) {
         if (!c || !c->sym || !c->sym->name) continue;
@@ -1181,6 +1189,7 @@ void cg_build_dispatch_arm_plans(FA *fa) {
           Vec<Sym *> *ts = types_of.get(fam);
           if (!ts) { ts = new Vec<Sym *>; types_of.put(fam, ts); names.add(fam); }
           ts->set_add(rt);
+          recv_at.put(fam, ri[k] + 1);
           MPosition mp;
           mp.push(ri[k] + 1);
           MPosition *cp = cannonicalize_mposition(mp);
@@ -1222,7 +1231,11 @@ void cg_build_dispatch_arm_plans(FA *fa) {
         bool cs_ambiguous = false, one_for_tag = true, slot_ok = true;
         Fun *tag_fun = nullptr;
         int reached = 0;
-        for (Sym *t : *ts)
+        ArmPlanRec *rec = new ArmPlanRec;
+        bool type_decides = true;
+        for (Sym *t : *ts) {
+          if (!t) continue;
+          Fun *type_fun = nullptr;
           for (CreationSet *cs : t->creators) {
             if (!cs) continue;
             Vec<Fun *> *cands = by_cs.get(cs);
@@ -1241,6 +1254,8 @@ void cg_build_dispatch_arm_plans(FA *fa) {
             }
             if (!tag_fun) tag_fun = cands->v[0];
             else if (!clones_interchangeable(tag_fun, cands->v[0])) one_for_tag = false;
+            if (!type_fun) type_fun = cands->v[0];
+            else if (!clones_interchangeable(type_fun, cands->v[0])) type_decides = false;
             Vec<Fun *> inst;
             installed_slot_clones(cs, cands->v[0]->sym->name, inst);
             if (!inst.n || !all_interchangeable(inst, cands->v[0])) {
@@ -1250,18 +1265,33 @@ void cg_build_dispatch_arm_plans(FA *fa) {
                         !inst.n ? "nothing installed" : "installed clone differs", inst.n);
             }
           }
+          if (type_fun) {
+            rec->types.add(t);
+            rec->type_funs.add(type_fun);
+          }
+        }
+        // Every type of the family that the receiver may be needs its arm.
+        if (int r = recv_at.get(fam); r > 0 && r <= pn->rvals.n && pn->rvals[r - 1]) {
+          Vec<Sym *> ms;
+          poly_dispatch_members(pn->rvals[r - 1]->type, ms);
+          for (Sym *m : ms)
+            if (m && cg_has_classtag(m) && cg_tag_family(m) == fam && !rec->types.in(m)) type_decides = false;
+        }
         // No receiver CreationSet traced to this tag (a candidate reached by
         // a union formal the walk above does not see): the slot is unproven,
         // and the emitter's own candidate is the one to call.
         if (!reached) slot_ok = false;
-        int plan = cs_ambiguous ? ARM_AMBIGUOUS : slot_ok ? ARM_SLOT : one_for_tag ? ARM_DIRECT : ARM_AMBIGUOUS;
-        ArmPlanRec *rec = new ArmPlanRec;
+        int plan = cs_ambiguous  ? ARM_AMBIGUOUS
+                   : slot_ok     ? ARM_SLOT
+                   : one_for_tag ? ARM_DIRECT
+                   : type_decides && rec->types.n > 1 ? ARM_BY_TYPE
+                                                        : ARM_AMBIGUOUS;
         rec->plan = plan;
         rec->fun = tag_fun;
         plans->put(fam, rec);
         arm_plan_counts[plan]++;
         if (dbg && plan != ARM_SLOT)
-          fprintf(stderr, "DISPATCHARM %s %s:%d %s.%s types=%d reached=%d%s\n", plan == ARM_DIRECT ? "direct" : "AMBIGUOUS",
+          fprintf(stderr, "DISPATCHARM %s %s:%d %s.%s types=%d reached=%d%s\n", plan == ARM_DIRECT ? "direct" : plan == ARM_BY_TYPE ? "by-type" : "AMBIGUOUS",
                   pn->code ? pn->code->pathname() : "?", pn->code ? pn->code->line() : 0, nm,
                   tag_fun && tag_fun->sym->name ? tag_fun->sym->name : "?", ts->n, reached,
                   cs_ambiguous ? " (one object, two clones)" : "");
@@ -1270,8 +1300,8 @@ void cg_build_dispatch_arm_plans(FA *fa) {
     }
   }
   if (dbg)
-    fprintf(stderr, "DISPATCHARM arms slot=%d direct=%d ambiguous=%d\n", arm_plan_counts[0], arm_plan_counts[1],
-            arm_plan_counts[2]);
+    fprintf(stderr, "DISPATCHARM arms slot=%d direct=%d ambiguous=%d by-type=%d\n", arm_plan_counts[0],
+            arm_plan_counts[1], arm_plan_counts[2], arm_plan_counts[3]);
 }
 
 static ArmPlanRec *dispatch_arm_rec(PNode *pn, Sym *cls) {
@@ -1286,14 +1316,48 @@ int dispatch_arm_plan(PNode *pn, Sym *cls) {
 }
 
 // See codegen_common.h.
+void dispatch_arm_tag_members(PNode *pn, Sym *cls, Vec<Sym *> &out) {
+  ArmPlanRec *r = dispatch_arm_rec(pn, cls);
+  int at = r && r->plan == ARM_BY_TYPE ? r->types.index(cls) : -1;
+  if (at < 0) {
+    cg_tag_family_members(cls, out);
+    return;
+  }
+  for (int i = 0; i < r->types.n; i++)
+    if (clones_interchangeable(r->type_funs[at], r->type_funs[i])) out.add(r->types[i]);
+}
+
+// See codegen_common.h.
 void apply_dispatch_arm_plans(PNode *pn, Vec<Fun *> *fns, Vec<Sym *> &classes, Vec<int> &slots, Vec<Fun *> &class_funs) {
   static int on = -1;
   if (on < 0) { cchar *e = getenv("PYC_DISPATCH_ARM_PLANS"); on = e ? atoi(e) : 1; }  // 0: the old slot-only arms, for A/B
   if (!on) return;
-  for (int ci = 0; ci < classes.n; ci++) {
+  const int n = classes.n;
+  for (int ci = 0; ci < n; ci++) {
     if (slots[ci] == -1) continue;  // already a direct call (a closure carrier)
     ArmPlanRec *r = dispatch_arm_rec(pn, classes[ci]);
     if (!r || r->plan == ARM_SLOT) continue;
+    if (r->plan == ARM_BY_TYPE) {
+      // One arm for each distinct clone, testing the types that take it
+      // (dispatch_arm_tag_members). The first replaces this one.
+      Vec<Fun *> done;
+      for (int i = 0; i < r->types.n; i++) {
+        bool seen = false;
+        for (Fun *d : done) if (clones_interchangeable(d, r->type_funs[i])) seen = true;
+        if (seen) continue;
+        if (!done.n) {
+          classes[ci] = r->types[i];
+          slots[ci] = -1;
+          class_funs[ci] = r->type_funs[i];
+        } else {
+          classes.add(r->types[i]);
+          slots.add(-1);
+          class_funs.add(r->type_funs[i]);
+        }
+        done.add(r->type_funs[i]);
+      }
+      continue;
+    }
     if (r->plan == ARM_AMBIGUOUS) {
       // One receiver object reaches two clones that differ in behaviour,
       // chosen by a non-receiver argument (softrender's Vector4.add over
@@ -2084,7 +2148,7 @@ void poly_dispatch_coverage(PNode *pn, Var *recv, Fun *nil_fn, Vec<Sym *> &class
   Vec<cchar *> tags;
   for (Sym *c : classes) {
     Vec<Sym *> fam;
-    cg_tag_family_members(c, fam);
+    dispatch_arm_tag_members(pn, c, fam);
     for (Sym *x : fam) tags.add(cg_tag_name(x));
   }
   for (Sym *m : ms) {
@@ -4304,6 +4368,13 @@ void cg_plan_concrete_tags(FA *fa) {
   Vec<Sym *> split;
   Vec<Sym *> stamped;
   Vec<Sym *> rf_visited;
+  // issues/277: a call that one tag for the family would leave undecided.
+  cg_build_new_to_val_map(fa);
+  cg_build_dispatch_arm_plans(fa);  // ifa/121
+  for (auto &site : dispatch_arm_plans)
+    if (site.key && site.value)
+      for (auto &arm : *site.value)
+        if (arm.key && arm.value->plan == ARM_BY_TYPE) split.set_add(arm.key);
   for (Fun *f : fa->funs) {
     if (!f || !f->live) continue;
     for (PNode *n : f->fa_all_PNodes) {

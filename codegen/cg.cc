@@ -3441,7 +3441,7 @@ class CBackendEmitter : public VirtualCGEmitter {
           for (int ci = 0; ci < classes.n; ci++, nb++) {
             {
               Vec<Sym *> ms;
-              cg_tag_family_members(classes[ci], ms);  // ifa/206: a split family's every tag
+              dispatch_arm_tag_members(pn, classes[ci], ms);  // ifa/206: a split family's every tag
               fprintf(fp, "  %sif (", nb ? "else " : "");
               for (int mi = 0; mi < ms.n; mi++)
                 fprintf(fp, "%s(*(_CG_TypeObject**)(void*)%s) == &%s", mi ? " || " : "", recv_str, cg_tag_name(ms[mi]));
@@ -4162,8 +4162,6 @@ void c_codegen_print_c(FILE *fp, FA *fa, Fun *init) {
   // after it, the members stayed and only their stores disappeared.
   cg_elide_unread_slots(fa);
   build_type_strings(fp, fa, globals);
-  cg_build_new_to_val_map(fa);
-  cg_build_dispatch_arm_plans(fa);  // ifa/121
   if (globals.n) {
     fputs("\n/*\n Global Variables\n*/\n\n", fp);
   }
