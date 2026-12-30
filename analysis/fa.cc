@@ -1472,6 +1472,7 @@ static AEdge *new_AEdge(Match *m, PNode *p, EntrySet *from) {
 
 static AEdge *copy_AEdge(AEdge *ee, EntrySet *to) {
   AEdge *e = new_AEdge(ee->match, ee->pnode, ee->from);
+  e->closure = ee->closure;
   set_entry_set(e, to);
   if (!e->args.n) e->args.copy(ee->args);
   if (!e->rets.n) e->rets.copy(ee->rets);
@@ -2639,11 +2640,12 @@ static void add_send_constraints(PNode *p, EntrySet *es) {
   }
 }
 
-static void get_AEdges(Fun *f, PNode *p, EntrySet *from, Vec<AEdge *> &edges) {
+static void get_AEdges(Fun *f, PNode *p, EntrySet *from, AVar *a0, Vec<AEdge *> &edges) {
+  CreationSet *closure = closure_of_captured(a0);
   Vec<AEdge *> *ve = from->out_edge_map.get(p);
   if (!ve) from->out_edge_map.put(p, (ve = new Vec<AEdge *>));
   for (AEdge *e : *ve) if (e) {
-    if (f == e->fun) edges.add(e);
+    if (f == e->fun && e->closure == closure) edges.add(e);
   }
   // Issue 035: ve is a hash set — when several split-product edges
   // exist for this (pnode, fun), its iteration order follows heap
@@ -2652,6 +2654,7 @@ static void get_AEdges(Fun *f, PNode *p, EntrySet *from, Vec<AEdge *> &edges) {
   qsort_by_id(edges);
   if (!edges.n) {
     AEdge *e = new_AEdge(f, p, from);
+    e->closure = closure;
     ve->set_add(e);
     edges.add(e);
   }
@@ -2707,7 +2710,7 @@ static void record_args_rets(AEdge *e, Vec<AVar *> &a) {
 
 static void make_AEdges(Match *m, PNode *p, EntrySet *from, Vec<AVar *> &args) {
   Vec<AEdge *> edges;
-  get_AEdges(m->fun, p, from, edges);
+  get_AEdges(m->fun, p, from, args.n ? args[0] : nullptr, edges);
   for (AEdge *e : edges) {
     if (!e->match)
       e->match = m;

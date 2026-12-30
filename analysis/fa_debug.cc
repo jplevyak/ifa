@@ -78,7 +78,7 @@ void dbg_trace_fa_state(cchar *where) {
   fprintf(stderr, "FASTATE %s navars=%d h=%lx\n", where, avs.n, h);
 }
 
-AEdge::AEdge() : from(nullptr), to(nullptr), pnode(nullptr), fun(nullptr), match(nullptr), in_edge_worklist(0) {
+AEdge::AEdge() : from(nullptr), to(nullptr), pnode(nullptr), fun(nullptr), match(nullptr), closure(nullptr), in_edge_worklist(0) {
   id = fa->aedge_id++;
   fa->all_aedges.add(this);  // ifa/issues/098: authoritative list for clear_results
 }

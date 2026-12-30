@@ -132,6 +132,10 @@ class AEdge : public gc {
   Vec<AVar *> rets;
   Fun *fun;
   Match *match;
+  // The closure this calls `fun` through, or null. Two closures of one
+  // function, called at one place, carry different captured values, so each
+  // has edges of its own; `args` alone can't say which, being cleared each pass.
+  CreationSet *closure;
   uint in_edge_worklist : 1;
   uint es_backedge : 1;
   uint es_cs_backedge : 1;

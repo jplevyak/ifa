@@ -7,6 +7,9 @@ class FA;
 class EntrySet;
 class AType;
 
+class AVar;
+class CreationSet;
+CreationSet *closure_of_captured(AVar *a);
 void clone_reset();
 int clone(FA *fa);
 Sym *basic_type(FA *fa, AType *t, Sym *fail);

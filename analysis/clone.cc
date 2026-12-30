@@ -687,6 +687,13 @@ static inline void make_not_equiv(CreationSet *a, CreationSet *b) {
   b->not_equiv.set_add(a);
 }
 
+// The closure `a` is a captured value (or the function) of, or nullptr.
+CreationSet *closure_of_captured(AVar *a) {
+  if (!a || a->contour_is_entry_set || a->contour == GLOBAL_CONTOUR || !a->contour) return nullptr;
+  CreationSet *cs = (CreationSet *)a->contour;
+  return cs->sym == sym_closure ? cs : nullptr;
+}
+
 // ifa/132 PROBE (IFA_DBG_SLOTREP): which AVars must hold two CreationSets of
 // ONE sym that `determine_basic_clones` has put in DIFFERENT layout
 // equivalence classes because their `vars.n` disagrees? One is then a RECORD
@@ -1380,6 +1387,11 @@ static void determine_clones() {
             for (int k = 0; k < j; k++) {
               AEdge *e1 = edge_sets[i]->v[j], *e2 = edge_sets.v[i]->v[k];
               if (e1 && e2 && e1->match->fun == e2->match->fun && e1->to->equiv != e2->to->equiv) {
+                // Two closures of one function, called at one place: each edge
+                // carries its own closure's captured values, so the closure is
+                // what tells the versions apart at run time.
+                if (e1->closure && e2->closure && e1->closure != e2->closure && e1->closure->equiv == e2->closure->equiv)
+                  make_not_equiv(e1->closure, e2->closure);
                 for (MPosition *p : e1->match->fun->positional_arg_positions) {
                   Vec<CreationSet *> d1, d2;
                   // What each edge delivers, not what the call passes: one call

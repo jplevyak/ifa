@@ -1100,8 +1100,9 @@ void cg_build_new_to_val_map(FA *fa) {
 // chose it. So each arm is decided from what the SITE chose:
 //
 //   ARM_SLOT     every clone installed in that class's slot is
-//                interchangeable with the site's clone: the slot call is
-//                right (and ifa/186 can make the whole chain one call);
+//                interchangeable with the site's clone, and one call can call
+//                them all (same_slot_call): the slot call is right (and
+//                ifa/186 can make the whole chain one call);
 //   ARM_DIRECT   the site has one clone for the class and the slot may hold
 //                another: call the site's clone directly after the tag test;
 //   ARM_BY_TYPE  the site has several clones for the class, but one for each
@@ -1155,6 +1156,29 @@ static void poly_dispatch_members(Sym *t, Vec<Sym *> &out);
 static bool all_interchangeable(Vec<Fun *> &v, Fun *with) {
   for (Fun *g : v)
     if (g && !clones_interchangeable(with, g)) return false;
+  return true;
+}
+
+// Can one call through a method slot, typed for `a`, call `b` too? The slot's
+// call has one function type, so both must take the same live formals and pass
+// each, and the result, the same way: a number and a pointer use different
+// registers, and {None, number} is two words. Any two pointers are alike.
+static bool same_slot_call(Fun *a, Fun *b) {
+  if (a == b) return true;
+  auto same = [](Var *x, Var *y) {
+    if (!x || !y) return x == y;
+    bool vx = cg_repr(x).scalar() || cg_nil_scalar(x), vy = cg_repr(y).scalar() || cg_nil_scalar(y);
+    return vx == vy && (!vx || !strcmp(c_type(x), c_type(y)));
+  };
+  if (a->sym->is_async != b->sym->is_async) return false;
+  if (!a->sym->is_async && !same(a->rets.n ? a->rets[0] : nullptr, b->rets.n ? b->rets[0] : nullptr)) return false;
+  for (Fun *f : {a, b})
+    for (MPosition *p : f->positional_arg_positions) {
+      Var *x = a->args.get(p), *y = b->args.get(p);
+      if (x && !x->live) x = nullptr;
+      if (y && !y->live) y = nullptr;
+      if (!same(x, y)) return false;
+    }
   return true;
 }
 
@@ -1254,6 +1278,7 @@ void cg_build_dispatch_arm_plans(FA *fa) {
             }
             if (!tag_fun) tag_fun = cands->v[0];
             else if (!clones_interchangeable(tag_fun, cands->v[0])) one_for_tag = false;
+            if (!same_slot_call(tag_fun, cands->v[0])) slot_ok = false;
             if (!type_fun) type_fun = cands->v[0];
             else if (!clones_interchangeable(type_fun, cands->v[0])) type_decides = false;
             Vec<Fun *> inst;
