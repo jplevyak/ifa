@@ -5733,6 +5733,15 @@ static void emit_block_terminator_core(EmitCtx &ctx, PNode *closer) {
           emit_phy_moves(ctx, closer, 1);
           emit_phi_moves(ctx, closer, 1);
           Builder->CreateBr(f_bb);
+        } else if (!closer->live) {
+          // issues/279: nothing live depends on which way a dead IF goes
+          // (`if isinstance(x.f, C): pass`), so its test was never emitted
+          // and either arm is right. Take the first, as cg.cc does. This
+          // used to end in `unreachable`, which let LLVM conclude that the
+          // code before the IF never ran.
+          emit_phy_moves(ctx, closer, 0);
+          emit_phi_moves(ctx, closer, 0);
+          Builder->CreateBr(t_bb);
         } else {
           { cg_trap_census("llvm", "unreachable_terminator", ctx.fn); Builder->CreateUnreachable(); }
         }
