@@ -3077,6 +3077,19 @@ static bool emit_send_len(EmitCtx &ctx, PNode *pn) {
   return true;
 }
 
+// Method-pointer slots of a new object (cg.cc's c_install_method_slots;
+// ifa/issues/029, 030).
+static void llvm_install_method_slots(EmitCtx &ctx, Sym *dt, llvm::StructType *st, llvm::Value *obj) {
+  Vec<PolymorphicSlot> *pslots = cg_new_to_val_map.get(ctx.fn);
+  if (!pslots) return;
+  for (PolymorphicSlot &ps : *pslots) {
+    if (ps.classes && !ps.classes->set_in(dt)) continue;
+    if (!cg_field_live(dt, ps.slot) || !ps.fun_val->cg_string) continue;
+    llvm::Function *fv = TheModule->getFunction(ps.fun_val->cg_string);
+    if (fv) Builder->CreateStore(fv, Builder->CreateStructGEP(st, obj, llvm_fld(dt, ps.slot)));
+  }
+}
+
 // -------------------------------------------------------------
 // P_prim_clone / P_prim_clone_vector: copy a prototype struct.
 //   clone: GC_malloc(dst_size) + memcpy(src, min(dst,src) bytes).
@@ -3120,8 +3133,16 @@ static bool emit_send_clone(EmitCtx &ctx, PNode *pn) {
   if (pn->prim->index == P_prim_copy &&
       (!src_var->type || src_var->type->type_kind != Type_RECORD)) {
     llvm::Type *ptr_ty0 = llvm::PointerType::getUnqual(*TheContext);
-    llvm::Function *fn = get_runtime_helper("_CG_prim_copy_any", ptr_ty0, { ptr_ty0 });
-    llvm::Value *res = Builder->CreateCall(fn, { src }, cg_get_string(dst_var) ? cg_get_string(dst_var) : "copy");
+    llvm::Type *i64t = llvm::Type::getInt64Ty(*TheContext);
+    llvm::StructType *ds = sym_to_llvm_struct(dst_var->type);
+    const uint64_t ds_sz = ds && ds->isSized() ? (uint64_t)TheModule->getDataLayout().getTypeAllocSize(ds) : 0;
+    llvm::Function *fn = get_runtime_helper("_CG_prim_copy_any", ptr_ty0, { ptr_ty0, i64t });
+    llvm::Value *res = Builder->CreateCall(fn, { src, llvm::ConstantInt::get(i64t, ds_sz) },
+                                           cg_get_string(dst_var) ? cg_get_string(dst_var) : "copy");
+    // pyc issues/226: the copy is of its own version, not the source's (cg.cc).
+    if (ds_sz && cg_tag_is_concrete(dst_var->type))
+      Builder->CreateStore(get_classtag_global(dst_var->type), Builder->CreateStructGEP(ds, res, 0));
+    if (ds_sz) llvm_install_method_slots(ctx, dst_var->type, ds, res);
     put_result(ctx, dst_var, res);
     return true;
   }
@@ -3183,26 +3204,7 @@ static bool emit_send_clone(EmitCtx &ctx, PNode *pn) {
         Builder->CreateStore(v, Builder->CreateStructGEP(dst_struct, new_p, di));
       }
     }
-    // ifa/issues/029/030: populate method-pointer slots for
-    // polymorphic dispatch (mirrors cg.cc's P_prim_clone
-    // polymorphic method-pointer installation logic).
-    if (pn->prim->index == P_prim_clone) {
-    // emission from cg_new_to_val_map).
-    if (Vec<PolymorphicSlot> *pslots = cg_new_to_val_map.get(ctx.fn)) {
-      Sym *dt = dst_var->type;
-      for (int si = 0; si < pslots->n; si++) {
-        int slot = (*pslots)[si].slot;
-        Fun *fun_val = (*pslots)[si].fun_val;
-        if ((*pslots)[si].classes && !(*pslots)[si].classes->set_in(dt)) continue;
-        if (!cg_field_live(dt, slot)) continue;
-        if (!fun_val->cg_string) continue;
-        llvm::Function *fv = TheModule->getFunction(fun_val->cg_string);
-        if (!fv) continue;
-        llvm::Value *gep = Builder->CreateStructGEP(dst_struct, new_p, llvm_fld(dt, slot));
-        Builder->CreateStore(fv, gep);
-      }
-    }
-    }
+    llvm_install_method_slots(ctx, dst_var->type, dst_struct, new_p);
     put_result(ctx, dst_var, new_p);
     return true;
   }
